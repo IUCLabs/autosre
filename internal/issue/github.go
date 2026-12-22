@@ -307,12 +307,17 @@ var errRateLimited = errors.New("rate limited; request not sent")
 
 // blocked refuses to send while a rate limit GitHub reported to any caller is still running.
 func (c *Client) blocked(stage string) error {
-	c.gate.Lock()
-	defer c.gate.Unlock()
-	if wait := c.blockedUntil.Sub(c.now()); wait > 0 {
-		return &APIError{Stage: stage, Status: http.StatusTooManyRequests, RetryAfter: wait, Err: errRateLimited}
+	if wait := c.BlockedFor(); wait > 0 {
+		return &APIError{Stage: stage, RetryAfter: wait, Err: errRateLimited}
 	}
 	return nil
+}
+
+// BlockedFor is how long the client will keep refusing to send after a rate limit.
+func (c *Client) BlockedFor() time.Duration {
+	c.gate.Lock()
+	defer c.gate.Unlock()
+	return max(c.blockedUntil.Sub(c.now()), 0)
 }
 
 func (c *Client) block(wait time.Duration) {

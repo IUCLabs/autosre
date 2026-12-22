@@ -26,6 +26,7 @@ const (
 type GitHub interface {
 	CreateIssue(ctx context.Context, repo string, in NewIssue) (int, error)
 	FindByMarker(ctx context.Context, repo, marker string, since time.Time) (int, bool, error)
+	BlockedFor() time.Duration
 }
 
 // Options configures a Writer.
@@ -84,10 +85,10 @@ func (w *Writer) Run(ctx context.Context) {
 }
 
 // RunOnce claims and handles up to BatchSize rows one at a time, so each lease only has to cover one row's calls.
-// It ends the pass at a rate limit rather than spend more rows' attempts against it.
+// It ends the pass at a rate limit, and claims nothing while one runs, rather than spend rows' attempts against it.
 func (w *Writer) RunOnce(ctx context.Context) int {
 	done := 0
-	for done < w.o.BatchSize && ctx.Err() == nil {
+	for done < w.o.BatchSize && ctx.Err() == nil && w.o.GitHub.BlockedFor() <= 0 {
 		token, err := leaseToken()
 		if err != nil {
 			w.o.Metrics.errors.WithLabelValues(StageClaim).Inc()
@@ -131,8 +132,13 @@ func (w *Writer) handle(parent context.Context, j Job, token string) bool {
 	log := w.o.Log.With("incident_id", j.IncidentID, "ref", j.Ref)
 
 	if !j.Fired && !w.o.OpenedResolved {
-		if err := w.o.Store.Skipped(w.recordCtx(parent), j.IncidentID, token, SkipOpenedResolved); err != nil {
+		ok, err := w.o.Store.Skipped(w.recordCtx(parent), j.IncidentID, token, SkipOpenedResolved)
+		if err != nil {
 			w.recordFailed(log, err)
+			return false
+		}
+		if !ok {
+			log.Info("issue refired before its skip was recorded; it is written once its lease expires")
 			return false
 		}
 		w.o.Metrics.skipped.WithLabelValues(SkipOpenedResolved).Inc()

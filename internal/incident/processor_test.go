@@ -330,9 +330,19 @@ func TestProcessOnceReopenFiresQueuedIssue(t *testing.T) {
 			t.Fatalf("statements:\n got %q\nwant %q", got, want)
 		}
 	}
-	for _, want := range []string{"fired = true", "state = 'pending'", "skip_reason = NULL", "lease_token = NULL", "NOT fired", "state IN ('pending', 'skipped')"} {
+	for _, want := range []string{"fired = true", "state = 'pending'", "skip_reason = NULL", "NOT fired", "state IN ('pending', 'skipped')",
+		"next_attempt_at = CASE WHEN state = 'skipped' THEN now() ELSE next_attempt_at END"} {
 		if !strings.Contains(fireIssueSQL, want) {
 			t.Errorf("fireIssueSQL lacks %q", want)
+		}
+	}
+}
+
+// A refire of a leased pending row must leave the lease alone, or a second replica could claim it mid-create.
+func TestFireIssueSQLKeepsPendingLease(t *testing.T) {
+	for _, banned := range []string{"lease_token", "lease_until", "attempts"} {
+		if strings.Contains(fireIssueSQL, banned) {
+			t.Errorf("fireIssueSQL touches %s", banned)
 		}
 	}
 }

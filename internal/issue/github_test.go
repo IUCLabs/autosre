@@ -251,14 +251,24 @@ func TestClientRateLimitBlocksAllCalls(t *testing.T) {
 	_, err := cl.CreateIssue(ctx, "o/r", NewIssue{Title: "t"})
 	wantBlocked(err, StageToken)
 	c.Advance(time.Minute)
+	if got := cl.BlockedFor(); got != 14*time.Minute {
+		t.Fatalf("BlockedFor = %s, want 14m", got)
+	}
 	_, err = cl.CreateIssue(ctx, "o/r", NewIssue{Title: "t"})
 	wantBlocked(err, StageToken)
+	var local *APIError
+	if !errors.As(err, &local) || local.Status != 0 || !errors.Is(err, errRateLimited) {
+		t.Fatalf("local block err = %#v, want status 0 and errRateLimited", err)
+	}
 	_, _, err = cl.FindByMarker(ctx, "o/r", "m", c.Now())
 	wantBlocked(err, StageToken)
 	if tc, cr, ls := gh.count(&gh.tokenCalls), gh.count(&gh.creates), gh.count(&gh.lists); tc != 1 || cr != 0 || ls != 0 {
 		t.Fatalf("requests sent while blocked: tokens=%d creates=%d lists=%d", tc, cr, ls)
 	}
 	c.Advance(14 * time.Minute)
+	if cl.BlockedFor() != 0 {
+		t.Fatalf("BlockedFor = %s after the limit lifted", cl.BlockedFor())
+	}
 	if _, err := cl.CreateIssue(ctx, "o/r", NewIssue{Title: "t"}); err != nil {
 		t.Fatalf("still blocked after Retry-After: %v", err)
 	}

@@ -26,7 +26,7 @@ type Store interface {
 	SetRepo(ctx context.Context, incidentID int64, token, repo string) (bool, error)
 	Created(ctx context.Context, incidentID int64, token, repo string, number int) (bool, error)
 	Failed(ctx context.Context, incidentID int64, token, stage string, retryIn time.Duration) error
-	Skipped(ctx context.Context, incidentID int64, token, reason string) error
+	Skipped(ctx context.Context, incidentID int64, token, reason string) (bool, error)
 	Pending(ctx context.Context) (int64, error)
 }
 
@@ -60,9 +60,10 @@ const failedSQL = `UPDATE issues
 SET lease_token = NULL, lease_until = NULL, last_error_stage = $3, next_attempt_at = now() + $4::float8 * interval '1 second', updated_at = now()
 WHERE incident_id = $1 AND lease_token = $2 AND state = 'pending'`
 
+// skippedSQL matches no row once a refire has set fired, so a skip racing the refire cannot drop the issue.
 const skippedSQL = `UPDATE issues
 SET state = 'skipped', skip_reason = $3, lease_token = NULL, lease_until = NULL, updated_at = now()
-WHERE incident_id = $1 AND lease_token = $2 AND state = 'pending'`
+WHERE incident_id = $1 AND lease_token = $2 AND state = 'pending' AND NOT fired`
 
 const pendingSQL = `SELECT count(*) FROM issues WHERE state = 'pending'`
 
@@ -125,12 +126,8 @@ func (s *PGStore) Failed(ctx context.Context, incidentID int64, token, stage str
 	return err
 }
 
-func (s *PGStore) Skipped(ctx context.Context, incidentID int64, token, reason string) error {
-	ok, err := s.exec(ctx, skippedSQL, incidentID, token, reason)
-	if err == nil && !ok {
-		return errLeaseLost
-	}
-	return err
+func (s *PGStore) Skipped(ctx context.Context, incidentID int64, token, reason string) (bool, error) {
+	return s.exec(ctx, skippedSQL, incidentID, token, reason)
 }
 
 func (s *PGStore) Pending(ctx context.Context) (int64, error) {

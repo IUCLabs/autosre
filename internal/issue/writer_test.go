@@ -30,6 +30,8 @@ type memStore struct {
 	clock       *clock
 	rows        []*memRow
 	failCreated int
+	claims      int
+	beforeSkip  func()
 }
 
 func (m *memStore) add(fired bool, labels, ann map[string]string) *memRow {
@@ -44,6 +46,7 @@ func (m *memStore) add(fired bool, labels, ann map[string]string) *memRow {
 func (m *memStore) Claim(_ context.Context, limit int, lease time.Duration, token string) ([]Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.claims++
 	now := m.clock.Now()
 	var out []Job
 	for _, r := range m.rows {
@@ -106,15 +109,32 @@ func (m *memStore) Failed(_ context.Context, id int64, token, stage string, retr
 	return nil
 }
 
-func (m *memStore) Skipped(_ context.Context, id int64, token, reason string) error {
+func (m *memStore) Skipped(_ context.Context, id int64, token, reason string) (bool, error) {
+	if m.beforeSkip != nil {
+		m.beforeSkip()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r := m.fenced(id, token)
-	if r == nil {
-		return errLeaseLost
+	if r == nil || r.Fired {
+		return false, nil
 	}
 	r.state, r.skip, r.token = "skipped", reason, ""
-	return nil
+	return true, nil
+}
+
+// fire mirrors incident.fireIssueSQL: a pending row keeps its lease and schedule, a skipped one is re-armed now.
+func (m *memStore) fire(id int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r := m.rows[id-1]
+	if r.Fired || (r.state != "pending" && r.state != "skipped") {
+		return
+	}
+	if r.state == "skipped" {
+		r.next = m.clock.Now()
+	}
+	r.Fired, r.state, r.skip = true, "pending", ""
 }
 
 func (m *memStore) Pending(context.Context) (int64, error) {
@@ -451,15 +471,77 @@ func TestWriterStopsPassAtRateLimit(t *testing.T) {
 		t.Fatalf("creates=%d: rows after the rate limit were claimed", h.gh.count(&h.gh.creates))
 	}
 	h.clock.Advance(time.Minute)
-	if n := w.RunOnce(context.Background()); n != 1 || h.gh.count(&h.gh.creates) != 1 {
-		t.Fatalf("handled=%d creates=%d: the client must refuse to send while blocked", n, h.gh.count(&h.gh.creates))
+	if n := w.RunOnce(context.Background()); n != 0 || h.gh.count(&h.gh.creates) != 1 {
+		t.Fatalf("handled=%d creates=%d: nothing may be claimed while the client is blocked", n, h.gh.count(&h.gh.creates))
 	}
-	if r := h.store.row(2); r.state != "pending" || r.next.Sub(h.clock.Now()) != 14*time.Minute {
-		t.Fatalf("blocked row next attempt in %s, want the remaining 14m", r.next.Sub(h.clock.Now()))
+	if r := h.store.row(2); r.state != "pending" || r.Attempts != 0 || !r.FirstAttemptAt.IsZero() {
+		t.Fatalf("row claimed while blocked: %+v", r)
 	}
 	h.clock.Advance(15 * time.Minute)
 	w.RunOnce(context.Background())
 	if h.gh.total() != 3 {
 		t.Fatalf("issues = %d after the limit lifted, want 3", h.gh.total())
+	}
+}
+
+type blockedGitHub struct{ GitHub }
+
+func (blockedGitHub) BlockedFor() time.Duration { return time.Minute }
+
+func TestWriterClaimsNothingWhileBlocked(t *testing.T) {
+	h := newHarness(t)
+	w, _ := h.writer(t, func(o *Options) { o.GitHub = blockedGitHub{o.GitHub} })
+	h.store.add(true, alert("A"), nil)
+	if n := w.RunOnce(context.Background()); n != 0 || h.store.claims != 0 {
+		t.Fatalf("handled=%d claims=%d while blocked", n, h.store.claims)
+	}
+	if r := h.store.row(1); r.Attempts != 0 || !r.FirstAttemptAt.IsZero() {
+		t.Fatalf("row = %+v", r)
+	}
+}
+
+// A refire landing while a writer creates the issue must not free the row for a second replica to create a twin.
+func TestWriterRefireDuringCreateKeepsLease(t *testing.T) {
+	h := newHarness(t)
+	var stolen []Job
+	h.gh.createHook = func(n int) *fakeResponse {
+		h.store.fire(1)
+		h.clock.Advance(time.Minute)
+		stolen, _ = h.store.Claim(context.Background(), 1, leaseDuration, "other")
+		return nil
+	}
+	w, _ := h.writer(t, func(o *Options) { o.OpenedResolved = true })
+	h.store.add(false, alert("A"), nil)
+	w.RunOnce(context.Background())
+	if len(stolen) != 0 {
+		t.Fatalf("refired row claimed by another replica mid-create: %+v", stolen)
+	}
+	if r := h.store.row(1); r.state != "created" || !r.Fired || h.gh.total() != 1 {
+		t.Fatalf("row=%+v issues=%d", r, h.gh.total())
+	}
+}
+
+// A skip that loses the race to a refire matches no row; the row is written once its lease lapses, without an error alarm.
+func TestWriterSkipRacingRefire(t *testing.T) {
+	h := newHarness(t)
+	h.store.beforeSkip = func() { h.store.fire(1) }
+	w, m := h.writer(t, nil)
+	h.store.add(false, alert("A"), nil)
+	w.RunOnce(context.Background())
+	r := h.store.row(1)
+	if r.state != "pending" || !r.Fired || r.token == "" || h.gh.total() != 0 {
+		t.Fatalf("row=%+v issues=%d", r, h.gh.total())
+	}
+	if testutil.ToFloat64(m.errors.WithLabelValues(StageRecord)) != 0 || testutil.ToFloat64(m.skipped.WithLabelValues(SkipOpenedResolved)) != 0 {
+		t.Fatal("a skip fenced by a refire was counted as an error or a skip")
+	}
+	h.store.beforeSkip = nil
+	if n := w.RunOnce(context.Background()); n != 0 {
+		t.Fatalf("handled %d rows inside the lease", n)
+	}
+	h.clock.Advance(leaseDuration + time.Second)
+	w.RunOnce(context.Background())
+	if r := h.store.row(1); r.state != "created" || h.gh.total() != 1 {
+		t.Fatalf("row=%+v issues=%d after the lease lapsed", r, h.gh.total())
 	}
 }

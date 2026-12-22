@@ -71,8 +71,8 @@ func TestPGStoreFencedWrites(t *testing.T) {
 	if ok, _ := s.Created(ctx, 7, "stale", "o/r", 12); ok {
 		t.Fatal("a write with a lost lease reported success")
 	}
-	if err := s.Skipped(ctx, 7, "stale", SkipOpenedResolved); err == nil {
-		t.Fatal("skip with a lost lease reported success")
+	if ok, err := s.Skipped(ctx, 7, "stale", SkipOpenedResolved); ok || err != nil {
+		t.Fatalf("skip with a lost lease or a refire: ok=%v err=%v", ok, err)
 	}
 }
 
@@ -81,6 +81,9 @@ func TestStoreSQLIsFencedAndMatchesMigration(t *testing.T) {
 		if !strings.Contains(sql, "lease_token = $2 AND state = 'pending'") {
 			t.Errorf("%s is not fenced by the lease token", name)
 		}
+	}
+	if !strings.Contains(skippedSQL, "AND NOT fired") {
+		t.Error("skippedSQL is not fenced against a refire")
 	}
 	for _, want := range []string{"FOR UPDATE SKIP LOCKED", "state = 'pending'", "next_attempt_at <= now()", "lease_until < now()", "attempts = s.attempts + 1", "COALESCE(s.first_attempt_at, now())"} {
 		if !strings.Contains(claimSQL, want) {

@@ -42,9 +42,14 @@ const markSQL = `UPDATE inbox SET processed_at = now(), incident_id = $2 WHERE i
 // enqueueIssueSQL queues the issue writer in the incident's own transaction, so an incident and its issue row commit together.
 const enqueueIssueSQL = `INSERT INTO issues (incident_id, ref, fired) VALUES ($1, $2, $3) ON CONFLICT (incident_id) DO NOTHING`
 
-// fireIssueSQL re-arms a resolve-only incident's row on refire; dropping the lease fences out a writer about to skip it.
+// fireIssueSQL re-arms a resolve-only incident's row on refire. A pending row keeps its lease, so a writer mid-create is not
+// raced by a second claim; a writer about to skip it is fenced by skippedSQL's NOT fired instead.
 const fireIssueSQL = `UPDATE issues
-SET fired = true, state = 'pending', skip_reason = NULL, lease_token = NULL, lease_until = NULL, next_attempt_at = now(), updated_at = now()
+SET fired = true,
+    state = 'pending',
+    skip_reason = NULL,
+    next_attempt_at = CASE WHEN state = 'skipped' THEN now() ELSE next_attempt_at END,
+    updated_at = now()
 WHERE incident_id = $1 AND NOT fired AND state IN ('pending', 'skipped')`
 
 const openCountSQL = `SELECT count(*) FROM incidents WHERE state = 'open'`
