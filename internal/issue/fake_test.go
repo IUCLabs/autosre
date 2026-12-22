@@ -118,7 +118,9 @@ func (f *fakeGitHub) client(t *testing.T, sleeps *[]time.Duration) *Client {
 		Now: f.clock.Now,
 		Sleep: func(_ context.Context, d time.Duration) error {
 			if sleeps != nil {
+				f.mu.Lock()
 				*sleeps = append(*sleeps, d)
+				f.mu.Unlock()
 			}
 			return nil
 		},

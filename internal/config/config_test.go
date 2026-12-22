@@ -141,7 +141,7 @@ func TestLoadErrors(t *testing.T) {
 		"github timeout high": {env: map[string]string{"AUTOSRE_GITHUB_TIMEOUT": "5m"}, want: "github_timeout"},
 		"bad default repo":    {file: "issue_default_repo: argocd-apps\n", want: "issue_default_repo"},
 		"bad allowed repo":    {env: map[string]string{"AUTOSRE_ISSUE_ALLOWED_REPOS": "IUCLabs/vmalerts,../etc"}, want: "issue_allowed_repos[1]"},
-		"label with comma":    {file: "issue_label: \"a,b\"\n", want: "issue_label"},
+		"label too long":      {file: "issue_label: " + strings.Repeat("a", 51) + "\n", want: "issue_label"},
 		"empty label":         {file: "issue_label: \"\"\n", want: "issue_label"},
 		"dotted annotation":   {file: "issue_repo_annotation: sre.unkin.net/repo\n", want: "issue_repo_annotation"},
 		"same annotations":    {file: "issue_repo_annotation: x\nissue_summary_annotation: x\n", want: "must differ"},
@@ -286,6 +286,15 @@ func TestIssueSettings(t *testing.T) {
 	cfg, err = Load("", env(map[string]string{"AUTOSRE_GITHUB_APP_ID": "Iv23liAbc", "AUTOSRE_GITHUB_INSTALLATION_ID": "7", "AUTOSRE_GITHUB_PRIVATE_KEY": "\n-----BEGIN RSA PRIVATE KEY-----\n"}))
 	if err != nil || !cfg.IssuesEnabled() || strings.HasPrefix(cfg.GitHubPrivateKey, "\n") {
 		t.Fatalf("env-only key with client ID rejected or untrimmed: %v", err)
+	}
+	cfg, err = Load("", env(map[string]string{"AUTOSRE_GITHUB_APP_ID": "Iv1.0123456789abcdef", "AUTOSRE_GITHUB_INSTALLATION_ID": "7", "AUTOSRE_GITHUB_PRIVATE_KEY": "pem", "AUTOSRE_ISSUE_LABEL": "sre, incident"}))
+	if err != nil || cfg.GitHubAppID != "Iv1.0123456789abcdef" || cfg.IssueLabel != "sre, incident" {
+		t.Fatalf("legacy client ID or comma label rejected: %v", err)
+	}
+	for _, id := range []string{strings.Repeat("1", 65), "Iv1/0123", "Iv1-0123"} {
+		if _, err := Load("", env(map[string]string{"AUTOSRE_GITHUB_APP_ID": id, "AUTOSRE_GITHUB_INSTALLATION_ID": "7", "AUTOSRE_GITHUB_PRIVATE_KEY": "pem"})); err == nil || !strings.Contains(err.Error(), "github_app_id") {
+			t.Errorf("app id %q: err = %v", id, err)
+		}
 	}
 }
 

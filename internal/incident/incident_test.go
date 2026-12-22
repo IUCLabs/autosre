@@ -178,6 +178,13 @@ func (m *memState) enqueueIssue(_ context.Context, incidentID int64, fired bool)
 	return nil
 }
 
+func (m *memState) fireIssue(_ context.Context, incidentID int64) error {
+	if fired, ok := m.queued[incidentID]; ok && !fired {
+		m.queued[incidentID] = true
+	}
+	return m.fail("fire")
+}
+
 func (m *memState) lock(_ context.Context, fp string) error {
 	m.locks = append(m.locks, fp)
 	return m.fail("lock")
@@ -421,5 +428,24 @@ func TestProcessGroupQueuesOneIssuePerNewIncident(t *testing.T) {
 	m.failOn = "enqueue"
 	if _, err := processGroup(context.Background(), m, []Event{withID(firing(at(9*time.Hour)), 7)}, cooldown, now); err == nil {
 		t.Fatal("enqueue error swallowed; the incident would commit without its issue row")
+	}
+}
+
+func TestProcessGroupReopenFiresResolveOnlyIssue(t *testing.T) {
+	m := newMemState()
+	m.run(t, []Event{withID(resolvedEv(t0, ptr(at(5*time.Minute))), 1)})
+	if !reflect.DeepEqual(m.queued, map[int64]bool{1: false}) {
+		t.Fatalf("queued = %v", m.queued)
+	}
+	if got := m.run(t, []Event{withID(firing(at(10*time.Minute)), 2)}); got[Reopened] != 1 {
+		t.Fatalf("outcomes = %v, want reopened", got)
+	}
+	if !reflect.DeepEqual(m.queued, map[int64]bool{1: true}) {
+		t.Fatalf("queued = %v; a refire must arm the resolve-only incident's issue", m.queued)
+	}
+	m.failOn = "fire"
+	m.run(t, []Event{withID(resolvedEv(at(10*time.Minute), ptr(at(11*time.Minute))), 3)})
+	if _, err := processGroup(context.Background(), m, []Event{withID(firing(at(20*time.Minute)), 4)}, cooldown, now); err == nil {
+		t.Fatal("fire error swallowed; the reopen would commit with its issue still skipped")
 	}
 }

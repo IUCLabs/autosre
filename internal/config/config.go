@@ -268,7 +268,7 @@ func (c Config) Validate() error {
 }
 
 var (
-	appIDRE      = regexp.MustCompile(`^[A-Za-z0-9]{1,64}$`)
+	appIDRE      = regexp.MustCompile(`^[A-Za-z0-9.]{1,64}$`)
 	annotationRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 )
 
@@ -304,9 +304,9 @@ func (c Config) validateIssues() error {
 			return fmt.Errorf("issue_allowed_repos[%d] must be owner/name, got %q", i, r)
 		}
 	}
-	// The label goes into a comma-separated GitHub filter, so a comma would split it.
-	if l := c.IssueLabel; l == "" || len(l) > 50 || strings.TrimSpace(l) != l || strings.ContainsAny(l, ",\n") {
-		return fmt.Errorf("issue_label must be 1 to 50 characters with no comma or surrounding space, got %q", l)
+	// GitHub caps label names at 50 characters.
+	if l := c.IssueLabel; l == "" || len(l) > 50 || strings.TrimSpace(l) != l || strings.ContainsRune(l, '\n') {
+		return fmt.Errorf("issue_label must be 1 to 50 characters with no newline or surrounding space, got %q", l)
 	}
 	for key, v := range map[string]string{"issue_repo_annotation": c.IssueRepoAnnotation, "issue_summary_annotation": c.IssueSummaryAnnotation} {
 		if !annotationRE.MatchString(v) {

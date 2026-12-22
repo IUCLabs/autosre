@@ -38,6 +38,8 @@ const (
 	maxInlineWait = 30 * time.Second
 	// rateLimitDefaultWait is GitHub's advice when a secondary limit gives no retry hint.
 	rateLimitDefaultWait = time.Minute
+	// createGap is GitHub's advised minimum spacing between mutating requests.
+	createGap = time.Second
 )
 
 // Error stages, also the values of the errors metric's stage label.
@@ -54,9 +56,7 @@ type APIError struct {
 	Stage      string
 	Status     int
 	RetryAfter time.Duration
-	// Ambiguous means the request may have taken effect, so it must not be blindly repeated.
-	Ambiguous bool
-	Err       error
+	Err        error
 }
 
 func (e *APIError) Error() string {
@@ -115,6 +115,10 @@ type Client struct {
 	mu       sync.Mutex
 	token    string
 	tokenExp time.Time
+
+	gate         sync.Mutex
+	blockedUntil time.Time
+	nextCreate   time.Time
 }
 
 // NewClient builds a Client; it makes no request until used.
@@ -224,7 +228,7 @@ func repoPath(repo string) (string, error) {
 	return "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name) + "/issues", nil
 }
 
-// CreateIssue opens an issue and returns its number; a 5xx or transport error is returned as ambiguous, never retried here.
+// CreateIssue opens an issue and returns its number; a 5xx or transport error may hide a created issue, so it is never retried here.
 func (c *Client) CreateIssue(ctx context.Context, repo string, in NewIssue) (int, error) {
 	p, err := repoPath(repo)
 	if err != nil {
@@ -234,6 +238,12 @@ func (c *Client) CreateIssue(ctx context.Context, repo string, in NewIssue) (int
 	if err != nil {
 		return 0, err
 	}
+	if err := c.blocked(StageCreate); err != nil {
+		return 0, err
+	}
+	if err := c.paceCreate(ctx); err != nil {
+		return 0, err
+	}
 	var out struct {
 		Number int `json:"number"`
 	}
@@ -241,7 +251,7 @@ func (c *Client) CreateIssue(ctx context.Context, repo string, in NewIssue) (int
 		return 0, err
 	}
 	if out.Number <= 0 {
-		return 0, &APIError{Stage: StageCreate, Ambiguous: true, Err: errors.New("create response has no issue number")}
+		return 0, &APIError{Stage: StageCreate, Err: errors.New("create response has no issue number")}
 	}
 	return out.Number, nil
 }
@@ -278,7 +288,7 @@ func (c *Client) FindByMarker(ctx context.Context, repo, marker string, since ti
 			if it.CreatedAt.Before(since) {
 				return 0, false, nil
 			}
-			if len(it.PullRequest) == 0 && strings.Contains(it.Body, marker) {
+			if isAbsent(it.PullRequest) && strings.Contains(it.Body, marker) {
 				return it.Number, true, nil
 			}
 		}
@@ -287,6 +297,48 @@ func (c *Client) FindByMarker(ctx context.Context, repo, marker string, since ti
 		}
 	}
 	return 0, false, &APIError{Stage: StageSearch, Err: errors.New("marker search exceeded page limit")}
+}
+
+func isAbsent(raw json.RawMessage) bool {
+	return len(raw) == 0 || bytes.Equal(raw, []byte("null"))
+}
+
+var errRateLimited = errors.New("rate limited; request not sent")
+
+// blocked refuses to send while a rate limit GitHub reported to any caller is still running.
+func (c *Client) blocked(stage string) error {
+	c.gate.Lock()
+	defer c.gate.Unlock()
+	if wait := c.blockedUntil.Sub(c.now()); wait > 0 {
+		return &APIError{Stage: stage, Status: http.StatusTooManyRequests, RetryAfter: wait, Err: errRateLimited}
+	}
+	return nil
+}
+
+func (c *Client) block(wait time.Duration) {
+	c.gate.Lock()
+	defer c.gate.Unlock()
+	if until := c.now().Add(wait); until.After(c.blockedUntil) {
+		c.blockedUntil = until
+	}
+}
+
+// paceCreate reserves the next create slot before sleeping, so concurrent callers queue without holding the lock.
+func (c *Client) paceCreate(ctx context.Context) error {
+	c.gate.Lock()
+	now := c.now()
+	slot := now
+	if c.nextCreate.After(now) {
+		slot = c.nextCreate
+	}
+	c.nextCreate = slot.Add(createGap)
+	c.gate.Unlock()
+	if wait := slot.Sub(now); wait > 0 {
+		if err := c.sleep(ctx, wait); err != nil {
+			return &APIError{Stage: StageCreate, Err: err}
+		}
+	}
+	return nil
 }
 
 // do sends one request with retries: rate limits are always retried (GitHub rejected the request), 5xx and transport errors only when retrySafe.
@@ -301,6 +353,9 @@ func (c *Client) do(ctx context.Context, stage, method, path string, q url.Value
 	u := *c.base
 	u.Path = strings.TrimRight(u.Path, "/") + path
 	u.RawQuery = q.Encode()
+	if err := c.blocked(stage); err != nil {
+		return err
+	}
 	backoff := time.Second
 	for attempt := 0; ; attempt++ {
 		status, wait, err := c.once(ctx, method, u.String(), payload, bearer, want, out)
@@ -313,14 +368,15 @@ func (c *Client) do(ctx context.Context, stage, method, path string, q url.Value
 		last := attempt >= c.maxRetries || ctx.Err() != nil
 		switch {
 		case status == want:
-			return &APIError{Stage: stage, Status: status, Ambiguous: !retrySafe, Err: err}
+			return &APIError{Stage: stage, Status: status, Err: err}
 		case wait > 0:
+			c.block(wait)
 			if last || wait > maxInlineWait {
 				return &APIError{Stage: stage, Status: status, RetryAfter: wait}
 			}
 		case status >= 500 || status == 0:
 			if !retrySafe || last {
-				return &APIError{Stage: stage, Status: status, Ambiguous: !retrySafe, Err: transportErr(status, err)}
+				return &APIError{Stage: stage, Status: status, Err: transportErr(status, err)}
 			}
 			wait = backoff
 			backoff *= 2

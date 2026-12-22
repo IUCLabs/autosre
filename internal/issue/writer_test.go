@@ -431,3 +431,35 @@ func TestNewWriterValidates(t *testing.T) {
 		t.Fatal("a row's GitHub calls must finish inside its lease")
 	}
 }
+
+func TestWriterStopsPassAtRateLimit(t *testing.T) {
+	h := newHarness(t)
+	h.gh.createHook = func(n int) *fakeResponse {
+		if n == 1 {
+			return &fakeResponse{status: 429, header: map[string]string{"Retry-After": "900"}}
+		}
+		return nil
+	}
+	w, _ := h.writer(t, nil)
+	for _, name := range []string{"A", "B", "C"} {
+		h.store.add(true, alert(name), nil)
+	}
+	if n := w.RunOnce(context.Background()); n != 1 {
+		t.Fatalf("handled %d rows, want the pass to end at the rate limit", n)
+	}
+	if h.gh.count(&h.gh.creates) != 1 || h.store.row(2).Attempts != 0 || h.store.row(3).Attempts != 0 {
+		t.Fatalf("creates=%d: rows after the rate limit were claimed", h.gh.count(&h.gh.creates))
+	}
+	h.clock.Advance(time.Minute)
+	if n := w.RunOnce(context.Background()); n != 1 || h.gh.count(&h.gh.creates) != 1 {
+		t.Fatalf("handled=%d creates=%d: the client must refuse to send while blocked", n, h.gh.count(&h.gh.creates))
+	}
+	if r := h.store.row(2); r.state != "pending" || r.next.Sub(h.clock.Now()) != 14*time.Minute {
+		t.Fatalf("blocked row next attempt in %s, want the remaining 14m", r.next.Sub(h.clock.Now()))
+	}
+	h.clock.Advance(15 * time.Minute)
+	w.RunOnce(context.Background())
+	if h.gh.total() != 3 {
+		t.Fatalf("issues = %d after the limit lifted, want 3", h.gh.total())
+	}
+}

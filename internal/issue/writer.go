@@ -84,6 +84,7 @@ func (w *Writer) Run(ctx context.Context) {
 }
 
 // RunOnce claims and handles up to BatchSize rows one at a time, so each lease only has to cover one row's calls.
+// It ends the pass at a rate limit rather than spend more rows' attempts against it.
 func (w *Writer) RunOnce(ctx context.Context) int {
 	done := 0
 	for done < w.o.BatchSize && ctx.Err() == nil {
@@ -105,8 +106,11 @@ func (w *Writer) RunOnce(ctx context.Context) int {
 			return done
 		}
 		for _, j := range jobs {
-			w.handle(ctx, j, token)
+			limited := w.handle(ctx, j, token)
 			done++
+			if limited {
+				return done
+			}
 		}
 	}
 	return done
@@ -120,7 +124,8 @@ func leaseToken() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-func (w *Writer) handle(parent context.Context, j Job, token string) {
+// handle reports whether GitHub rate limited the row.
+func (w *Writer) handle(parent context.Context, j Job, token string) bool {
 	ctx, cancel := context.WithTimeout(parent, workTimeout)
 	defer cancel()
 	log := w.o.Log.With("incident_id", j.IncidentID, "ref", j.Ref)
@@ -128,10 +133,10 @@ func (w *Writer) handle(parent context.Context, j Job, token string) {
 	if !j.Fired && !w.o.OpenedResolved {
 		if err := w.o.Store.Skipped(w.recordCtx(parent), j.IncidentID, token, SkipOpenedResolved); err != nil {
 			w.recordFailed(log, err)
-			return
+			return false
 		}
 		w.o.Metrics.skipped.WithLabelValues(SkipOpenedResolved).Inc()
-		return
+		return false
 	}
 
 	repo := j.Repo
@@ -140,7 +145,7 @@ func (w *Writer) handle(parent context.Context, j Job, token string) {
 		ok, err := w.o.Store.SetRepo(w.recordCtx(parent), j.IncidentID, token, r)
 		if err != nil || !ok {
 			w.recordFailed(log, errors.Join(err, leaseErr(ok)))
-			return
+			return false
 		}
 		if reason != "" {
 			w.o.Metrics.fallback.WithLabelValues(reason).Inc()
@@ -154,35 +159,33 @@ func (w *Writer) handle(parent context.Context, j Job, token string) {
 	if j.Attempts > 1 {
 		n, found, err := w.o.GitHub.FindByMarker(ctx, repo, marker, j.FirstAttemptAt.Add(-searchSkew))
 		if err != nil {
-			w.fail(parent, log, j, token, StageSearch, err)
-			return
+			return w.fail(parent, log, j, token, StageSearch, err)
 		}
 		if found {
 			if w.record(parent, log, j, token, repo, n) {
 				w.o.Metrics.recovered.Inc()
 				log.Info("issue recovered by marker", "repo", repo, "number", n)
 			}
-			return
+			return false
 		}
 	}
 
 	r, err := Render(j.Ref, j.Labels, j.Annotations, w.o.SummaryAnnotation)
 	if err != nil {
-		w.fail(parent, log, j, token, StageCreate, err)
-		return
+		return w.fail(parent, log, j, token, StageCreate, err)
 	}
 	if r.SummaryDropped {
 		w.o.Metrics.summaryDropped.Inc()
 	}
 	n, err := w.o.GitHub.CreateIssue(ctx, repo, NewIssue{Title: r.Title, Body: r.Body, Labels: []string{w.o.Label}})
 	if err != nil {
-		w.fail(parent, log, j, token, StageCreate, err)
-		return
+		return w.fail(parent, log, j, token, StageCreate, err)
 	}
 	if w.record(parent, log, j, token, repo, n) {
 		w.o.Metrics.created.Inc()
 		log.Info("issue created", "repo", repo, "number", n)
 	}
+	return false
 }
 
 // record stores the issue number; on failure the lease lapses and the next claim's marker search adopts the issue.
@@ -215,7 +218,7 @@ func (w *Writer) recordCtx(parent context.Context) context.Context {
 	return ctx
 }
 
-func (w *Writer) fail(parent context.Context, log *slog.Logger, j Job, token, stage string, err error) {
+func (w *Writer) fail(parent context.Context, log *slog.Logger, j Job, token, stage string, err error) bool {
 	var apiErr *APIError
 	var wait time.Duration
 	if errors.As(err, &apiErr) {
@@ -228,6 +231,7 @@ func (w *Writer) fail(parent context.Context, log *slog.Logger, j Job, token, st
 	if ferr := w.o.Store.Failed(w.recordCtx(parent), j.IncidentID, token, stage, retryIn); ferr != nil {
 		w.recordFailed(log, ferr)
 	}
+	return wait > 0
 }
 
 // Backoff doubles from retryBase per attempt, capped at retryMax.

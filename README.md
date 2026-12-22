@@ -50,7 +50,7 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `github_timeout` | `AUTOSRE_GITHUB_TIMEOUT` | `10s` per request (`1s` to `1m`) |
 | `issue_default_repo` | `AUTOSRE_ISSUE_DEFAULT_REPO` | `IUCLabs/argocd-apps`; always allowed |
 | `issue_allowed_repos` | `AUTOSRE_ISSUE_ALLOWED_REPOS` (comma-separated) | `[IUCLabs/argocd-apps]`; `owner/name` repos a rule may route to |
-| `issue_label` | `AUTOSRE_ISSUE_LABEL` | `sre-incident` (1 to 50 characters, no comma) |
+| `issue_label` | `AUTOSRE_ISSUE_LABEL` | `sre-incident` (1 to 50 characters, no newline or surrounding space) |
 | `issue_repo_annotation` | `AUTOSRE_ISSUE_REPO_ANNOTATION` | `sre_issue_repo` |
 | `issue_summary_annotation` | `AUTOSRE_ISSUE_SUMMARY_ANNOTATION` | `sre_public_summary` |
 | `issue_interval` | `AUTOSRE_ISSUE_INTERVAL` | `30s` (at least `1s`) |
@@ -92,7 +92,7 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 - A resolve with no incident to close (its firing was missed or has not been processed yet) records an incident that is already resolved.
 - An event older than the latest incident's first alert, ignored because it belongs to an earlier incident, is marked processed with no `incident_id`.
 - Fingerprints are locked in advisory-lock-key order (then fingerprint), so two replicas never take two colliding keys in opposite orders.
-- While the issue writer is enabled, every new incident queues an `issues` row in the same transaction. Reopens queue nothing.
+- While the issue writer is enabled, every new incident queues an `issues` row in the same transaction. Reopens queue nothing, but a reopen of a resolve-only incident marks its row as fired in the same transaction.
 
 | Metric | Labels |
 | --- | --- |
@@ -111,9 +111,9 @@ With `github_app_id` set, every replica runs an issue writer that, each `issue_i
 - **Crash recovery.** Every attempt after the first lists the target repo's issues created since the first attempt (newest first, all states, at most 10 pages, failing closed past that) and adopts one whose body holds the row's hidden marker instead of creating another. This covers a process dying between the create and the database write, and a create answered with a 5xx or a timeout, which is never retried blindly. The list endpoint is used because the search index lags new issues.
 - **Routing.** The rule annotation `issue_repo_annotation` names `owner/name`. A missing, malformed or non-allowlisted value falls back to `issue_default_repo` and is counted. The repo is pinned at the first attempt, so a later annotation change cannot send the recovery search elsewhere.
 - **Template only.** The title is `Alert: <alertname>` and the body holds the alert name, the severity, the opaque reference `inc-<16 hex>`, and a fixed sentence. An alert name that is not an identifier is replaced, and a severity outside `critical`, `error`, `warning`, `info` and `none` shows as `unspecified`. The `issue_summary_annotation` is included only if it is plain prose under 500 characters with no label value, dotted token (hostname, IP, URL), letter-and-digit token, `/`, `@`, `#`, markup or link; otherwise it is dropped and counted. No other label or annotation value is read. The body starts with `<!-- sre-incident:<ref> -->`, and the issue gets the fixed `issue_label`.
-- **Reopens** add nothing: the incident already has its issue, and comments would let a flapping alert spam it. The reopen count stays in the database.
-- **Resolve-only incidents** (`opened_resolved`, where a resolve arrived with no firing seen) are marked `skipped` unless `issue_opened_resolved` is true.
-- **Retries.** A failed row backs off from 30s, doubling up to 1h. A rate limit (429, or 403 with `Retry-After`, `x-ratelimit-remaining: 0` or a secondary-limit message) waits as GitHub asks: inline up to 30s, otherwise as the row's next attempt. Token and list calls retry 5xx inline. Other 4xx responses are not retried inline. Response bodies are never logged.
+- **Reopens** add no second issue or comment, which would let a flapping alert spam it; the reopen count stays in the database.
+- **Resolve-only incidents** (`opened_resolved`, where a resolve arrived with no firing seen) are marked `skipped` unless `issue_opened_resolved` is true. If one refires inside the cooldown, the reopen marks its row fired and pending again (even if already skipped), so it gets an issue like any firing incident.
+- **Retries.** A failed row backs off from 30s, doubling up to 1h. A rate limit (429, or 403 with `Retry-After`, `x-ratelimit-remaining: 0` or a secondary-limit message) waits as GitHub asks: inline up to 30s, otherwise as the row's next attempt. Until it lifts, the client sends no request (token, list or create) and the writer ends its pass. Creates go out at least 1s apart. Token and list calls retry 5xx inline. Other 4xx responses are not retried inline. Response bodies are never logged.
 - Storm limits (2.5) and leader election (2.6) are not here yet; every replica runs the writer, which the lease makes safe.
 
 | Metric | Labels |

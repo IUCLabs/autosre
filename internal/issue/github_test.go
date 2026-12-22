@@ -51,7 +51,7 @@ func TestClientDropsRejectedToken(t *testing.T) {
 	gh.mu.Unlock()
 	_, err := cl.CreateIssue(ctx, "o/r", NewIssue{Title: "t"})
 	var apiErr *APIError
-	if !errors.As(err, &apiErr) || apiErr.Status != 401 || apiErr.Ambiguous {
+	if !errors.As(err, &apiErr) || apiErr.Status != 401 {
 		t.Fatalf("err = %v", err)
 	}
 	if _, err := cl.CreateIssue(ctx, "o/r", NewIssue{Title: "t"}); err != nil {
@@ -86,7 +86,7 @@ func TestClientRateLimits(t *testing.T) {
 			n, err := cl.CreateIssue(context.Background(), "o/r", NewIssue{Title: "t"})
 			if tc.wantSleep == 0 {
 				var apiErr *APIError
-				if !errors.As(err, &apiErr) || apiErr.RetryAfter != rateLimitDefaultWait || apiErr.Ambiguous {
+				if !errors.As(err, &apiErr) || apiErr.RetryAfter != rateLimitDefaultWait {
 					t.Fatalf("err = %v; a hintless rate limit must defer a minute to the row backoff", err)
 				}
 				return
@@ -109,7 +109,7 @@ func TestClientDoesNotRetryPermanentErrors(t *testing.T) {
 		}
 		_, err := gh.client(t, nil).CreateIssue(context.Background(), "o/r", NewIssue{Title: "t"})
 		var apiErr *APIError
-		if !errors.As(err, &apiErr) || apiErr.Status != status || apiErr.RetryAfter != 0 || apiErr.Ambiguous {
+		if !errors.As(err, &apiErr) || apiErr.Status != status || apiErr.RetryAfter != 0 {
 			t.Fatalf("%d: err = %v", status, err)
 		}
 		if strings.Contains(err.Error(), "secret-host") {
@@ -140,7 +140,7 @@ func TestClientRetriesSafeCallsOn5xx(t *testing.T) {
 	gh.listHook = func(int) *fakeResponse { return &fakeResponse{status: 500} }
 	_, _, err = gh.client(t, nil).FindByMarker(context.Background(), "o/r", "m", newClock().Now())
 	var apiErr *APIError
-	if !errors.As(err, &apiErr) || apiErr.Stage != StageSearch || apiErr.Ambiguous {
+	if !errors.As(err, &apiErr) || apiErr.Stage != StageSearch {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -226,5 +226,120 @@ func TestNewClientValidates(t *testing.T) {
 	c, err := NewClient(ClientOptions{BaseURL: "https://api.github.com", AppID: "1", InstallationID: 1, Key: k, Timeout: 7 * time.Second})
 	if err != nil || c.http.Timeout != 7*time.Second {
 		t.Fatalf("timeout not applied: %v", err)
+	}
+}
+
+// One rate limit holds back every later call on the client, token mints included, without a request reaching GitHub.
+func TestClientRateLimitBlocksAllCalls(t *testing.T) {
+	c := newClock()
+	gh := newFakeGitHub(t, c)
+	gh.tokenHook = func(n int) *fakeResponse {
+		if n == 1 {
+			return &fakeResponse{status: 429, header: map[string]string{"Retry-After": "900"}}
+		}
+		return nil
+	}
+	cl := gh.client(t, nil)
+	ctx := context.Background()
+	wantBlocked := func(err error, stage string) {
+		t.Helper()
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.Stage != stage || apiErr.RetryAfter <= 0 || apiErr.RetryAfter > 900*time.Second {
+			t.Fatalf("err = %v, want a %s rate limit", err, stage)
+		}
+	}
+	_, err := cl.CreateIssue(ctx, "o/r", NewIssue{Title: "t"})
+	wantBlocked(err, StageToken)
+	c.Advance(time.Minute)
+	_, err = cl.CreateIssue(ctx, "o/r", NewIssue{Title: "t"})
+	wantBlocked(err, StageToken)
+	_, _, err = cl.FindByMarker(ctx, "o/r", "m", c.Now())
+	wantBlocked(err, StageToken)
+	if tc, cr, ls := gh.count(&gh.tokenCalls), gh.count(&gh.creates), gh.count(&gh.lists); tc != 1 || cr != 0 || ls != 0 {
+		t.Fatalf("requests sent while blocked: tokens=%d creates=%d lists=%d", tc, cr, ls)
+	}
+	c.Advance(14 * time.Minute)
+	if _, err := cl.CreateIssue(ctx, "o/r", NewIssue{Title: "t"}); err != nil {
+		t.Fatalf("still blocked after Retry-After: %v", err)
+	}
+
+	gh.createHook = func(int) *fakeResponse {
+		return &fakeResponse{status: 403, header: map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": strconv.FormatInt(c.Now().Add(10*time.Minute).Unix(), 10)}}
+	}
+	_, err = cl.CreateIssue(ctx, "o/r", NewIssue{Title: "t"})
+	wantBlocked(err, StageCreate)
+	_, _, err = cl.FindByMarker(ctx, "o/r", "m", c.Now())
+	wantBlocked(err, StageSearch)
+	if ls := gh.count(&gh.lists); ls != 0 {
+		t.Fatalf("list sent while blocked: %d", ls)
+	}
+}
+
+func TestClientPacesCreates(t *testing.T) {
+	c := newClock()
+	gh := newFakeGitHub(t, c)
+	var sleeps []time.Duration
+	cl, err := NewClient(ClientOptions{
+		BaseURL: gh.srv.URL, AppID: gh.appID, InstallationID: 99, Key: appKey(t), Timeout: 5 * time.Second, Now: c.Now,
+		Sleep: func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			c.Advance(d)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for range 3 {
+		if _, err := cl.CreateIssue(ctx, "o/r", NewIssue{Title: "t"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := cl.FindByMarker(ctx, "o/r", "m", c.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !reflect.DeepEqual(sleeps, []time.Duration{createGap, createGap}) {
+		t.Fatalf("sleeps = %v, want creates a second apart and reads unpaced", sleeps)
+	}
+	c.Advance(5 * time.Second)
+	if _, err := cl.CreateIssue(ctx, "o/r", NewIssue{Title: "t"}); err != nil || len(sleeps) != 2 {
+		t.Fatalf("create after a quiet gap slept: %v %v", sleeps, err)
+	}
+}
+
+func TestClientPaceHonoursCancel(t *testing.T) {
+	c := newClock()
+	gh := newFakeGitHub(t, c)
+	cl, err := NewClient(ClientOptions{BaseURL: gh.srv.URL, AppID: gh.appID, InstallationID: 99, Key: appKey(t), Timeout: 5 * time.Second, Now: c.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cl.CreateIssue(context.Background(), "o/r", NewIssue{Title: "t"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = cl.CreateIssue(ctx, "o/r", NewIssue{Title: "t"})
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) >= createGap {
+		t.Fatalf("err=%v after %s; cancellation must cut the pacing wait", err, time.Since(start))
+	}
+	if n := gh.count(&gh.creates); n != 1 {
+		t.Fatalf("creates = %d, want the cancelled one unsent", n)
+	}
+}
+
+func TestFindByMarkerTreatsNullPullRequestAsIssue(t *testing.T) {
+	c := newClock()
+	gh := newFakeGitHub(t, c)
+	created := c.Now().Format(time.RFC3339)
+	gh.listHook = func(int) *fakeResponse {
+		return &fakeResponse{status: 200, body: `[{"number":8,"body":"m","created_at":"` + created + `","pull_request":{"url":"x"}},` +
+			`{"number":7,"body":"m","created_at":"` + created + `","pull_request":null}]`}
+	}
+	n, found, err := gh.client(t, nil).FindByMarker(context.Background(), "o/r", "m", c.Now())
+	if err != nil || !found || n != 7 {
+		t.Fatalf("n=%d found=%v err=%v", n, found, err)
 	}
 }

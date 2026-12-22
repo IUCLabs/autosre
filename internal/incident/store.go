@@ -42,6 +42,11 @@ const markSQL = `UPDATE inbox SET processed_at = now(), incident_id = $2 WHERE i
 // enqueueIssueSQL queues the issue writer in the incident's own transaction, so an incident and its issue row commit together.
 const enqueueIssueSQL = `INSERT INTO issues (incident_id, ref, fired) VALUES ($1, $2, $3) ON CONFLICT (incident_id) DO NOTHING`
 
+// fireIssueSQL re-arms a resolve-only incident's row on refire; dropping the lease fences out a writer about to skip it.
+const fireIssueSQL = `UPDATE issues
+SET fired = true, state = 'pending', skip_reason = NULL, lease_token = NULL, lease_until = NULL, next_attempt_at = now(), updated_at = now()
+WHERE incident_id = $1 AND NOT fired AND state IN ('pending', 'skipped')`
+
 const openCountSQL = `SELECT count(*) FROM incidents WHERE state = 'open'`
 
 // lockClass keeps fingerprint locks in the two-key advisory space, apart from golib's single-key migration lock.
@@ -60,6 +65,7 @@ type stateTx interface {
 	update(ctx context.Context, inc *Incident) error
 	markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error
 	enqueueIssue(ctx context.Context, incidentID int64, fired bool) error
+	fireIssue(ctx context.Context, incidentID int64) error
 }
 
 // pgState writes issue rows only when issues is set, so a disabled writer leaves no backlog to flood GitHub when enabled.
@@ -157,6 +163,14 @@ func (s pgState) enqueueIssue(ctx context.Context, incidentID int64, fired bool)
 	return err
 }
 
+func (s pgState) fireIssue(ctx context.Context, incidentID int64) error {
+	if !s.issues {
+		return nil
+	}
+	_, err := s.tx.Exec(ctx, fireIssueSQL, incidentID)
+	return err
+}
+
 // NewRef returns an opaque public incident reference that reveals neither the fingerprint nor the row id.
 func NewRef() (string, error) {
 	var b [8]byte
@@ -201,8 +215,15 @@ func processGroup(ctx context.Context, st stateTx, events []Event, cooldown time
 						return nil, err
 					}
 				}
-			} else if err := st.update(ctx, next); err != nil {
-				return nil, err
+			} else {
+				if err := st.update(ctx, next); err != nil {
+					return nil, err
+				}
+				if out == Reopened {
+					if err := st.fireIssue(ctx, next.ID); err != nil {
+						return nil, err
+					}
+				}
 			}
 			cur = next
 		}

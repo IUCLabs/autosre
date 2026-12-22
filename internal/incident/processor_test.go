@@ -290,6 +290,53 @@ func TestProcessOnceQueuesIssueOnlyWhenEnabled(t *testing.T) {
 	}
 }
 
+// A resolve-only incident queued an unfired row; its refire inside the cooldown must re-arm that row in the same transaction.
+func TestProcessOnceReopenFiresQueuedIssue(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		var fired [][]any
+		db := &pgfake.DB{Handler: func(sql string, args []any) ([][]any, error) {
+			switch sql {
+			case claimSQL:
+				return [][]any{inboxRow(1, "aa", statusFiring, t0)}, nil
+			case latestSQL:
+				return [][]any{{int64(9), StateResolved, map[string]string{}, map[string]string{}, at(-time.Hour), at(-time.Hour), at(-10 * time.Minute), 0}}, nil
+			case updateSQL:
+				return [][]any{{}}, nil
+			case fireIssueSQL:
+				fired = append(fired, args)
+			}
+			return nil, nil
+		}}
+		m := NewMetrics(prometheus.NewRegistry())
+		p, err := NewProcessor(Options{DB: db, Cooldown: cooldown, Interval: time.Hour, Metrics: m, Log: quietLog(), Now: func() time.Time { return now }, Issues: enabled})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := p.ProcessOnce(context.Background())
+		if err != nil || st.Outcomes[Reopened] != 1 {
+			t.Fatalf("stats=%+v err=%v", st, err)
+		}
+		if !enabled {
+			if len(fired) != 0 {
+				t.Fatalf("disabled writer touched issues: %v", fired)
+			}
+			continue
+		}
+		if !reflect.DeepEqual(fired, [][]any{{int64(9)}}) {
+			t.Fatalf("fire args = %v", fired)
+		}
+		want := []string{"begin", claimSQL, "savepoint", lockSQL, latestSQL, updateSQL, fireIssueSQL, markSQL, "release", "commit"}
+		if got := db.Log(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("statements:\n got %q\nwant %q", got, want)
+		}
+	}
+	for _, want := range []string{"fired = true", "state = 'pending'", "skip_reason = NULL", "lease_token = NULL", "NOT fired", "state IN ('pending', 'skipped')"} {
+		if !strings.Contains(fireIssueSQL, want) {
+			t.Errorf("fireIssueSQL lacks %q", want)
+		}
+	}
+}
+
 func TestNewRefIsRandom(t *testing.T) {
 	seen := map[string]bool{}
 	for range 1000 {
