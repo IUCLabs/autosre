@@ -37,12 +37,12 @@ func TestLoadDefaultsWithoutFile(t *testing.T) {
 }
 
 func TestLoadFileOverridesDefaults(t *testing.T) {
-	p := writeFile(t, "listen_addr: 127.0.0.1:9000\nlog_level: debug\nshutdown_timeout: 5s\n")
+	p := writeFile(t, "listen_addr: 127.0.0.1:9000\nlog_level: debug\nshutdown_delay: 2s\nshutdown_timeout: 5s\n")
 	cfg, err := Load(p, env(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ListenAddr != "127.0.0.1:9000" || cfg.LogLevel != "debug" || cfg.ShutdownTimeout != 5*time.Second {
+	if cfg.ListenAddr != "127.0.0.1:9000" || cfg.LogLevel != "debug" || cfg.ShutdownDelay != 2*time.Second || cfg.ShutdownTimeout != 5*time.Second {
 		t.Fatalf("file values not applied: %+v", cfg)
 	}
 	if cfg.LogFormat != "json" {
@@ -66,12 +66,13 @@ func TestEnvOverridesFile(t *testing.T) {
 		"AUTOSRE_LISTEN_ADDR":      ":9100",
 		"AUTOSRE_LOG_FORMAT":       "text",
 		"AUTOSRE_LOG_LEVEL":        "WARN",
+		"AUTOSRE_SHUTDOWN_DELAY":   "0s",
 		"AUTOSRE_SHUTDOWN_TIMEOUT": "2s",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Config{ListenAddr: ":9100", LogFormat: "text", LogLevel: "WARN", ShutdownTimeout: 2 * time.Second}
+	want := Config{ListenAddr: ":9100", LogFormat: "text", LogLevel: "WARN", ShutdownDelay: 0, ShutdownTimeout: 2 * time.Second}
 	if cfg != want {
 		t.Fatalf("got %+v, want %+v", cfg, want)
 	}
@@ -98,7 +99,14 @@ func TestLoadErrors(t *testing.T) {
 		"bad level":         {file: "log_level: loud\n", want: "log_level"},
 		"bad format":        {file: "log_format: xml\n", want: "log_format"},
 		"zero timeout":      {file: "shutdown_timeout: 0s\n", want: "shutdown_timeout"},
+		"bare int timeout":  {file: "shutdown_timeout: 30\n", want: "parse config"},
+		"ns timeout":        {file: "shutdown_timeout: 30ns\n", want: "shutdown_timeout"},
+		"sub-second env":    {env: map[string]string{"AUTOSRE_SHUTDOWN_TIMEOUT": "500ms"}, want: "shutdown_timeout"},
+		"bare int delay":    {file: "shutdown_delay: 5\n", want: "parse config"},
+		"sub-second delay":  {file: "shutdown_delay: 500ms\n", want: "shutdown_delay"},
+		"negative delay":    {file: "shutdown_delay: -1s\n", want: "shutdown_delay"},
 		"bad env duration":  {env: map[string]string{"AUTOSRE_SHUTDOWN_TIMEOUT": "soon"}, want: "AUTOSRE_SHUTDOWN_TIMEOUT"},
+		"bad env delay":     {env: map[string]string{"AUTOSRE_SHUTDOWN_DELAY": "soon"}, want: "AUTOSRE_SHUTDOWN_DELAY"},
 		"empty listen addr": {file: "listen_addr: \"\"\n", want: "listen_addr"},
 	}
 	for name, tc := range cases {

@@ -30,6 +30,8 @@ commands:
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	// A second signal during the drain kills the process.
+	context.AfterFunc(ctx, stop)
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
@@ -89,7 +91,9 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 		Logger:   log,
 	})
 	if err != nil {
-		return err
+		// pgx errors carry the database host and user, so only debug sees them.
+		log.Debug("database startup failed", "err", err)
+		return errors.New("database startup failed; set log_level=debug for details")
 	}
 	defer pool.Close()
 
@@ -101,6 +105,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 		Log:             log,
 		Version:         version,
 		DB:              pool,
+		ShutdownDelay:   cfg.ShutdownDelay,
 		ShutdownTimeout: cfg.ShutdownTimeout,
 	})
 	return srv.Serve(ctx, ln)

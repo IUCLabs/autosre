@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -59,6 +60,21 @@ func TestReadyz(t *testing.T) {
 	}
 }
 
+func TestReadyzKeepsDatabaseErrorAtDebug(t *testing.T) {
+	var buf bytes.Buffer
+	s := New(Options{
+		Log: slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		DB:  fakeDB{err: errors.New("failed to connect to host=db.internal user=autosre")},
+	})
+	get(t, s.Handler(), http.MethodGet, "/readyz")
+	if !strings.Contains(buf.String(), "database unreachable") {
+		t.Fatalf("missing readiness warning: %q", buf.String())
+	}
+	if strings.Contains(buf.String(), "db.internal") {
+		t.Fatalf("database error logged above debug: %q", buf.String())
+	}
+}
+
 func TestReadyzFailsWhileDraining(t *testing.T) {
 	s := newTestServer(fakeDB{})
 	s.draining.Store(true)
@@ -90,7 +106,70 @@ func TestRoutesRejectWrongMethodAndPath(t *testing.T) {
 	}
 }
 
-func TestServeShutsDownOnCancel(t *testing.T) {
+func TestServeFailsReadinessDuringDelayThenShutsDown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(Options{
+		Log:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DB:              fakeDB{},
+		ShutdownDelay:   time.Second,
+		ShutdownTimeout: 5 * time.Second,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx, ln) }()
+
+	// Kubelet probes open a new connection each time.
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 2 * time.Second}
+	base := "http://" + ln.Addr().String()
+	status := func(path string) (int, error) {
+		resp, err := client.Get(base + path)
+		if err != nil {
+			return 0, err
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode, nil
+	}
+
+	if code, err := status("/readyz"); err != nil || code != http.StatusOK {
+		cancel()
+		t.Fatalf("live readyz = %d, %v; want 200", code, err)
+	}
+
+	cancel()
+	var code int
+	for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if code, err = status("/readyz"); err != nil {
+			t.Fatalf("readyz during shutdown delay: %v; listener must keep serving", err)
+		}
+		if code == http.StatusServiceUnavailable {
+			break
+		}
+	}
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("readyz during shutdown delay = %d, want 503", code)
+	}
+	if code, err := status("/healthz"); err != nil || code != http.StatusOK {
+		t.Errorf("healthz during shutdown delay = %d, %v; want 200", code, err)
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve returned %v, want nil on graceful shutdown", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after the shutdown delay")
+	}
+	if _, err := status("/healthz"); err == nil {
+		t.Error("listener still accepting after shutdown")
+	}
+}
+
+func TestServeWithoutDelayShutsDownPromptly(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -100,31 +179,17 @@ func TestServeShutsDownOnCancel(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(ctx, ln) }()
 
-	url := "http://" + ln.Addr().String() + "/healthz"
-	resp, err := http.Get(url)
-	if err != nil {
-		cancel()
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("live healthz = %d", resp.StatusCode)
-	}
-
 	cancel()
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Fatalf("Serve returned %v, want nil on graceful shutdown", err)
+			t.Fatalf("Serve returned %v, want nil", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Serve did not return after cancel")
+	case <-time.After(time.Second):
+		t.Fatal("Serve with zero delay did not return promptly")
 	}
 	if !s.draining.Load() {
 		t.Error("server did not mark itself draining")
-	}
-	if _, err := http.Get(url); err == nil {
-		t.Error("listener still accepting after shutdown")
 	}
 }
 

@@ -30,6 +30,7 @@ type Options struct {
 	Log             *slog.Logger
 	Version         string
 	DB              Pinger
+	ShutdownDelay   time.Duration
 	ShutdownTimeout time.Duration
 }
 
@@ -38,6 +39,7 @@ type Server struct {
 	log             *slog.Logger
 	db              Pinger
 	registry        *prometheus.Registry
+	shutdownDelay   time.Duration
 	shutdownTimeout time.Duration
 	draining        atomic.Bool
 }
@@ -64,6 +66,7 @@ func New(opts Options) *Server {
 		log:             log,
 		db:              opts.DB,
 		registry:        reg,
+		shutdownDelay:   opts.ShutdownDelay,
 		shutdownTimeout: opts.ShutdownTimeout,
 	}
 }
@@ -93,7 +96,8 @@ func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), readyTimeout)
 		defer cancel()
 		if err := s.db.Ping(ctx); err != nil {
-			s.log.Warn("readiness: database unreachable", "err", err)
+			s.log.Warn("readiness: database unreachable")
+			s.log.Debug("readiness: database ping failed", "err", err)
 			writeText(w, http.StatusServiceUnavailable, "database unreachable")
 			return
 		}
@@ -107,8 +111,8 @@ func writeText(w http.ResponseWriter, code int, body string) {
 	_, _ = fmt.Fprintln(w, body)
 }
 
-// Serve serves on ln until ctx is cancelled, then fails readiness and drains
-// in-flight requests within the shutdown timeout.
+// Serve serves on ln until ctx is cancelled, then fails readiness while still
+// serving for the shutdown delay, then drains within the shutdown timeout.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	srv := &http.Server{
 		Handler:           s.Handler(),
@@ -125,7 +129,14 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	}
 
 	s.draining.Store(true)
-	s.log.Info("shutting down", "timeout", s.shutdownTimeout)
+	s.log.Info("shutting down", "delay", s.shutdownDelay, "timeout", s.shutdownTimeout)
+	if s.shutdownDelay > 0 {
+		select {
+		case err := <-errc:
+			return fmt.Errorf("http server: %w", err)
+		case <-time.After(s.shutdownDelay):
+		}
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {

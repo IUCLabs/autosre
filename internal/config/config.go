@@ -26,8 +26,12 @@ type Config struct {
 	ListenAddr      string        `yaml:"listen_addr"`
 	LogLevel        string        `yaml:"log_level"`
 	LogFormat       string        `yaml:"log_format"`
+	ShutdownDelay   time.Duration `yaml:"shutdown_delay"`
 	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
 }
+
+// minDuration catches unit typos such as 30ns or 30ms meant as seconds.
+const minDuration = time.Second
 
 // Default returns the configuration used when neither file nor environment
 // sets a field.
@@ -36,6 +40,7 @@ func Default() Config {
 		ListenAddr:      ":8080",
 		LogLevel:        "info",
 		LogFormat:       "json",
+		ShutdownDelay:   5 * time.Second,
 		ShutdownTimeout: 30 * time.Second,
 	}
 }
@@ -83,13 +88,22 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	if v, ok := lookup(EnvPrefix + "LOG_FORMAT"); ok && v != "" {
 		cfg.LogFormat = v
 	}
-	if v, ok := lookup(EnvPrefix + "SHUTDOWN_TIMEOUT"); ok && v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return fmt.Errorf("invalid %sSHUTDOWN_TIMEOUT: %w", EnvPrefix, err)
-		}
-		cfg.ShutdownTimeout = d
+	if err := envDuration(lookup, "SHUTDOWN_DELAY", &cfg.ShutdownDelay); err != nil {
+		return err
 	}
+	return envDuration(lookup, "SHUTDOWN_TIMEOUT", &cfg.ShutdownTimeout)
+}
+
+func envDuration(lookup func(string) (string, bool), name string, dst *time.Duration) error {
+	v, ok := lookup(EnvPrefix + name)
+	if !ok || v == "" {
+		return nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return fmt.Errorf("invalid %s%s: %w", EnvPrefix, name, err)
+	}
+	*dst = d
 	return nil
 }
 
@@ -106,8 +120,11 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("log_format must be json or text, got %q", c.LogFormat)
 	}
-	if c.ShutdownTimeout <= 0 {
-		return fmt.Errorf("shutdown_timeout must be positive, got %s", c.ShutdownTimeout)
+	if c.ShutdownDelay != 0 && c.ShutdownDelay < minDuration {
+		return fmt.Errorf("shutdown_delay must be 0 or at least %s, got %s", minDuration, c.ShutdownDelay)
+	}
+	if c.ShutdownTimeout < minDuration {
+		return fmt.Errorf("shutdown_timeout must be at least %s, got %s", minDuration, c.ShutdownTimeout)
 	}
 	return nil
 }
