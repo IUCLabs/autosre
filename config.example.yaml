@@ -3,3 +3,10 @@ log_level: info
 log_format: json
 shutdown_delay: 5s
 shutdown_timeout: 30s
+webhook_max_body_bytes: 4194304
+alertmanager_urls:
+  - http://vmalertmanager-main-0.vmalertmanager-main.observability.svc:9093
+  - http://vmalertmanager-main-1.vmalertmanager-main.observability.svc:9093
+poll_interval: 1m
+poll_timeout: 10s
+poll_receiver: ""

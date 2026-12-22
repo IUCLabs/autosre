@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ func TestLoadDefaultsWithoutFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg != Default() {
+	if !reflect.DeepEqual(cfg, Default()) {
 		t.Fatalf("got %+v, want defaults %+v", cfg, Default())
 	}
 }
@@ -55,7 +56,7 @@ func TestLoadEmptyFileKeepsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg != Default() {
+	if !reflect.DeepEqual(cfg, Default()) {
 		t.Fatalf("got %+v", cfg)
 	}
 }
@@ -72,8 +73,9 @@ func TestEnvOverridesFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Config{ListenAddr: ":9100", LogFormat: "text", LogLevel: "WARN", ShutdownDelay: 0, ShutdownTimeout: 2 * time.Second}
-	if cfg != want {
+	want := Default()
+	want.ListenAddr, want.LogFormat, want.LogLevel, want.ShutdownDelay, want.ShutdownTimeout = ":9100", "text", "WARN", 0, 2*time.Second
+	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("got %+v, want %+v", cfg, want)
 	}
 }
@@ -108,6 +110,17 @@ func TestLoadErrors(t *testing.T) {
 		"bad env duration":  {env: map[string]string{"AUTOSRE_SHUTDOWN_TIMEOUT": "soon"}, want: "AUTOSRE_SHUTDOWN_TIMEOUT"},
 		"bad env delay":     {env: map[string]string{"AUTOSRE_SHUTDOWN_DELAY": "soon"}, want: "AUTOSRE_SHUTDOWN_DELAY"},
 		"empty listen addr": {file: "listen_addr: \"\"\n", want: "listen_addr"},
+		"short token":       {env: map[string]string{"AUTOSRE_WEBHOOK_TOKEN": "short"}, want: "AUTOSRE_WEBHOOK_TOKEN"},
+		"token in yaml":     {file: "webhook_token: abcdefghijklmnopqrstuvwxyz\n", want: "webhook_token"},
+		"tiny body limit":   {file: "webhook_max_body_bytes: 10\n", want: "webhook_max_body_bytes"},
+		"bad body env":      {env: map[string]string{"AUTOSRE_WEBHOOK_MAX_BODY_BYTES": "4MiB"}, want: "AUTOSRE_WEBHOOK_MAX_BODY_BYTES"},
+		"url no scheme":     {file: "alertmanager_urls: [am:9093]\n", want: "alertmanager_urls[0]"},
+		"url with creds":    {env: map[string]string{"AUTOSRE_ALERTMANAGER_URLS": "http://a:9093,http://u:p@b:9093"}, want: "alertmanager_urls[1]"},
+		"url with query":    {file: "alertmanager_urls: [\"http://am:9093/?x=1\"]\n", want: "alertmanager_urls[0]"},
+		"sub-second poll":   {file: "poll_interval: 500ms\n", want: "poll_interval"},
+		"timeout > poll":    {file: "poll_interval: 5s\npoll_timeout: 10s\n", want: "poll_timeout"},
+		"bad poll env":      {env: map[string]string{"AUTOSRE_POLL_TIMEOUT": "soon"}, want: "AUTOSRE_POLL_TIMEOUT"},
+		"bad receiver":      {file: "poll_receiver: \"(\"\n", want: "poll_receiver"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -157,5 +170,33 @@ func TestLoggerHonoursFormatAndLevel(t *testing.T) {
 	log.Warn("plain")
 	if !strings.Contains(buf.String(), "msg=plain") {
 		t.Fatalf("want text handler output, got %q", buf.String())
+	}
+}
+
+func TestInboxSettings(t *testing.T) {
+	p := writeFile(t, "alertmanager_urls: [\"http://am-0:9093\"]\npoll_interval: 30s\npoll_timeout: 5s\nwebhook_max_body_bytes: 2048\npoll_receiver: autosre\n")
+	cfg, err := Load(p, env(map[string]string{
+		"AUTOSRE_WEBHOOK_TOKEN":     "0123456789abcdef",
+		"AUTOSRE_ALERTMANAGER_URLS": " http://am-0:9093 , https://am-1:9093/prefix ,",
+		"AUTOSRE_POLL_INTERVAL":     "2m",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WebhookToken != "0123456789abcdef" || cfg.WebhookMaxBodyBytes != 2048 || cfg.PollReceiver != "autosre" {
+		t.Fatalf("inbox values not applied: %+v", cfg)
+	}
+	if !reflect.DeepEqual(cfg.AlertmanagerURLs, []string{"http://am-0:9093", "https://am-1:9093/prefix"}) {
+		t.Fatalf("urls = %q", cfg.AlertmanagerURLs)
+	}
+	if cfg.PollInterval != 2*time.Minute || cfg.PollTimeout != 5*time.Second {
+		t.Fatalf("poll durations = %s/%s", cfg.PollInterval, cfg.PollTimeout)
+	}
+}
+
+func TestShortTokenErrorDoesNotEchoToken(t *testing.T) {
+	_, err := Load("", env(map[string]string{"AUTOSRE_WEBHOOK_TOKEN": "s3cr3t-value"}))
+	if err == nil || strings.Contains(err.Error(), "s3cr3t-value") {
+		t.Fatalf("err = %v", err)
 	}
 }

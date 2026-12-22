@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,7 +31,18 @@ type Config struct {
 	LogFormat       string        `yaml:"log_format"`
 	ShutdownDelay   time.Duration `yaml:"shutdown_delay"`
 	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
+
+	// WebhookToken is the Alertmanager webhook bearer token; env only, empty disables the webhook.
+	WebhookToken        string        `yaml:"-"`
+	WebhookMaxBodyBytes int64         `yaml:"webhook_max_body_bytes"`
+	AlertmanagerURLs    []string      `yaml:"alertmanager_urls"`
+	PollInterval        time.Duration `yaml:"poll_interval"`
+	PollTimeout         time.Duration `yaml:"poll_timeout"`
+	PollReceiver        string        `yaml:"poll_receiver"`
 }
+
+// minWebhookTokenLen rejects guessable tokens.
+const minWebhookTokenLen = 16
 
 // minDuration catches unit typos such as 30ns or 30ms meant as seconds.
 const minDuration = time.Second
@@ -42,6 +56,10 @@ func Default() Config {
 		LogFormat:       "json",
 		ShutdownDelay:   5 * time.Second,
 		ShutdownTimeout: 30 * time.Second,
+
+		WebhookMaxBodyBytes: 4 << 20,
+		PollInterval:        time.Minute,
+		PollTimeout:         10 * time.Second,
 	}
 }
 
@@ -88,10 +106,38 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	if v, ok := lookup(EnvPrefix + "LOG_FORMAT"); ok && v != "" {
 		cfg.LogFormat = v
 	}
-	if err := envDuration(lookup, "SHUTDOWN_DELAY", &cfg.ShutdownDelay); err != nil {
-		return err
+	if v, ok := lookup(EnvPrefix + "WEBHOOK_TOKEN"); ok {
+		cfg.WebhookToken = v
 	}
-	return envDuration(lookup, "SHUTDOWN_TIMEOUT", &cfg.ShutdownTimeout)
+	if v, ok := lookup(EnvPrefix + "WEBHOOK_MAX_BODY_BYTES"); ok && v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid %sWEBHOOK_MAX_BODY_BYTES: %w", EnvPrefix, err)
+		}
+		cfg.WebhookMaxBodyBytes = n
+	}
+	if v, ok := lookup(EnvPrefix + "ALERTMANAGER_URLS"); ok && v != "" {
+		cfg.AlertmanagerURLs = nil
+		for _, u := range strings.Split(v, ",") {
+			if u = strings.TrimSpace(u); u != "" {
+				cfg.AlertmanagerURLs = append(cfg.AlertmanagerURLs, u)
+			}
+		}
+	}
+	if v, ok := lookup(EnvPrefix + "POLL_RECEIVER"); ok && v != "" {
+		cfg.PollReceiver = v
+	}
+	for name, dst := range map[string]*time.Duration{
+		"SHUTDOWN_DELAY":   &cfg.ShutdownDelay,
+		"SHUTDOWN_TIMEOUT": &cfg.ShutdownTimeout,
+		"POLL_INTERVAL":    &cfg.PollInterval,
+		"POLL_TIMEOUT":     &cfg.PollTimeout,
+	} {
+		if err := envDuration(lookup, name, dst); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func envDuration(lookup func(string) (string, bool), name string, dst *time.Duration) error {
@@ -125,6 +171,31 @@ func (c Config) Validate() error {
 	}
 	if c.ShutdownTimeout < minDuration {
 		return fmt.Errorf("shutdown_timeout must be at least %s, got %s", minDuration, c.ShutdownTimeout)
+	}
+	return c.validateInbox()
+}
+
+func (c Config) validateInbox() error {
+	if c.WebhookToken != "" && len(c.WebhookToken) < minWebhookTokenLen {
+		return fmt.Errorf("%sWEBHOOK_TOKEN must be at least %d characters", EnvPrefix, minWebhookTokenLen)
+	}
+	if c.WebhookMaxBodyBytes < 1024 {
+		return fmt.Errorf("webhook_max_body_bytes must be at least 1024, got %d", c.WebhookMaxBodyBytes)
+	}
+	for i, raw := range c.AlertmanagerURLs {
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.User != nil {
+			return fmt.Errorf("alertmanager_urls[%d] must be an http(s) base URL without query or credentials", i)
+		}
+	}
+	if c.PollInterval < minDuration {
+		return fmt.Errorf("poll_interval must be at least %s, got %s", minDuration, c.PollInterval)
+	}
+	if c.PollTimeout < minDuration || c.PollTimeout > c.PollInterval {
+		return fmt.Errorf("poll_timeout must be between %s and poll_interval, got %s", minDuration, c.PollTimeout)
+	}
+	if _, err := regexp.Compile(c.PollReceiver); err != nil {
+		return fmt.Errorf("poll_receiver is not a valid regexp: %w", err)
 	}
 	return nil
 }
