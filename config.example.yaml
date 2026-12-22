@@ -10,3 +10,5 @@ alertmanager_urls:
 poll_interval: 1m
 poll_timeout: 10s
 poll_receiver: ""
+incident_cooldown: 30m
+incident_interval: 10s

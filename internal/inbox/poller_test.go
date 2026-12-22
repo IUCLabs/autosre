@@ -258,3 +258,47 @@ func TestAlertsURLReceiver(t *testing.T) {
 		t.Fatalf("url = %s", got)
 	}
 }
+
+type blockingStore struct{ deadline atomic.Bool }
+
+func (b *blockingStore) Put(ctx context.Context, _ Source, _ []Alert) (Result, error) {
+	_, ok := ctx.Deadline()
+	b.deadline.Store(ok)
+	<-ctx.Done()
+	return Result{}, ctx.Err()
+}
+
+// A hung database write must give up after poll_timeout instead of blocking the poll loop.
+func TestPollerBoundsStoreWrite(t *testing.T) {
+	srv := localServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(readFixture(t, "v2_alert_groups.json"))
+	}))
+	s := &blockingStore{}
+	p, m := newTestPoller(t, s, []string{srv.URL}, nil)
+	p.timeout = 50 * time.Millisecond
+
+	done := make(chan struct{})
+	go func() { p.PollOnce(context.Background()); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("PollOnce blocked on the store")
+	}
+	if !s.deadline.Load() {
+		t.Fatal("store context had no deadline")
+	}
+	if testutil.ToFloat64(m.storeErrors.WithLabelValues("poll")) != 1 {
+		t.Fatal("timed-out write not counted as a store error")
+	}
+}
+
+// Pre-created series let an absent-or-stale alert fire for a target that has never succeeded.
+func TestNewPollerPreCreatesPerTargetSeries(t *testing.T) {
+	_, m := newTestPoller(t, newFakeStore(), []string{"http://127.0.0.1:1", "http://127.0.0.1:2"}, nil)
+	if n := testutil.CollectAndCount(m.pollLastSuccess); n != 2 {
+		t.Fatalf("poll_last_success series = %d, want 2", n)
+	}
+	if n := testutil.CollectAndCount(m.pollErrors); n != 2 {
+		t.Fatalf("poll_errors series = %d, want 2", n)
+	}
+}

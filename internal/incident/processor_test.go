@@ -1,0 +1,248 @@
+package incident
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/IUCLabs/autosre/internal/pgfake"
+	"github.com/IUCLabs/autosre/migrations"
+)
+
+func quietLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+func newTestProcessor(t *testing.T, db Beginner, batch int) (*Processor, *Metrics) {
+	t.Helper()
+	m := NewMetrics(prometheus.NewRegistry())
+	p, err := NewProcessor(Options{DB: db, Cooldown: cooldown, Interval: time.Hour, BatchSize: batch, Metrics: m, Log: quietLog(), Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, m
+}
+
+func inboxRow(id int64, fp, status string, start time.Time) []any {
+	return []any{id, fp, status, start, nil, map[string]string{"alertname": "X"}, map[string]string{}}
+}
+
+// One fingerprint's insert fails: its savepoint is rolled back and its row left pending while the others commit.
+func TestProcessOnceIsolatesFailingFingerprint(t *testing.T) {
+	var nextID int64
+	db := &pgfake.DB{Handler: func(sql string, args []any) ([][]any, error) {
+		switch sql {
+		case claimSQL:
+			if args[0] != 10 {
+				return nil, errors.New("claim limit not passed")
+			}
+			return [][]any{inboxRow(1, "bb", statusFiring, t0), inboxRow(2, "aa", statusFiring, t0), inboxRow(3, "cc", statusFiring, t0)}, nil
+		case insertSQL:
+			if args[0] == "bb" {
+				return nil, errors.New("insert failed")
+			}
+			nextID++
+			return [][]any{{nextID}}, nil
+		}
+		return nil, nil
+	}}
+	p, m := newTestProcessor(t, db, 10)
+
+	st, err := p.ProcessOnce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Claimed != 3 || st.FailedGroups != 1 || st.Outcomes[Opened] != 2 {
+		t.Fatalf("stats = %+v", st)
+	}
+	ok := []string{"savepoint", lockSQL, latestSQL, insertSQL, markSQL, "release"}
+	want := []string{"begin", claimSQL}
+	want = append(want, ok...)
+	want = append(want, "savepoint", lockSQL, latestSQL, insertSQL, "rollback to savepoint")
+	want = append(want, ok...)
+	want = append(want, "commit")
+	if got := db.Log(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("statements:\n got %q\nwant %q", got, want)
+	}
+	if testutil.ToFloat64(m.opened) != 2 || testutil.ToFloat64(m.errors.WithLabelValues(stageFingerprint)) != 1 || testutil.ToFloat64(m.errors.WithLabelValues(stageBatch)) != 0 {
+		t.Fatal("metrics not recorded")
+	}
+	if testutil.ToFloat64(m.processed.WithLabelValues("opened")) != 2 {
+		t.Fatal("processed rows not counted by outcome")
+	}
+}
+
+func TestProcessOnceLocksBeforeReadingAndLinksRows(t *testing.T) {
+	var lockArgs, markArgs [][]any
+	db := &pgfake.DB{Handler: func(sql string, args []any) ([][]any, error) {
+		switch sql {
+		case claimSQL:
+			end := at(5 * time.Minute)
+			return [][]any{
+				{int64(5), "aa", statusResolved, t0, end, map[string]string{}, map[string]string{}},
+				inboxRow(4, "aa", statusFiring, t0),
+			}, nil
+		case lockSQL:
+			lockArgs = append(lockArgs, args)
+		case latestSQL:
+			return [][]any{{int64(9), StateResolved, map[string]string{}, map[string]string{}, at(-time.Hour), at(-time.Hour), at(-50 * time.Minute), 0}}, nil
+		case insertSQL:
+			return [][]any{{int64(10)}}, nil
+		case updateSQL:
+			return [][]any{{}}, nil
+		case markSQL:
+			markArgs = append(markArgs, args)
+		}
+		return nil, nil
+	}}
+	p, m := newTestProcessor(t, db, 10)
+	st, err := p.ProcessOnce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lockArgs) != 1 || lockArgs[0][0] != lockClass || lockArgs[0][1] != lockKey("aa") {
+		t.Fatalf("lock args = %v", lockArgs)
+	}
+	// The previous incident resolved 50m before t0, past the 30m cooldown, so firing opens id 10 and the resolve closes it.
+	if st.Outcomes[Opened] != 1 || st.Outcomes[Resolved] != 1 {
+		t.Fatalf("outcomes = %v", st.Outcomes)
+	}
+	if !reflect.DeepEqual(markArgs, [][]any{{int64(4), int64(10)}, {int64(5), int64(10)}}) {
+		t.Fatalf("mark args = %v", markArgs)
+	}
+	if testutil.ToFloat64(m.resolved) != 1 {
+		t.Fatal("resolved not counted")
+	}
+}
+
+func TestProcessOnceBatchFailureCommitsNothing(t *testing.T) {
+	db := &pgfake.DB{Handler: func(sql string, _ []any) ([][]any, error) {
+		if sql == claimSQL {
+			return nil, errors.New("connection reset by host db.internal")
+		}
+		return nil, nil
+	}}
+	p, m := newTestProcessor(t, db, 10)
+	if _, err := p.ProcessOnce(context.Background()); err == nil {
+		t.Fatal("want error")
+	}
+	if got := db.Log(); !reflect.DeepEqual(got, []string{"begin", claimSQL, "rollback"}) {
+		t.Fatalf("log = %q", got)
+	}
+	if testutil.ToFloat64(m.errors.WithLabelValues(stageBatch)) != 1 {
+		t.Fatal("batch error not counted")
+	}
+}
+
+func TestProcessOnceCancelledIsNotAnError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	db := &pgfake.DB{BeginErr: context.Canceled}
+	p, m := newTestProcessor(t, db, 10)
+	if _, err := p.ProcessOnce(ctx); err == nil {
+		t.Fatal("want error")
+	}
+	if testutil.ToFloat64(m.errors.WithLabelValues(stageBatch)) != 0 {
+		t.Fatal("shutdown counted as a processing error")
+	}
+}
+
+func TestRunDrainsFullBatches(t *testing.T) {
+	var claims atomic.Int32
+	db := &pgfake.DB{Handler: func(sql string, _ []any) ([][]any, error) {
+		switch sql {
+		case claimSQL:
+			if claims.Add(1) <= 2 {
+				return [][]any{inboxRow(1, "aa", statusFiring, t0), inboxRow(2, "bb", statusFiring, t0)}, nil
+			}
+		case insertSQL:
+			return [][]any{{int64(1)}}, nil
+		}
+		return nil, nil
+	}}
+	p, _ := newTestProcessor(t, db, 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { p.Run(ctx); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for claims.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if got := claims.Load(); got != 3 {
+		t.Fatalf("claims = %d, want 3 (two full batches drained, then a short one before waiting the hour-long interval)", got)
+	}
+}
+
+func TestNewProcessorValidates(t *testing.T) {
+	m := NewMetrics(prometheus.NewRegistry())
+	db := &pgfake.DB{}
+	for name, o := range map[string]Options{
+		"no db":             {Metrics: m, Interval: time.Second},
+		"no metrics":        {DB: db, Interval: time.Second},
+		"zero interval":     {DB: db, Metrics: m},
+		"negative cooldown": {DB: db, Metrics: m, Interval: time.Second, Cooldown: -time.Second},
+	} {
+		if _, err := NewProcessor(o); err == nil {
+			t.Errorf("%s: want error", name)
+		}
+	}
+	p, err := NewProcessor(Options{DB: db, Metrics: m, Interval: time.Second})
+	if err != nil || p.batch != DefaultBatchSize {
+		t.Fatalf("defaults not applied: %v %+v", err, p)
+	}
+}
+
+func TestClaimSkipsLockedUnprocessedRows(t *testing.T) {
+	for _, want := range []string{"processed_at IS NULL", "ORDER BY id", "LIMIT $1", "FOR UPDATE SKIP LOCKED"} {
+		if !strings.Contains(claimSQL, want) {
+			t.Errorf("claimSQL lacks %q", want)
+		}
+	}
+	if !strings.Contains(latestSQL, "FOR UPDATE") || !strings.Contains(latestSQL, "ORDER BY id DESC") {
+		t.Error("latestSQL must lock the newest incident row")
+	}
+}
+
+// The SQL here and migrations/0003_incidents.sql must agree on columns and on the one-open index.
+func TestSQLMatchesMigration(t *testing.T) {
+	b, err := migrations.FS.ReadFile("0003_incidents.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(b)
+	if !strings.Contains(body, "CREATE UNIQUE INDEX IF NOT EXISTS incidents_one_open ON incidents (fingerprint) WHERE state = 'open'") {
+		t.Fatal("migration lacks the partial unique index on open incidents")
+	}
+	for _, col := range []string{"fingerprint", "state", "labels", "annotations", "first_starts_at", "episode_starts_at", "resolved_at", "reopen_count", "updated_at"} {
+		if !strings.Contains(body, "\n    "+col+" ") {
+			t.Errorf("incidents lacks column %s", col)
+		}
+	}
+	for _, col := range []string{"processed_at", "incident_id"} {
+		if !strings.Contains(body, "ADD COLUMN IF NOT EXISTS "+col+" ") {
+			t.Errorf("inbox lacks column %s", col)
+		}
+	}
+	if !strings.Contains(body, "WHERE processed_at IS NULL") {
+		t.Error("claim has no partial index on unprocessed rows")
+	}
+}
+
+// Two versions disagreeing on the key during a rolling deploy could both open an incident for one fingerprint.
+func TestLockKeyIsPinned(t *testing.T) {
+	if got := lockKey("3f6c2a1b9e8d7c60"); got != -399085053 {
+		t.Fatalf("lockKey = %d, want the pinned FNV-32a value", got)
+	}
+	if lockKey("aa") == lockKey("ab") {
+		t.Fatal("lock keys must spread fingerprints")
+	}
+}

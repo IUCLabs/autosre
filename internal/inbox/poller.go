@@ -75,6 +75,7 @@ func NewPoller(opts PollerOptions) (*Poller, error) {
 	}
 	for i := range targets {
 		opts.Metrics.pollErrors.WithLabelValues(strconv.Itoa(i))
+		opts.Metrics.pollLastSuccess.WithLabelValues(strconv.Itoa(i))
 	}
 	return p, nil
 }
@@ -134,7 +135,7 @@ func (p *Poller) PollOnce(ctx context.Context) {
 		}
 		var res Result
 		if len(alerts) > 0 {
-			res, err = p.metrics.put(ctx, p.store, SourcePoll, alerts)
+			res, err = p.put(ctx, alerts)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -149,6 +150,13 @@ func (p *Poller) PollOnce(ctx context.Context) {
 			p.log.Info("stored alerts first seen by poll", "target", i, "stored", res.Stored)
 		}
 	}
+}
+
+// put bounds the write like the fetch, so a stalled database cannot hold up the remaining targets.
+func (p *Poller) put(ctx context.Context, alerts []Alert) (Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+	return p.metrics.put(ctx, p.store, SourcePoll, alerts)
 }
 
 func (p *Poller) fetch(ctx context.Context, i int, target string) ([]Alert, error) {
