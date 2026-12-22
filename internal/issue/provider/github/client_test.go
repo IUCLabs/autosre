@@ -401,6 +401,12 @@ func TestClientMarksMalformedRequestsPermanent(t *testing.T) {
 		{"bad request", 400, "{}", true},
 		{"validation", 422, validation, true},
 		{"spam", 422, `{"message":"Validation Failed","errors":[{"code":"custom","message":"endpoint has been spammed"}]}`, false},
+		{"too quickly", 422, `{"message":"Validation Failed","errors":[{"resource":"Issue","code":"custom","field":"title","message":"was submitted too quickly"}]}`, false},
+		{"too quickly without code", 422, `{"message":"Validation Failed","errors":[{"resource":"Issue","field":"title","message":"was submitted too quickly"}]}`, false},
+		{"custom code", 422, `{"message":"Validation Failed","errors":[{"resource":"Issue","code":"custom","field":"body","message":"is not allowed"}]}`, false},
+		{"missing field", 422, `{"message":"Validation Failed","errors":[{"resource":"Issue","code":"missing_field","field":"title"}]}`, true},
+		{"mixed errors", 422, `{"message":"Validation Failed","errors":[{"resource":"Issue","code":"invalid","field":"labels"},{"resource":"Issue","code":"custom","message":"was submitted too quickly"}]}`, false},
+		{"string error", 422, `{"message":"Validation Failed","errors":["was submitted too quickly"]}`, false},
 		{"bare 422", 422, "{}", false},
 		{"422 no errors", 422, `{"message":"Validation Failed"}`, false},
 		{"truncated 422", 422, validation[:40], false},
@@ -434,5 +440,12 @@ func TestClientMarksMalformedRequestsPermanent(t *testing.T) {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || !apiErr.Permanent {
 		t.Fatalf("invalid repo not permanent: %v", err)
+	}
+}
+
+func TestCapabilitiesCapBody(t *testing.T) {
+	caps := newFakeGitHub(t, newClock()).client(t, nil).Capabilities()
+	if !caps.Labels || caps.Private || caps.MaxBody != 65536 {
+		t.Fatalf("%+v", caps)
 	}
 }

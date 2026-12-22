@@ -100,6 +100,8 @@ type Capabilities struct {
 	Labels bool
 	// Private means every target of the provider is private, so evidence may be written to any of them.
 	Private bool
+	// MaxBody is the longest issue body in characters the provider accepts; 0 means no limit.
+	MaxBody int
 }
 
 // Provider creates issues in one system. Implementations own their rate limiting and pacing, and return *Error.

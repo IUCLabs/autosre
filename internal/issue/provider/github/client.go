@@ -372,7 +372,7 @@ func (c *Client) do(ctx context.Context, stage, method, path string, q url.Value
 			wait = backoff
 			backoff *= 2
 		default:
-			// Only a malformed create is answered the same way every time; token and search 4xx, and a spam 422, may clear.
+			// Only a malformed create is answered the same way every time; token and search 4xx, and a throttle or spam 422, may clear.
 			permanent := stage == StageCreate && (status == http.StatusBadRequest || errors.Is(err, errValidation))
 			return &APIError{Stage: stage, Status: status, Permanent: permanent, Err: transportErr(status, err)}
 		}
@@ -401,16 +401,28 @@ var (
 	errValidation = fmt.Errorf("%w: validation failed", errStatus)
 )
 
-// validationFailed reports whether a 422 body is GitHub's field validation error rather than its spam refusal.
+var fieldCodes = map[string]bool{"missing": true, "missing_field": true, "invalid": true, "already_exists": true, "unprocessable": true}
+
+// validationFailed reports whether a 422 body holds only field validation errors, which fail the same way on retry; throttles and spam refusals do not.
 func validationFailed(body []byte) bool {
 	var v struct {
-		Message string            `json:"message"`
-		Errors  []json.RawMessage `json:"errors"`
+		Message string `json:"message"`
+		Errors  []struct {
+			Field   string `json:"field"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"errors"`
 	}
 	if json.Unmarshal(body, &v) != nil || !strings.EqualFold(v.Message, "Validation Failed") || len(v.Errors) == 0 {
 		return false
 	}
-	return !bytes.Contains(bytes.ToLower(body), []byte("spam"))
+	for _, e := range v.Errors {
+		msg := strings.ToLower(e.Message)
+		if e.Field == "" || !fieldCodes[e.Code] || strings.Contains(msg, "too quickly") || strings.Contains(msg, "spam") {
+			return false
+		}
+	}
+	return true
 }
 
 // once returns the status (0 on transport failure) and, for a rate limit, how long GitHub asks us to wait.

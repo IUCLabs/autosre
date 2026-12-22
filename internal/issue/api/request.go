@@ -19,15 +19,13 @@ import (
 
 // Limits on request fields.
 const (
-	MaxTitle    = 120
-	MaxText     = 4000
-	MaxItems    = 20
-	MaxItem     = 500
-	MaxEvidence = 2000
-	MaxLabels   = 5
-	MaxKey      = 128
-	// MaxBody is GitHub's issue body cap; a longer body would be refused after the request was accepted.
-	MaxBody        = 65536
+	MaxTitle       = 120
+	MaxText        = 4000
+	MaxItems       = 20
+	MaxItem        = 500
+	MaxEvidence    = 2000
+	MaxLabels      = 5
+	MaxKey         = 128
 	KindBug        = "bug"
 	KindFeat       = "feat"
 	maxRequestBody = 256 << 10
@@ -296,17 +294,27 @@ func checkChars(e *errs, field, v string, multiline bool) {
 	}
 }
 
+var rulePhrases = map[string]string{
+	issue.RuleURL:      "a URL",
+	issue.RuleEmail:    "an email address",
+	issue.RuleMention:  "a mention",
+	issue.RuleIP:       "an IP address",
+	issue.RuleHostname: "a hostname",
+	issue.RuleToken:    "a token",
+	issue.RuleHTML:     "an HTML tag",
+	issue.RuleIssueRef: "an issue reference",
+}
+
 // scrubbed runs the public scrub on every text field a public target would show.
 func (r *Request) scrubbed() []FieldError {
 	var e errs
 	check := func(field, v string) {
 		if rule := issue.Scrub(v); rule != "" {
-			name := strings.ReplaceAll(rule, "_", " ")
-			article := "a"
-			if strings.ContainsRune("aeiou", rune(name[0])) {
-				article = "an"
+			phrase, ok := rulePhrases[rule]
+			if !ok {
+				phrase = "a " + strings.ReplaceAll(rule, "_", " ")
 			}
-			e.add(field, "looks like it contains %s %s; public targets take no hosts, addresses, links, mentions, issue references or secrets", article, name)
+			e.add(field, "looks like it contains %s; public targets take no hosts, addresses, links, mentions, issue references or secrets", phrase)
 		}
 	}
 	check("title", r.Title)

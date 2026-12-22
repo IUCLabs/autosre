@@ -490,17 +490,30 @@ func TestRenderedBodyLimit(t *testing.T) {
 			"actual", strings.Repeat("a", MaxText), "reproduce", fill(MaxItems, MaxItem, "r"), "acceptance", fill(MaxItems, MaxItem, "c"),
 			"evidence", fill(MaxItems, size, item))
 	}
-	f := newFixture(t)
+	const maxBody = 65536
+	capped := func(t *testing.T) *fixture {
+		f := newFixture(t)
+		f.wiki.Caps.MaxBody = maxBody
+		return f
+	}
+	f := capped(t)
 	if r := f.post(full("é", MaxEvidence/2)); r.code != http.StatusAccepted {
 		t.Fatalf("multibyte body under the rune limit: %d %s", r.code, r.raw)
 	}
-	if n := utf8.RuneCountInString(f.db.rows[0].Body); n > MaxBody || len(f.db.rows[0].Body) <= MaxBody {
-		t.Fatalf("fixture body is %d runes, %d bytes; want bytes over and runes under %d", n, len(f.db.rows[0].Body), MaxBody)
+	if n := utf8.RuneCountInString(f.db.rows[0].Body); n > maxBody || len(f.db.rows[0].Body) <= maxBody {
+		t.Fatalf("fixture body is %d runes, %d bytes; want bytes over and runes under %d", n, len(f.db.rows[0].Body), maxBody)
 	}
-	f = newFixture(t)
+	f = capped(t)
 	r := f.post(full("x", MaxEvidence))
 	if r.code != http.StatusBadRequest || !slices.Equal(fieldNames(r), []string{"evidence"}) || len(f.db.rows) != 0 {
 		t.Fatalf("over-long body: %d %v %s", r.code, fieldNames(r), r.raw)
+	}
+	if !strings.Contains(r.raw, "longer than 65536 characters") {
+		t.Fatalf("cap not named: %s", r.raw)
+	}
+	f = newFixture(t)
+	if r := f.post(full("x", MaxEvidence)); r.code != http.StatusAccepted || utf8.RuneCountInString(f.db.rows[0].Body) <= maxBody {
+		t.Fatalf("uncapped provider refused a long body: %d %s", r.code, r.raw)
 	}
 }
 
@@ -612,5 +625,29 @@ func TestSharedWriterPath(t *testing.T) {
 	again := f.post(with(bug(), "labels", []string{"Enhancement"}))
 	if again.code != http.StatusOK || again.status.State != "created" || again.status.Number != 1 {
 		t.Fatalf("replay after create: %d %+v", again.code, again.status)
+	}
+}
+
+func TestSanitiserMessageNamesRule(t *testing.T) {
+	for in, want := range map[string]string{
+		"see https://grafana.example/d/abc":        "contains a URL;",
+		"peer 10.10.12.34 refused":                 "contains an IP address;",
+		"mail ops@unkin.net":                       "contains an email address;",
+		"ask @benvin":                              "contains a mention;",
+		"<img src=x>":                              "contains an HTML tag;",
+		"fixed by owner/repo#12":                   "contains an issue reference;",
+		"db.internal refused":                      "contains a hostname;",
+		"token ghp_0123456789abcdefghij0123456789": "contains a token;",
+	} {
+		f := newFixture(t)
+		r := f.post(with(bug(), "title", in))
+		if r.code != http.StatusUnprocessableEntity || len(r.err.Fields) != 1 || !strings.Contains(r.err.Fields[0].Message, want) {
+			t.Errorf("%q: %d %s", in, r.code, r.raw)
+		}
+	}
+	for rule := range map[string]bool{issue.RuleURL: true, issue.RuleEmail: true, issue.RuleMention: true, issue.RuleIP: true, issue.RuleHostname: true, issue.RuleToken: true, issue.RuleHTML: true, issue.RuleIssueRef: true} {
+		if _, ok := rulePhrases[rule]; !ok {
+			t.Errorf("no phrase for rule %s", rule)
+		}
 	}
 }

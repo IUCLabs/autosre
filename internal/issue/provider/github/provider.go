@@ -14,6 +14,8 @@ import (
 // Name is the provider name targets use, as in github:owner/repo.
 const Name = "github"
 
+const maxBody = 65536
+
 var repoRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$`)
 
 // ValidRepo reports whether s is a GitHub owner/name.
@@ -25,7 +27,9 @@ var _ provider.Provider = (*Client)(nil)
 
 func (c *Client) Name() string { return Name }
 
-func (c *Client) Capabilities() provider.Capabilities { return provider.Capabilities{Labels: true} }
+func (c *Client) Capabilities() provider.Capabilities {
+	return provider.Capabilities{Labels: true, MaxBody: maxBody}
+}
 
 func (c *Client) ValidTarget(path string) (string, error) {
 	if !ValidRepo(path) {

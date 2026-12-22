@@ -136,7 +136,7 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 | `incident_ref` | optional | `inc-<16 hex>` or `iss-<16 hex>` of an existing incident or issue |
 | `evidence` | optional, private targets only | 1 to 20 items of up to 2000 characters, multi-line; each is rendered in its own fenced block so markup and mentions stay inert |
 
-The rendered body may be at most 65536 characters, GitHub's issue body limit. A request whose fields fit but whose body does not is a 400 naming `evidence` (or `body` when there is none).
+The rendered body may be at most as long as the target's provider allows (`Capabilities().MaxBody`; 65536 characters for GitHub, 0 meaning no limit). A request whose fields fit but whose body does not is a 400 naming `evidence` (or `body` when there is none).
 
 No field may hold control or invisible format characters, an HTML comment (`<!--`, `-->`) or the marker prefix, so a caller cannot forge another issue's marker. A target is private when it is listed in `issue_private_repos` or its provider is private as a whole. For other targets, the title and every `problem`, `expected`, `actual`, `need`, `reproduce`, `proposal` and `acceptance` value must pass the scrub, which fails closed on URLs (including `www.` and `hxxp`), email addresses, `@` mentions, IPv4 and IPv6 addresses (also with a stray `:` or zone beside them, as in `host:2001:db8::1`), issue and pull request references that GitHub would autolink (`#45`, `owner/repo#12`, `GH-7`), dotted names ending in a word (hostnames and FQDNs, and so file names such as `main.go` too; decimals, versions and `e.g.` pass), token-like strings (`ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`, `github_pat_`, JWTs, AWS and Slack keys, PEM private keys, 32+ hex or 40+ base64 characters) and HTML tags. It folds zero-width characters, full-width `@ : / .` and defanged dots (`[.]`, `(dot)`) first.
 
@@ -200,7 +200,7 @@ Migration `0005` converted the `issues` table from one row per incident to this 
 
 ### Adding a provider
 
-1. Implement `provider.Provider` (`internal/issue/provider`) in a package under `internal/issue/provider/<name>`: `Name`, `Capabilities` (labels; private if every target is private), `ValidTarget` (check and canonicalise a path), `Create`, `FindByMarker` (find an issue holding `provider.Marker(ref)` created since a time) and `BlockedFor`. Keep rate limiting and pacing inside the provider and return `*provider.Error` with `RetryAfter` for rate limits and `Permanent` for requests that cannot succeed.
+1. Implement `provider.Provider` (`internal/issue/provider`) in a package under `internal/issue/provider/<name>`: `Name`, `Capabilities` (labels; private if every target is private; `MaxBody`, the body cap in characters, 0 for none), `ValidTarget` (check and canonicalise a path), `Create`, `FindByMarker` (find an issue holding `provider.Marker(ref)` created since a time) and `BlockedFor`. Keep rate limiting and pacing inside the provider and return `*provider.Error` with `RetryAfter` for rate limits and `Permanent` for requests that cannot succeed.
 2. Providers get the finished, sanitised markdown. They may convert it to their own format but must not add caller text to it or bypass the scrub.
 3. Add its config and register it in `newProviders` in `cmd/autosre/main.go`; list its targets under its name in `issue_allowed_repos` (and `issue_private_repos`).
 4. Test it against an `httptest` server like `provider/github`; `providertest.Fake` stands in for providers in writer and API tests.

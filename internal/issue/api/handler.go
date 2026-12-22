@@ -168,10 +168,10 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 	}
 	req.normalise()
 	fields = req.validate()
-	private := false
+	private, maxBody := false, 0
 	if req.Target.set {
-		f, p := h.checkTarget(&req)
-		fields, private = append(fields, f...), p
+		f, p, mb := h.checkTarget(&req)
+		fields, private, maxBody = append(fields, f...), p, mb
 	}
 	if len(fields) > 0 {
 		h.reject(w, http.StatusBadRequest, OutcomeInvalid, "invalid request", fields)
@@ -183,30 +183,31 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	h.submit(w, r, req)
+	h.submit(w, r, req, maxBody)
 }
 
-// checkTarget resolves the target against the allowlist with no fallback, and applies the target's label and evidence rules.
-func (h *Handler) checkTarget(req *Request) ([]FieldError, bool) {
+// checkTarget resolves the target against the allowlist with no fallback, applies the target's label and evidence rules, and returns its provider's body cap.
+func (h *Handler) checkTarget(req *Request) ([]FieldError, bool, int) {
 	var e errs
 	t, p, err := h.o.Targets.Resolve(req.Target.Target)
 	switch {
 	case errors.Is(err, issue.ErrUnknownProvider):
 		e.add("target", "provider %q is not configured", req.Target.Provider)
-		return e, false
+		return e, false, 0
 	case errors.Is(err, issue.ErrInvalidTarget):
 		e.add("target", "is not a valid %s target", req.Target.Provider)
-		return e, false
+		return e, false, 0
 	case err != nil:
 		e.add("target", "is not in the allowlist")
-		return e, false
+		return e, false, 0
 	}
 	req.Target.Target = t
 	private := h.o.Targets.Private(t)
+	caps := p.Capabilities()
 	if len(req.Evidence) > 0 && !private {
 		e.add("evidence", "is only accepted for private targets")
 	}
-	if len(req.Labels) > 0 && !p.Capabilities().Labels {
+	if len(req.Labels) > 0 && !caps.Labels {
 		e.add("labels", "provider %s does not support labels", t.Provider)
 	}
 	for i, l := range req.Labels {
@@ -217,10 +218,10 @@ func (h *Handler) checkTarget(req *Request) ([]FieldError, bool) {
 		}
 		req.Labels[i] = canon
 	}
-	return e, private
+	return e, private, caps.MaxBody
 }
 
-func (h *Handler) submit(w http.ResponseWriter, r *http.Request, req Request) {
+func (h *Handler) submit(w http.ResponseWriter, r *http.Request, req Request, maxBody int) {
 	canon, err := json.Marshal(req)
 	if err != nil {
 		h.reject(w, http.StatusInternalServerError, OutcomeError, "request could not be encoded", nil)
@@ -233,12 +234,12 @@ func (h *Handler) submit(w http.ResponseWriter, r *http.Request, req Request) {
 		return
 	}
 	title, body := req.render(ref)
-	if utf8.RuneCountInString(body) > MaxBody {
+	if maxBody > 0 && utf8.RuneCountInString(body) > maxBody {
 		field := "body"
 		if len(req.Evidence) > 0 {
 			field = "evidence"
 		}
-		h.reject(w, http.StatusBadRequest, OutcomeInvalid, "invalid request", []FieldError{{Field: field, Message: fmt.Sprintf("makes the rendered issue body longer than %d characters", MaxBody)}})
+		h.reject(w, http.StatusBadRequest, OutcomeInvalid, "invalid request", []FieldError{{Field: field, Message: fmt.Sprintf("makes the rendered issue body longer than %d characters", maxBody)}})
 		return
 	}
 	st, out, err := h.o.Store.Submit(r.Context(), Submission{
