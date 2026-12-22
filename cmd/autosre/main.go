@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/signal"
@@ -14,10 +15,12 @@ import (
 	"syscall"
 
 	"github.com/IUCLabs/golib/pg"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/IUCLabs/autosre/internal/config"
 	"github.com/IUCLabs/autosre/internal/inbox"
 	"github.com/IUCLabs/autosre/internal/incident"
+	"github.com/IUCLabs/autosre/internal/issue"
 	"github.com/IUCLabs/autosre/internal/server"
 	"github.com/IUCLabs/autosre/migrations"
 )
@@ -151,17 +154,72 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 		Interval: cfg.IncidentInterval,
 		Metrics:  incident.NewMetrics(srv.Registry()),
 		Log:      log,
+		Issues:   cfg.IssuesEnabled(),
 	})
 	if err != nil {
 		return err
 	}
+	writer, err := newIssueWriter(cfg, pool, srv.Registry(), log)
+	if err != nil {
+		return err
+	}
+	if writer == nil {
+		log.Warn("issue writer disabled: github_app_id is not set")
+	}
 
-	// Leader election (phase 2.6) will gate the poller; until then every replica polls. The processor is replica-safe as is.
+	// Leader election (phase 2.6) will gate the poller and writer; until then every replica runs both. The processor and writer are replica-safe as is.
 	bgCtx, stopBg := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() { poller.Run(bgCtx) })
 	wg.Go(func() { processor.Run(bgCtx) })
+	if writer != nil {
+		wg.Go(func() { writer.Run(bgCtx) })
+	}
 	defer wg.Wait()
 	defer stopBg()
 	return srv.Serve(ctx, ln)
+}
+
+// newIssueWriter returns nil when no GitHub App is configured; key errors never quote the key.
+func newIssueWriter(cfg config.Config, db issue.Beginner, reg prometheus.Registerer, log *slog.Logger) (*issue.Writer, error) {
+	if !cfg.IssuesEnabled() {
+		return nil, nil
+	}
+	pemBytes := []byte(cfg.GitHubPrivateKey)
+	if cfg.GitHubPrivateKeyFile != "" {
+		b, err := os.ReadFile(cfg.GitHubPrivateKeyFile)
+		if err != nil {
+			return nil, errors.New("read github_private_key_file failed")
+		}
+		pemBytes = b
+	}
+	key, err := issue.ParsePrivateKey(pemBytes)
+	if err != nil {
+		return nil, err
+	}
+	gh, err := issue.NewClient(issue.ClientOptions{
+		BaseURL:        cfg.GitHubAPIURL,
+		AppID:          cfg.GitHubAppID,
+		InstallationID: cfg.GitHubInstallationID,
+		Key:            key,
+		Timeout:        cfg.GitHubTimeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	router, err := issue.NewRouter(cfg.IssueRepoAnnotation, cfg.IssueDefaultRepo, cfg.IssueAllowedRepos)
+	if err != nil {
+		return nil, err
+	}
+	return issue.NewWriter(issue.Options{
+		Store:             issue.NewPGStore(db),
+		GitHub:            gh,
+		Router:            router,
+		Label:             cfg.IssueLabel,
+		SummaryAnnotation: cfg.IssueSummaryAnnotation,
+		OpenedResolved:    cfg.IssueOpenedResolved,
+		Interval:          cfg.IssueInterval,
+		Metrics:           issue.NewMetrics(reg),
+		Log:               log,
+	})
 }

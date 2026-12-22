@@ -128,6 +128,25 @@ func TestLoadErrors(t *testing.T) {
 		"sub-second interval": {file: "incident_interval: 100ms\n", want: "incident_interval"},
 		"bare int interval":   {file: "incident_interval: 10\n", want: "parse config"},
 		"padded short token":  {env: map[string]string{"AUTOSRE_WEBHOOK_TOKEN": "  short-token  \n"}, want: "AUTOSRE_WEBHOOK_TOKEN"},
+		"app without install": {file: "github_app_id: \"123\"\ngithub_private_key_file: /k\n", want: "github_installation_id"},
+		"app without key":     {file: "github_app_id: \"123\"\ngithub_installation_id: 9\n", want: "github_private_key_file"},
+		"app with two keys":   {file: "github_app_id: \"123\"\ngithub_installation_id: 9\ngithub_private_key_file: /k\n", env: map[string]string{"AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "exactly one"},
+		"key without app":     {env: map[string]string{"AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "github_app_id"},
+		"install without app": {file: "github_installation_id: 9\n", want: "github_app_id"},
+		"bad app id":          {env: map[string]string{"AUTOSRE_GITHUB_APP_ID": "12 3", "AUTOSRE_GITHUB_INSTALLATION_ID": "9", "AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "github_app_id"},
+		"bad install env":     {env: map[string]string{"AUTOSRE_GITHUB_INSTALLATION_ID": "nine"}, want: "AUTOSRE_GITHUB_INSTALLATION_ID"},
+		"api url creds":       {file: "github_api_url: https://u:p@api.github.com\n", want: "github_api_url"},
+		"api url scheme":      {file: "github_api_url: api.github.com\n", want: "github_api_url"},
+		"github timeout low":  {file: "github_timeout: 500ms\n", want: "github_timeout"},
+		"github timeout high": {env: map[string]string{"AUTOSRE_GITHUB_TIMEOUT": "5m"}, want: "github_timeout"},
+		"bad default repo":    {file: "issue_default_repo: argocd-apps\n", want: "issue_default_repo"},
+		"bad allowed repo":    {env: map[string]string{"AUTOSRE_ISSUE_ALLOWED_REPOS": "IUCLabs/vmalerts,../etc"}, want: "issue_allowed_repos[1]"},
+		"label with comma":    {file: "issue_label: \"a,b\"\n", want: "issue_label"},
+		"empty label":         {file: "issue_label: \"\"\n", want: "issue_label"},
+		"dotted annotation":   {file: "issue_repo_annotation: sre.unkin.net/repo\n", want: "issue_repo_annotation"},
+		"same annotations":    {file: "issue_repo_annotation: x\nissue_summary_annotation: x\n", want: "must differ"},
+		"sub-second issues":   {file: "issue_interval: 100ms\n", want: "issue_interval"},
+		"bad opened_resolved": {env: map[string]string{"AUTOSRE_ISSUE_OPENED_RESOLVED": "maybe"}, want: "AUTOSRE_ISSUE_OPENED_RESOLVED"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -237,5 +256,49 @@ func TestWebhookTokenIsTrimmed(t *testing.T) {
 	cfg, err = Load("", env(map[string]string{"AUTOSRE_WEBHOOK_TOKEN": " \t\n"}))
 	if err != nil || cfg.WebhookToken != "" {
 		t.Fatalf("whitespace-only token must disable the webhook: %v %q", err, cfg.WebhookToken)
+	}
+}
+
+func TestIssueSettings(t *testing.T) {
+	cfg, err := Load("", env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.IssuesEnabled() || cfg.IssueDefaultRepo != "IUCLabs/argocd-apps" || cfg.IssueOpenedResolved {
+		t.Fatalf("defaults: enabled=%v repo=%q opened_resolved=%v", cfg.IssuesEnabled(), cfg.IssueDefaultRepo, cfg.IssueOpenedResolved)
+	}
+	p := writeFile(t, "github_app_id: \"123\"\ngithub_installation_id: 456\ngithub_private_key_file: /etc/autosre/app.pem\nissue_allowed_repos: [IUCLabs/argocd-apps]\nissue_interval: 1m\n")
+	cfg, err = Load(p, env(map[string]string{
+		"AUTOSRE_ISSUE_ALLOWED_REPOS":   " IUCLabs/argocd-apps , IUCLabs/vmalerts ",
+		"AUTOSRE_ISSUE_LABEL":           "alert",
+		"AUTOSRE_ISSUE_OPENED_RESOLVED": "true",
+		"AUTOSRE_GITHUB_TIMEOUT":        "20s",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.IssuesEnabled() || cfg.GitHubInstallationID != 456 || cfg.IssueInterval != time.Minute || cfg.GitHubTimeout != 20*time.Second {
+		t.Fatalf("file values not applied: %+v", cfg)
+	}
+	if !reflect.DeepEqual(cfg.IssueAllowedRepos, []string{"IUCLabs/argocd-apps", "IUCLabs/vmalerts"}) || cfg.IssueLabel != "alert" || !cfg.IssueOpenedResolved {
+		t.Fatalf("env values not applied: %+v", cfg)
+	}
+	cfg, err = Load("", env(map[string]string{"AUTOSRE_GITHUB_APP_ID": "Iv23liAbc", "AUTOSRE_GITHUB_INSTALLATION_ID": "7", "AUTOSRE_GITHUB_PRIVATE_KEY": "\n-----BEGIN RSA PRIVATE KEY-----\n"}))
+	if err != nil || !cfg.IssuesEnabled() || strings.HasPrefix(cfg.GitHubPrivateKey, "\n") {
+		t.Fatalf("env-only key with client ID rejected or untrimmed: %v", err)
+	}
+}
+
+func TestGitHubKeyNeverInErrors(t *testing.T) {
+	const secret = "-----BEGIN RSA PRIVATE KEY-----MIIsecret"
+	_, err := Load("", env(map[string]string{"AUTOSRE_GITHUB_PRIVATE_KEY": secret}))
+	if err == nil || strings.Contains(err.Error(), "MIIsecret") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestExampleConfigLoads(t *testing.T) {
+	if _, err := Load(filepath.Join("..", "..", "config.example.yaml"), env(nil)); err != nil {
+		t.Fatal(err)
 	}
 }

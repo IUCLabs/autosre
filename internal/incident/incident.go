@@ -192,13 +192,15 @@ func statusRank(s string) int {
 	return 1
 }
 
-// groupByFingerprint splits a claimed batch per fingerprint, in fingerprint order so per-fingerprint locks are always taken in the same order.
+// groupByFingerprint splits a claimed batch per fingerprint, in lock-key order so two replicas always take advisory locks in the same order even when keys collide.
 func groupByFingerprint(evs []Event) [][]Event {
 	byFP := map[string][]Event{}
 	for _, ev := range evs {
 		byFP[ev.Fingerprint] = append(byFP[ev.Fingerprint], ev)
 	}
-	fps := slices.Sorted(maps.Keys(byFP))
+	fps := slices.SortedFunc(maps.Keys(byFP), func(a, b string) int {
+		return cmp.Or(cmp.Compare(lockKey(a), lockKey(b)), cmp.Compare(a, b))
+	})
 	out := make([][]Event, 0, len(fps))
 	for _, fp := range fps {
 		g := byFP[fp]
