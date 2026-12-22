@@ -1,0 +1,181 @@
+package incident
+
+import (
+	"context"
+	"errors"
+	"hash/fnv"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// claimSQL skips rows another replica holds, so two processors split the backlog instead of queueing on it.
+const claimSQL = `SELECT id, fingerprint, status, starts_at, ends_at, labels, annotations
+FROM inbox
+WHERE processed_at IS NULL
+ORDER BY id
+LIMIT $1
+FOR UPDATE SKIP LOCKED`
+
+// lockSQL serialises one fingerprint across replicas even before it has an incident row to lock.
+const lockSQL = `SELECT pg_advisory_xact_lock($1::int4, $2::int4)`
+
+const latestSQL = `SELECT id, state, labels, annotations, first_starts_at, episode_starts_at, resolved_at, reopen_count
+FROM incidents
+WHERE fingerprint = $1
+ORDER BY id DESC
+LIMIT 1
+FOR UPDATE`
+
+const insertSQL = `INSERT INTO incidents (fingerprint, state, labels, annotations, first_starts_at, episode_starts_at, resolved_at, reopen_count)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING id`
+
+const updateSQL = `UPDATE incidents
+SET state = $2, labels = $3, annotations = $4, episode_starts_at = $5, resolved_at = $6, reopen_count = $7, updated_at = now()
+WHERE id = $1`
+
+const markSQL = `UPDATE inbox SET processed_at = now(), incident_id = $2 WHERE id = $1`
+
+// lockClass keeps fingerprint locks in the two-key advisory space, apart from golib's single-key migration lock.
+const lockClass int32 = 0x61737265
+
+// Beginner starts a transaction; *pgxpool.Pool satisfies it.
+type Beginner interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
+// stateTx is the per-fingerprint persistence processGroup drives.
+type stateTx interface {
+	lock(ctx context.Context, fingerprint string) error
+	latest(ctx context.Context, fingerprint string) (*Incident, error)
+	insert(ctx context.Context, inc *Incident) (int64, error)
+	update(ctx context.Context, inc *Incident) error
+	markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error
+}
+
+type pgState struct{ tx pgx.Tx }
+
+func claim(ctx context.Context, tx pgx.Tx, limit int) ([]Event, error) {
+	rows, err := tx.Query(ctx, claimSQL, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() {
+		var ev Event
+		if err := rows.Scan(&ev.InboxID, &ev.Fingerprint, &ev.Status, &ev.StartsAt, &ev.EndsAt, &ev.Labels, &ev.Annotations); err != nil {
+			return nil, err
+		}
+		ev.StartsAt = ev.StartsAt.UTC()
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func lockKey(fingerprint string) int32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(fingerprint))
+	return int32(h.Sum32()) //nolint:gosec // wraparound is fine for a lock key
+}
+
+func (s pgState) lock(ctx context.Context, fingerprint string) error {
+	_, err := s.tx.Exec(ctx, lockSQL, lockClass, lockKey(fingerprint))
+	return err
+}
+
+func (s pgState) latest(ctx context.Context, fingerprint string) (*Incident, error) {
+	inc := Incident{Fingerprint: fingerprint}
+	err := s.tx.QueryRow(ctx, latestSQL, fingerprint).Scan(
+		&inc.ID, &inc.State, &inc.Labels, &inc.Annotations, &inc.FirstStartsAt, &inc.EpisodeStartsAt, &inc.ResolvedAt, &inc.ReopenCount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	inc.FirstStartsAt = inc.FirstStartsAt.UTC()
+	inc.EpisodeStartsAt = inc.EpisodeStartsAt.UTC()
+	if inc.ResolvedAt != nil {
+		r := inc.ResolvedAt.UTC()
+		inc.ResolvedAt = &r
+	}
+	return &inc, nil
+}
+
+func (s pgState) insert(ctx context.Context, inc *Incident) (int64, error) {
+	var id int64
+	err := s.tx.QueryRow(ctx, insertSQL,
+		inc.Fingerprint, inc.State, inc.Labels, inc.Annotations, inc.FirstStartsAt, inc.EpisodeStartsAt, nullTime(inc.ResolvedAt), inc.ReopenCount,
+	).Scan(&id)
+	return id, err
+}
+
+func (s pgState) update(ctx context.Context, inc *Incident) error {
+	tag, err := s.tx.Exec(ctx, updateSQL,
+		inc.ID, inc.State, inc.Labels, inc.Annotations, inc.EpisodeStartsAt, nullTime(inc.ResolvedAt), inc.ReopenCount)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("incident row vanished during update")
+	}
+	return nil
+}
+
+func (s pgState) markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error {
+	var id any
+	if incidentID != nil {
+		id = *incidentID
+	}
+	_, err := s.tx.Exec(ctx, markSQL, inboxID, id)
+	return err
+}
+
+func nullTime(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return t.UTC()
+}
+
+// processGroup applies one fingerprint's events in alert-time order under its lock.
+func processGroup(ctx context.Context, st stateTx, events []Event, cooldown time.Duration, now time.Time) (map[Outcome]int, error) {
+	if len(events) == 0 {
+		return nil, nil
+	}
+	fp := events[0].Fingerprint
+	if err := st.lock(ctx, fp); err != nil {
+		return nil, err
+	}
+	cur, err := st.latest(ctx, fp)
+	if err != nil {
+		return nil, err
+	}
+	counts := map[Outcome]int{}
+	for _, ev := range events {
+		next, out := Apply(cur, ev, cooldown, now)
+		if next != cur {
+			if next.ID == 0 {
+				id, err := st.insert(ctx, next)
+				if err != nil {
+					return nil, err
+				}
+				next.ID = id
+			} else if err := st.update(ctx, next); err != nil {
+				return nil, err
+			}
+			cur = next
+		}
+		var incID *int64
+		if cur != nil {
+			incID = &cur.ID
+		}
+		if err := st.markProcessed(ctx, ev.InboxID, incID); err != nil {
+			return nil, err
+		}
+		counts[out]++
+	}
+	return counts, nil
+}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/IUCLabs/autosre/internal/config"
 	"github.com/IUCLabs/autosre/internal/inbox"
+	"github.com/IUCLabs/autosre/internal/incident"
 	"github.com/IUCLabs/autosre/internal/server"
 	"github.com/IUCLabs/autosre/migrations"
 )
@@ -144,11 +145,23 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 		log.Warn("alertmanager polling disabled: alertmanager_urls is empty")
 	}
 
-	// Leader election (phase 2.6) will gate the poller; until then every replica polls.
-	pollCtx, stopPoll := context.WithCancel(ctx)
+	processor, err := incident.NewProcessor(incident.Options{
+		DB:       pool,
+		Cooldown: cfg.IncidentCooldown,
+		Interval: cfg.IncidentInterval,
+		Metrics:  incident.NewMetrics(srv.Registry()),
+		Log:      log,
+	})
+	if err != nil {
+		return err
+	}
+
+	// Leader election (phase 2.6) will gate the poller; until then every replica polls. The processor is replica-safe as is.
+	bgCtx, stopBg := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	wg.Go(func() { poller.Run(pollCtx) })
+	wg.Go(func() { poller.Run(bgCtx) })
+	wg.Go(func() { processor.Run(bgCtx) })
 	defer wg.Wait()
-	defer stopPoll()
+	defer stopBg()
 	return srv.Serve(ctx, ln)
 }

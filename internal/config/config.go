@@ -39,6 +39,10 @@ type Config struct {
 	PollInterval        time.Duration `yaml:"poll_interval"`
 	PollTimeout         time.Duration `yaml:"poll_timeout"`
 	PollReceiver        string        `yaml:"poll_receiver"`
+
+	// IncidentCooldown is how long after a resolve a refire reopens the same incident; 0 never reopens.
+	IncidentCooldown time.Duration `yaml:"incident_cooldown"`
+	IncidentInterval time.Duration `yaml:"incident_interval"`
 }
 
 // minWebhookTokenLen rejects guessable tokens.
@@ -60,6 +64,9 @@ func Default() Config {
 		WebhookMaxBodyBytes: 4 << 20,
 		PollInterval:        time.Minute,
 		PollTimeout:         10 * time.Second,
+
+		IncidentCooldown: 30 * time.Minute,
+		IncidentInterval: 10 * time.Second,
 	}
 }
 
@@ -107,7 +114,7 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		cfg.LogFormat = v
 	}
 	if v, ok := lookup(EnvPrefix + "WEBHOOK_TOKEN"); ok {
-		cfg.WebhookToken = v
+		cfg.WebhookToken = strings.TrimSpace(v)
 	}
 	if v, ok := lookup(EnvPrefix + "WEBHOOK_MAX_BODY_BYTES"); ok && v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
@@ -128,10 +135,12 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		cfg.PollReceiver = v
 	}
 	for name, dst := range map[string]*time.Duration{
-		"SHUTDOWN_DELAY":   &cfg.ShutdownDelay,
-		"SHUTDOWN_TIMEOUT": &cfg.ShutdownTimeout,
-		"POLL_INTERVAL":    &cfg.PollInterval,
-		"POLL_TIMEOUT":     &cfg.PollTimeout,
+		"SHUTDOWN_DELAY":    &cfg.ShutdownDelay,
+		"SHUTDOWN_TIMEOUT":  &cfg.ShutdownTimeout,
+		"POLL_INTERVAL":     &cfg.PollInterval,
+		"POLL_TIMEOUT":      &cfg.PollTimeout,
+		"INCIDENT_COOLDOWN": &cfg.IncidentCooldown,
+		"INCIDENT_INTERVAL": &cfg.IncidentInterval,
 	} {
 		if err := envDuration(lookup, name, dst); err != nil {
 			return err
@@ -172,7 +181,23 @@ func (c Config) Validate() error {
 	if c.ShutdownTimeout < minDuration {
 		return fmt.Errorf("shutdown_timeout must be at least %s, got %s", minDuration, c.ShutdownTimeout)
 	}
-	return c.validateInbox()
+	if err := c.validateInbox(); err != nil {
+		return err
+	}
+	return c.validateIncidents()
+}
+
+// maxIncidentCooldown catches unit slips such as 30h meant as 30m, which would fold unrelated outages into one incident.
+const maxIncidentCooldown = 7 * 24 * time.Hour
+
+func (c Config) validateIncidents() error {
+	if c.IncidentCooldown != 0 && (c.IncidentCooldown < minDuration || c.IncidentCooldown > maxIncidentCooldown) {
+		return fmt.Errorf("incident_cooldown must be 0 or between %s and %s, got %s", minDuration, maxIncidentCooldown, c.IncidentCooldown)
+	}
+	if c.IncidentInterval < minDuration {
+		return fmt.Errorf("incident_interval must be at least %s, got %s", minDuration, c.IncidentInterval)
+	}
+	return nil
 }
 
 func (c Config) validateInbox() error {

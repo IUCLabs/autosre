@@ -1,0 +1,154 @@
+package incident
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// DefaultBatchSize bounds how many inbox rows one transaction claims.
+const DefaultBatchSize = 500
+
+// processTimeout bounds one batch so a stuck database cannot pin row locks indefinitely.
+const processTimeout = 30 * time.Second
+
+// Options configures a Processor.
+type Options struct {
+	DB        Beginner
+	Cooldown  time.Duration
+	Interval  time.Duration
+	BatchSize int
+	Metrics   *Metrics
+	Log       *slog.Logger
+	Now       func() time.Time
+}
+
+// Processor folds unprocessed inbox rows into incidents; any number of replicas may run one.
+type Processor struct {
+	db       Beginner
+	cooldown time.Duration
+	interval time.Duration
+	batch    int
+	metrics  *Metrics
+	log      *slog.Logger
+	now      func() time.Time
+}
+
+// Stats describes one committed batch.
+type Stats struct {
+	Claimed      int
+	FailedGroups int
+	Outcomes     map[Outcome]int
+}
+
+// NewProcessor builds a Processor; it does nothing until Run.
+func NewProcessor(opts Options) (*Processor, error) {
+	if opts.DB == nil || opts.Metrics == nil {
+		return nil, errors.New("incident processor needs a database and metrics")
+	}
+	if opts.Interval <= 0 || opts.Cooldown < 0 {
+		return nil, errors.New("incident interval must be positive and cooldown not negative")
+	}
+	p := &Processor{
+		db:       opts.DB,
+		cooldown: opts.Cooldown,
+		interval: opts.Interval,
+		batch:    opts.BatchSize,
+		metrics:  opts.Metrics,
+		log:      opts.Log,
+		now:      opts.Now,
+	}
+	if p.batch <= 0 {
+		p.batch = DefaultBatchSize
+	}
+	if p.log == nil {
+		p.log = slog.Default()
+	}
+	if p.now == nil {
+		p.now = time.Now
+	}
+	return p, nil
+}
+
+// Run processes immediately, keeps going while batches come back full, then waits interval between passes.
+func (p *Processor) Run(ctx context.Context) {
+	t := time.NewTicker(p.interval)
+	defer t.Stop()
+	for {
+		st, err := p.ProcessOnce(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil && st.Claimed == p.batch && st.FailedGroups == 0 {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// ProcessOnce claims one batch and commits it; a failing fingerprint is rolled back to its savepoint and retried next pass.
+func (p *Processor) ProcessOnce(ctx context.Context) (Stats, error) {
+	tctx, cancel := context.WithTimeout(ctx, processTimeout)
+	defer cancel()
+	now := p.now()
+	var st Stats
+	err := pgx.BeginFunc(tctx, p.db, func(tx pgx.Tx) error {
+		st = Stats{Outcomes: map[Outcome]int{}}
+		events, err := claim(tctx, tx, p.batch)
+		if err != nil {
+			return err
+		}
+		st.Claimed = len(events)
+		for _, g := range groupByFingerprint(events) {
+			if err := p.processSavepoint(tctx, tx, g, now, &st); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			p.metrics.errors.WithLabelValues(stageBatch).Inc()
+			p.log.Warn("incident batch failed")
+			p.log.Debug("incident batch error", "err", err)
+		}
+		return Stats{}, err
+	}
+	p.metrics.record(st.Outcomes)
+	p.metrics.errors.WithLabelValues(stageFingerprint).Add(float64(st.FailedGroups))
+	if st.Claimed > 0 {
+		p.log.Debug("incident batch committed", "claimed", st.Claimed, "failed_fingerprints", st.FailedGroups)
+	}
+	return st, nil
+}
+
+func (p *Processor) processSavepoint(ctx context.Context, tx pgx.Tx, events []Event, now time.Time, st *Stats) error {
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	counts, err := processGroup(ctx, pgState{tx: sp}, events, p.cooldown, now)
+	if err != nil {
+		if rbErr := sp.Rollback(ctx); rbErr != nil {
+			return errors.Join(err, rbErr)
+		}
+		st.FailedGroups++
+		p.log.Warn("incident processing failed for one fingerprint; its rows stay pending", "rows", len(events))
+		p.log.Debug("incident fingerprint error", "fingerprint", events[0].Fingerprint, "err", err)
+		return nil
+	}
+	if err := sp.Commit(ctx); err != nil {
+		return err
+	}
+	for o, n := range counts {
+		st.Outcomes[o] += n
+	}
+	return nil
+}
