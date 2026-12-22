@@ -175,6 +175,30 @@ func TestWebhookRejectsBadBodies(t *testing.T) {
 	}
 }
 
+func TestWebhookSkipsUnstorableAlerts(t *testing.T) {
+	valid := string(readFixture(t, "webhook_v4.json"))
+	body := strings.Replace(valid, `"namespace": "media"`, `"namespace": "me\u0000dia"`, 1)
+	s := newFakeStore()
+	var logs bytes.Buffer
+	h, m := newTestWebhook(t, s, 1<<20, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	if rec := post(h, "Bearer "+testToken, []byte(body)); rec.Code != http.StatusOK {
+		t.Fatalf("code = %d, want 200 so the valid alert is kept", rec.Code)
+	}
+	if s.len() != 1 || testutil.ToFloat64(m.skipped.WithLabelValues("webhook")) != 1 {
+		t.Fatalf("stored %d, skipped %v; want 1 and 1", s.len(), testutil.ToFloat64(m.skipped.WithLabelValues("webhook")))
+	}
+	if !strings.Contains(logs.String(), "skipped unstorable alerts") || strings.Contains(logs.String(), "media") {
+		t.Fatalf("unexpected logs: %q", logs.String())
+	}
+
+	only := `{"version":"4","status":"firing","alerts":[{"status":"firing","labels":{"a":"\u0000"},"startsAt":"2026-12-21T09:00:00Z","fingerprint":"ab"}]}`
+	s2 := newFakeStore()
+	h2, _ := newTestWebhook(t, s2, 1<<20, nil)
+	if rec := post(h2, "Bearer "+testToken, []byte(only)); rec.Code != http.StatusOK || s2.puts != 0 {
+		t.Fatalf("all-unstorable batch: code=%d puts=%d, want 200 without a store call", rec.Code, s2.puts)
+	}
+}
+
 func TestWebhookStoreFailureIs5xx(t *testing.T) {
 	s := newFakeStore()
 	s.err = errors.New("failed to connect to host=db.internal user=autosre")

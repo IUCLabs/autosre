@@ -12,6 +12,7 @@ type Metrics struct {
 	stored          *prometheus.CounterVec
 	duplicate       *prometheus.CounterVec
 	storeErrors     *prometheus.CounterVec
+	skipped         *prometheus.CounterVec
 	rejected        *prometheus.CounterVec
 	pollErrors      *prometheus.CounterVec
 	pollLastSuccess *prometheus.GaugeVec
@@ -37,6 +38,10 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "autosre_inbox_store_errors_total",
 			Help: "Batches that failed to store, by source.",
 		}, []string{"source"}),
+		skipped: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "autosre_inbox_alerts_skipped_total",
+			Help: "Alerts skipped as malformed or unstorable while the rest of the batch was kept, by source.",
+		}, []string{"source"}),
 		rejected: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "autosre_inbox_webhook_rejected_total",
 			Help: "Webhook requests rejected before storing, by reason.",
@@ -55,12 +60,13 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Buckets: prometheus.DefBuckets,
 		}, []string{"code"}),
 	}
-	reg.MustRegister(m.received, m.stored, m.duplicate, m.storeErrors, m.rejected, m.pollErrors, m.pollLastSuccess, m.webhookDuration)
+	reg.MustRegister(m.received, m.stored, m.duplicate, m.storeErrors, m.skipped, m.rejected, m.pollErrors, m.pollLastSuccess, m.webhookDuration)
 	for _, s := range []Source{SourceWebhook, SourcePoll} {
 		m.received.WithLabelValues(string(s))
 		m.stored.WithLabelValues(string(s))
 		m.duplicate.WithLabelValues(string(s))
 		m.storeErrors.WithLabelValues(string(s))
+		m.skipped.WithLabelValues(string(s))
 	}
 	for _, r := range []string{reasonUnauthorized, reasonTooLarge, reasonInvalid} {
 		m.rejected.WithLabelValues(r)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -43,19 +44,22 @@ func newTestPoller(t *testing.T, store Store, urls []string, log *slog.Logger) (
 	return p, m
 }
 
-func TestParseGettableAlertsFixture(t *testing.T) {
-	alerts, skipped, err := parseGettableAlerts(readFixture(t, "v2_alerts.json"))
+func TestParseAlertGroupsFixture(t *testing.T) {
+	alerts, skipped, err := parseAlertGroups(readFixture(t, "v2_alert_groups.json"))
 	if err != nil || skipped != 0 {
 		t.Fatalf("err=%v skipped=%d", err, skipped)
 	}
 	if len(alerts) != 2 {
-		t.Fatalf("got %d alerts", len(alerts))
+		t.Fatalf("got %d alerts, want 2 with the alert in both groups kept once", len(alerts))
 	}
 	a := alerts[0]
 	if a.Status != StatusFiring || a.Fingerprint != "3f6c2a1b9e8d7c60" || a.Labels["alertname"] != "CNPGClusterUnhealthy" {
 		t.Fatalf("unexpected alert %+v", a)
 	}
-	if a.EndsAt == nil || a.GeneratorURL == "" || !strings.Contains(string(a.Raw), `"receivers"`) {
+	if a.EndsAt != nil {
+		t.Fatalf("firing endsAt is a provisional expiry and must not be stored, got %v", a.EndsAt)
+	}
+	if a.GeneratorURL == "" || !strings.Contains(string(a.Raw), `"receivers"`) {
 		t.Fatalf("fields lost: %+v", a)
 	}
 	if alerts[1].GeneratorURL != "" || alerts[1].Annotations == nil {
@@ -65,7 +69,7 @@ func TestParseGettableAlertsFixture(t *testing.T) {
 
 // The same episode seen by webhook (nanoseconds) and poll (milliseconds) must share a key.
 func TestPollAndWebhookAgreeOnKey(t *testing.T) {
-	polled, _, err := parseGettableAlerts(readFixture(t, "v2_alerts.json"))
+	polled, _, err := parseAlertGroups(readFixture(t, "v2_alert_groups.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +77,7 @@ func TestPollAndWebhookAgreeOnKey(t *testing.T) {
 	if err := json.Unmarshal(readFixture(t, "webhook_v4.json"), &msg); err != nil {
 		t.Fatal(err)
 	}
-	hooked, err := parseWebhook(msg)
+	hooked, _, err := parseWebhook(msg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,14 +86,16 @@ func TestPollAndWebhookAgreeOnKey(t *testing.T) {
 	}
 }
 
-func TestParseGettableAlertsSkipsMalformed(t *testing.T) {
-	body := `[{"fingerprint":"zz","startsAt":"2026-12-21T10:00:00Z","labels":{"a":"b"}},42,
-		{"fingerprint":"ab","startsAt":"2026-12-21T10:00:00Z","labels":{"a":"b"},"status":{"state":"active"}}]`
-	alerts, skipped, err := parseGettableAlerts([]byte(body))
-	if err != nil || len(alerts) != 1 || skipped != 2 {
+func TestParseAlertGroupsSkipsMalformed(t *testing.T) {
+	body := `[{"alerts":[{"fingerprint":"zz","startsAt":"2026-12-21T10:00:00Z","labels":{"a":"b"}},42,
+		{"fingerprint":"cd","startsAt":"2026-12-21T10:00:00Z","labels":{"a":"b\u0000"}},
+		{"fingerprint":"ef","startsAt":"2026-12-21T10:00:00Z","labels":{"a":"b"},"annotations":{"s":"\u0000"}},
+		{"fingerprint":"ab","startsAt":"2026-12-21T10:00:00Z","labels":{"a":"b"},"status":{"state":"active"}}]}]`
+	alerts, skipped, err := parseAlertGroups([]byte(body))
+	if err != nil || len(alerts) != 1 || skipped != 4 {
 		t.Fatalf("alerts=%d skipped=%d err=%v", len(alerts), skipped, err)
 	}
-	if _, _, err := parseGettableAlerts([]byte(`{"error":"x"}`)); err == nil {
+	if _, _, err := parseAlertGroups([]byte(`{"error":"x"}`)); err == nil {
 		t.Fatal("non-array accepted")
 	}
 }
@@ -97,13 +103,13 @@ func TestParseGettableAlertsSkipsMalformed(t *testing.T) {
 func TestPollerToleratesFailingTarget(t *testing.T) {
 	var gotQuery atomic.Value
 	good := localServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/prefix/api/v2/alerts" {
+		if r.URL.Path != "/prefix/api/v2/alerts/groups" {
 			http.NotFound(w, r)
 			return
 		}
 		gotQuery.Store(r.URL.RawQuery)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(readFixture(t, "v2_alerts.json"))
+		_, _ = w.Write(readFixture(t, "v2_alert_groups.json"))
 	}))
 	bad := localServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "boom", http.StatusInternalServerError)
@@ -124,8 +130,8 @@ func TestPollerToleratesFailingTarget(t *testing.T) {
 		t.Fatal("last success not recorded")
 	}
 	q, _ := url.ParseQuery(gotQuery.Load().(string))
-	if q.Get("silenced") != "false" || q.Get("inhibited") != "false" {
-		t.Fatalf("query = %v, want silenced and inhibited excluded", q)
+	if q.Get("silenced") != "false" || q.Get("inhibited") != "false" || q.Get("muted") != "false" {
+		t.Fatalf("query = %v, want silenced, inhibited and muted excluded", q)
 	}
 	host := strings.TrimPrefix(bad.URL, "http://")
 	if strings.Contains(logs.String(), host) || !strings.Contains(logs.String(), "alertmanager poll failed") {
@@ -135,6 +141,43 @@ func TestPollerToleratesFailingTarget(t *testing.T) {
 	p.PollOnce(context.Background())
 	if testutil.ToFloat64(m.duplicate.WithLabelValues("poll")) != 2 {
 		t.Fatal("second poll should only find duplicates")
+	}
+}
+
+func TestPollerStoreFailureIsNotAPollError(t *testing.T) {
+	srv := localServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(readFixture(t, "v2_alert_groups.json"))
+	}))
+	s := newFakeStore()
+	s.err = errors.New("failed to connect to host=db.internal")
+	var logs bytes.Buffer
+	p, m := newTestPoller(t, s, []string{srv.URL}, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+
+	p.PollOnce(context.Background())
+
+	if testutil.ToFloat64(m.pollErrors.WithLabelValues("0")) != 0 || testutil.ToFloat64(m.storeErrors.WithLabelValues("poll")) != 1 {
+		t.Fatal("store failure must count as a store error, not a poll error")
+	}
+	if testutil.ToFloat64(m.pollLastSuccess.WithLabelValues("0")) != 0 {
+		t.Fatal("store failure recorded as a successful poll")
+	}
+	if !strings.Contains(logs.String(), "inbox store failed") || strings.Contains(logs.String(), "alertmanager poll failed") || strings.Contains(logs.String(), "db.internal") {
+		t.Fatalf("unexpected logs: %q", logs.String())
+	}
+}
+
+func TestPollerCountsSkippedAlerts(t *testing.T) {
+	srv := localServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"alerts":[42]}]`))
+	}))
+	var logs bytes.Buffer
+	p, m := newTestPoller(t, newFakeStore(), []string{srv.URL}, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	p.PollOnce(context.Background())
+	if testutil.ToFloat64(m.skipped.WithLabelValues("poll")) != 1 {
+		t.Fatal("skipped alert not counted")
+	}
+	if !strings.Contains(logs.String(), "skipped malformed alerts") || !strings.Contains(logs.String(), "target=0") {
+		t.Fatalf("skip warning lacks target: %q", logs.String())
 	}
 }
 
@@ -211,7 +254,7 @@ func TestAlertsURLReceiver(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ := url.Parse(got)
-	if u.Path != "/api/v2/alerts" || u.Query().Get("receiver") != "autosre|other" {
+	if u.Path != "/api/v2/alerts/groups" || u.Query().Get("receiver") != "autosre|other" {
 		t.Fatalf("url = %s", got)
 	}
 }

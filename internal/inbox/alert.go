@@ -74,6 +74,9 @@ type alertJSON struct {
 
 const maxFingerprintLen = 64
 
+// errUnstorable marks an alert Alertmanager accepts but Postgres cannot store, so callers skip it instead of failing the batch.
+var errUnstorable = errors.New("alert contains a NUL character, which Postgres text and jsonb reject")
+
 func (a alertJSON) toAlert(status string, raw json.RawMessage) (Alert, error) {
 	if err := validFingerprint(a.Fingerprint); err != nil {
 		return Alert{}, err
@@ -87,6 +90,9 @@ func (a alertJSON) toAlert(status string, raw json.RawMessage) (Alert, error) {
 	if len(a.Labels) == 0 {
 		return Alert{}, errors.New("labels are empty")
 	}
+	if hasEscapedNUL(raw) {
+		return Alert{}, errUnstorable
+	}
 	out := Alert{
 		Fingerprint:  a.Fingerprint,
 		Status:       status,
@@ -99,7 +105,8 @@ func (a alertJSON) toAlert(status string, raw json.RawMessage) (Alert, error) {
 	if out.Annotations == nil {
 		out.Annotations = map[string]string{}
 	}
-	if !a.EndsAt.IsZero() {
+	// Firing endsAt is only a provisional expiry; Alertmanager zeroes it in webhook notifications.
+	if status == StatusResolved && !a.EndsAt.IsZero() {
 		e := a.EndsAt
 		out.EndsAt = &e
 	}
@@ -116,4 +123,18 @@ func validFingerprint(fp string) error {
 		}
 	}
 	return nil
+}
+
+// hasEscapedNUL reports a \u0000 escape in valid JSON; raw covers labels, annotations and generatorURL too.
+func hasEscapedNUL(raw []byte) bool {
+	for i := 0; i < len(raw)-1; i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		if raw[i+1] == 'u' && i+6 <= len(raw) && string(raw[i+2:i+6]) == "0000" {
+			return true
+		}
+		i++
+	}
+	return false
 }

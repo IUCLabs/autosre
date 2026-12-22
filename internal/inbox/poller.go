@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// maxPollBody caps one /api/v2/alerts response so a misbehaving target cannot exhaust memory.
+// maxPollBody caps one /api/v2/alerts/groups response so a misbehaving target cannot exhaust memory.
 const maxPollBody = 32 << 20
 
 // PollerOptions configures a Poller.
@@ -79,16 +79,18 @@ func NewPoller(opts PollerOptions) (*Poller, error) {
 	return p, nil
 }
 
-// alertsURL asks only for alerts Alertmanager would notify, matching what the webhook sees.
+// alertsURL asks only for alerts Alertmanager would notify, matching what the webhook sees;
+// only the groups endpoint honours muted, as /api/v2/alerts ignores time intervals.
 func alertsURL(base, receiver string) (string, error) {
 	u, err := url.Parse(base)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", errors.New("must be an http(s) base URL")
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/api/v2/alerts"
+	u.Path = strings.TrimRight(u.Path, "/") + "/api/v2/alerts/groups"
 	q := url.Values{}
 	q.Set("silenced", "false")
 	q.Set("inhibited", "false")
+	q.Set("muted", "false")
 	if receiver != "" {
 		q.Set("receiver", receiver)
 	}
@@ -120,7 +122,7 @@ func (p *Poller) PollOnce(ctx context.Context) {
 			return
 		}
 		idx := strconv.Itoa(i)
-		res, err := p.pollTarget(ctx, target)
+		alerts, err := p.fetch(ctx, i, target)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -130,25 +132,26 @@ func (p *Poller) PollOnce(ctx context.Context) {
 			p.log.Debug("alertmanager poll error", "target", i, "url", target, "err", err)
 			continue
 		}
+		var res Result
+		if len(alerts) > 0 {
+			res, err = p.metrics.put(ctx, p.store, SourcePoll, alerts)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				p.log.Warn("inbox store failed", "source", SourcePoll, "target", i, "alerts", len(alerts))
+				p.log.Debug("inbox store error", "target", i, "err", err)
+				continue
+			}
+		}
 		p.metrics.pollLastSuccess.WithLabelValues(idx).SetToCurrentTime()
 		if res.Stored > 0 {
-			p.log.Info("poll recovered alerts missed by webhook", "target", i, "stored", res.Stored)
+			p.log.Info("stored alerts first seen by poll", "target", i, "stored", res.Stored)
 		}
 	}
 }
 
-func (p *Poller) pollTarget(ctx context.Context, target string) (Result, error) {
-	alerts, err := p.fetch(ctx, target)
-	if err != nil {
-		return Result{}, err
-	}
-	if len(alerts) == 0 {
-		return Result{}, nil
-	}
-	return p.metrics.put(ctx, p.store, SourcePoll, alerts)
-}
-
-func (p *Poller) fetch(ctx context.Context, target string) ([]Alert, error) {
+func (p *Poller) fetch(ctx context.Context, i int, target string) ([]Alert, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
@@ -174,34 +177,47 @@ func (p *Poller) fetch(ctx context.Context, target string) ([]Alert, error) {
 	if len(body) > maxPollBody {
 		return nil, errors.New("response exceeds size limit")
 	}
-	alerts, skipped, err := parseGettableAlerts(body)
+	alerts, skipped, err := parseAlertGroups(body)
 	if skipped > 0 {
-		p.log.Warn("alertmanager poll skipped malformed alerts", "skipped", skipped)
+		p.metrics.skipped.WithLabelValues(string(SourcePoll)).Add(float64(skipped))
+		p.log.Warn("alertmanager poll skipped malformed alerts", "target", i, "skipped", skipped)
 	}
 	return alerts, err
 }
 
-// parseGettableAlerts decodes api/v2 gettableAlerts; the API omits resolved alerts, so all are firing.
-// Malformed entries are skipped so one bad alert cannot block gap repair for the rest.
-func parseGettableAlerts(body []byte) ([]Alert, int, error) {
-	var raws []json.RawMessage
-	if err := json.Unmarshal(body, &raws); err != nil {
-		return nil, 0, errors.New("response is not a JSON array")
+// parseAlertGroups flattens api/v2 alertGroups, keeping each fingerprint once since an alert routed to several receivers appears in several groups.
+// The API omits resolved alerts, so all are firing; malformed entries are skipped so one bad alert cannot block gap repair for the rest.
+func parseAlertGroups(body []byte) ([]Alert, int, error) {
+	var groups []struct {
+		Alerts []json.RawMessage `json:"alerts"`
 	}
-	out := make([]Alert, 0, len(raws))
+	if err := json.Unmarshal(body, &groups); err != nil {
+		return nil, 0, errors.New("response is not a JSON array of alert groups")
+	}
+	var out []Alert
+	seen := map[string]bool{}
 	skipped := 0
-	for _, raw := range raws {
-		var aj alertJSON
-		if err := json.Unmarshal(raw, &aj); err != nil {
-			skipped++
-			continue
+	for _, g := range groups {
+		for _, raw := range g.Alerts {
+			a, err := parseGettableAlert(raw)
+			if err != nil {
+				skipped++
+				continue
+			}
+			if seen[a.Fingerprint] {
+				continue
+			}
+			seen[a.Fingerprint] = true
+			out = append(out, a)
 		}
-		a, err := aj.toAlert(StatusFiring, raw)
-		if err != nil {
-			skipped++
-			continue
-		}
-		out = append(out, a)
 	}
 	return out, skipped, nil
+}
+
+func parseGettableAlert(raw json.RawMessage) (Alert, error) {
+	var aj alertJSON
+	if err := json.Unmarshal(raw, &aj); err != nil {
+		return Alert{}, err
+	}
+	return aj.toAlert(StatusFiring, raw)
 }

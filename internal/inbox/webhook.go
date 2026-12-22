@@ -104,12 +104,19 @@ func (h *Webhook) serve(w http.ResponseWriter, r *http.Request) int {
 	if dec.More() {
 		return h.invalid(w, "trailing data after JSON object")
 	}
-	alerts, err := parseWebhook(msg)
+	alerts, skipped, err := parseWebhook(msg)
 	if err != nil {
 		return h.invalid(w, err.Error())
 	}
 	if msg.TruncatedAlerts > 0 {
 		h.log.Warn("webhook payload truncated by alertmanager; poll will backfill", "truncated", msg.TruncatedAlerts)
+	}
+	if skipped > 0 {
+		h.metrics.skipped.WithLabelValues(string(SourceWebhook)).Add(float64(skipped))
+		h.log.Warn("webhook skipped unstorable alerts", "skipped", skipped)
+	}
+	if len(alerts) == 0 {
+		return reply(w, http.StatusOK, "ok")
 	}
 
 	res, err := h.metrics.put(r.Context(), h.store, SourceWebhook, alerts)
@@ -137,33 +144,39 @@ func (h *Webhook) invalid(w http.ResponseWriter, why string) int {
 	return reply(w, http.StatusBadRequest, why)
 }
 
-func parseWebhook(msg webhookMessage) ([]Alert, error) {
+// parseWebhook rejects the batch on a malformed alert but skips unstorable ones, since a 4xx would also drop resolves the poll cannot recover.
+func parseWebhook(msg webhookMessage) ([]Alert, int, error) {
 	if msg.Version != webhookVersion {
-		return nil, fmt.Errorf("version must be %q", webhookVersion)
+		return nil, 0, fmt.Errorf("version must be %q", webhookVersion)
 	}
 	if msg.Status != StatusFiring && msg.Status != StatusResolved {
-		return nil, errors.New("status must be firing or resolved")
+		return nil, 0, errors.New("status must be firing or resolved")
 	}
 	if len(msg.Alerts) == 0 {
-		return nil, errors.New("alerts are empty")
+		return nil, 0, errors.New("alerts are empty")
 	}
 	out := make([]Alert, 0, len(msg.Alerts))
+	skipped := 0
 	for i, raw := range msg.Alerts {
 		var aj alertJSON
 		if err := json.Unmarshal(raw, &aj); err != nil {
-			return nil, fmt.Errorf("alerts[%d] is not a valid alert", i)
+			return nil, 0, fmt.Errorf("alerts[%d] is not a valid alert", i)
 		}
 		var status string
 		if err := json.Unmarshal(aj.Status, &status); err != nil {
-			return nil, fmt.Errorf("alerts[%d]: status must be a string", i)
+			return nil, 0, fmt.Errorf("alerts[%d]: status must be a string", i)
 		}
 		a, err := aj.toAlert(status, raw)
+		if errors.Is(err, errUnstorable) {
+			skipped++
+			continue
+		}
 		if err != nil {
-			return nil, fmt.Errorf("alerts[%d]: %w", i, err)
+			return nil, 0, fmt.Errorf("alerts[%d]: %w", i, err)
 		}
 		out = append(out, a)
 	}
-	return out, nil
+	return out, skipped, nil
 }
 
 func reply(w http.ResponseWriter, code int, body string) int {

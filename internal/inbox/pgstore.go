@@ -1,8 +1,10 @@
 package inbox
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -33,6 +35,7 @@ func (s *PGStore) Put(ctx context.Context, src Source, alerts []Alert) (Result, 
 	if len(alerts) == 0 {
 		return Result{}, nil
 	}
+	alerts = lockOrder(alerts)
 	var res Result
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		res = Result{}
@@ -58,6 +61,20 @@ func (s *PGStore) Put(ctx context.Context, src Source, alerts []Alert) (Result, 
 		return Result{}, err
 	}
 	return res, nil
+}
+
+// lockOrder sorts a copy by key so concurrent webhook and poll batches lock shared rows in the same order and cannot deadlock.
+func lockOrder(alerts []Alert) []Alert {
+	out := slices.Clone(alerts)
+	slices.SortFunc(out, func(a, b Alert) int {
+		ka, kb := a.Key(), b.Key()
+		return cmp.Or(
+			cmp.Compare(ka.Fingerprint, kb.Fingerprint),
+			cmp.Compare(ka.Status, kb.Status),
+			ka.StartsAt.Compare(kb.StartsAt),
+		)
+	})
+	return out
 }
 
 func upsertArgs(src Source, a Alert) []any {

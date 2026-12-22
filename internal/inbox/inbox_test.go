@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -194,5 +195,75 @@ func TestUpsertArgsUseNormalisedKey(t *testing.T) {
 	}
 	if args[7] != "poll" {
 		t.Fatalf("source arg = %v", args[7])
+	}
+}
+
+func TestLockOrderSortsByKeyWithoutMutatingInput(t *testing.T) {
+	start := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	in := []Alert{
+		{Fingerprint: "bb", Status: StatusFiring, StartsAt: start},
+		{Fingerprint: "aa", Status: StatusResolved, StartsAt: start},
+		{Fingerprint: "aa", Status: StatusFiring, StartsAt: start.Add(time.Hour)},
+		{Fingerprint: "aa", Status: StatusFiring, StartsAt: start},
+	}
+	got := lockOrder(in)
+	want := []Key{in[3].Key(), in[2].Key(), in[1].Key(), in[0].Key()}
+	for i := range want {
+		if got[i].Key() != want[i] {
+			t.Fatalf("position %d = %+v, want %+v", i, got[i].Key(), want[i])
+		}
+	}
+	if in[0].Fingerprint != "bb" {
+		t.Fatal("lockOrder reordered the caller's slice")
+	}
+	rev := slices.Clone(in)
+	slices.Reverse(rev)
+	again := lockOrder(rev)
+	for i := range got {
+		if got[i].Key() != again[i].Key() {
+			t.Fatal("order depends on arrival order")
+		}
+	}
+}
+
+func TestHasEscapedNUL(t *testing.T) {
+	cases := map[string]bool{
+		`{"a":"b"}`:            false,
+		`{"a":"\u0000"}`:       true,
+		`{"\u0000":"b"}`:       true,
+		`{"a":"x\u0000y"}`:     true,
+		`{"a":"\\u0000"}`:      false,
+		`{"a":"\\\u0000"}`:     true,
+		`{"a":"\u00001"}`:      true,
+		`{"a":"\u0001"}`:       false,
+		`{"a":"\"u0000"}`:      false,
+		`{"a":"trailing\\"}`:   false,
+		`\u000`:                false,
+		`{"a":"b","c":"\u0000`: true,
+	}
+	for in, want := range cases {
+		if got := hasEscapedNUL([]byte(in)); got != want {
+			t.Errorf("hasEscapedNUL(%s) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+func TestToAlertEndsAtOnlyWhenResolved(t *testing.T) {
+	end := time.Date(2026, 12, 21, 11, 0, 0, 0, time.UTC)
+	aj := alertJSON{Fingerprint: "ab", Labels: map[string]string{"a": "b"}, StartsAt: end.Add(-time.Hour), EndsAt: end}
+	firing, err := aj.toAlert(StatusFiring, []byte(`{}`))
+	if err != nil || firing.EndsAt != nil {
+		t.Fatalf("firing endsAt = %v err=%v, want nil", firing.EndsAt, err)
+	}
+	resolved, err := aj.toAlert(StatusResolved, []byte(`{}`))
+	if err != nil || resolved.EndsAt == nil || !resolved.EndsAt.Equal(end) {
+		t.Fatalf("resolved endsAt = %v err=%v", resolved.EndsAt, err)
+	}
+}
+
+func TestToAlertRejectsNUL(t *testing.T) {
+	aj := alertJSON{Fingerprint: "ab", Labels: map[string]string{"a": "b"}, StartsAt: time.Now()}
+	if _, err := aj.toAlert(StatusFiring, []byte(`{"generatorURL":"x\u0000"}`)); !errors.Is(err, errUnstorable) {
+		t.Fatalf("err = %v, want errUnstorable", err)
 	}
 }
