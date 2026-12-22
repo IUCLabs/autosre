@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/pgfake"
@@ -60,6 +61,12 @@ func TestPGStoreFencedWrites(t *testing.T) {
 	if !reflect.DeepEqual(seen[1], []any{int64(7), "tok", "create", 90.0, true}) {
 		t.Fatalf("failed args = %v", seen[1])
 	}
+	if err := s.Failed(ctx, 7, "tok", "provider", 30e9, false); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(seen[2], []any{int64(7), "tok", "provider", 30.0, false}) {
+		t.Fatalf("failed args without refund = %v", seen[2])
+	}
 	if ok, err := s.Abandon(ctx, 7, "tok", "create"); !ok || err != nil {
 		t.Fatalf("abandon ok=%v err=%v", ok, err)
 	}
@@ -72,10 +79,33 @@ func TestPGStoreFencedWrites(t *testing.T) {
 	}
 }
 
+func TestPGStoreFailedRefund(t *testing.T) {
+	var gotSQL string
+	var gotArgs []any
+	db := &pgfake.DB{Handler: func(sql string, args []any) ([][]any, error) {
+		gotSQL, gotArgs = sql, args
+		return make([][]any, 1), nil
+	}}
+	if err := NewPGStore(db).Failed(context.Background(), 9, "tok", "search", 2*time.Minute, true); err != nil {
+		t.Fatal(err)
+	}
+	if gotSQL != failedSQL || !strings.Contains(gotSQL, "GREATEST(attempts - 1, 0)") {
+		t.Fatalf("sql = %q", gotSQL)
+	}
+	if !reflect.DeepEqual(gotArgs, []any{int64(9), "tok", "search", 120.0, true}) {
+		t.Fatalf("args = %v", gotArgs)
+	}
+}
+
 func TestStoreSQLIsFencedAndMatchesMigration(t *testing.T) {
 	for name, sql := range map[string]string{"created": createdSQL, "failed": failedSQL, "abandon": abandonSQL} {
 		if !strings.Contains(sql, "lease_token = $2 AND state = 'pending'") {
 			t.Errorf("%s is not fenced by the lease token", name)
+		}
+	}
+	for _, want := range []string{"attempts = CASE WHEN $5::bool THEN GREATEST(attempts - 1, 0) ELSE attempts END", "next_attempt_at = now() + $4::float8 * interval '1 second'"} {
+		if !strings.Contains(failedSQL, want) {
+			t.Errorf("failedSQL lacks %q", want)
 		}
 	}
 	for _, want := range []string{"FOR UPDATE SKIP LOCKED", "state = 'pending'", "next_attempt_at <= now()", "lease_until < now()", "attempts = s.attempts + 1",
