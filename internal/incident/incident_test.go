@@ -163,27 +163,9 @@ type memState struct {
 	marked    map[int64]*int64
 	locks     []string
 	failOn    string
-	queued    map[int64]bool
 }
 
-func newMemState() *memState { return &memState{marked: map[int64]*int64{}, queued: map[int64]bool{}} }
-
-func (m *memState) enqueueIssue(_ context.Context, incidentID int64, fired bool) error {
-	if err := m.fail("enqueue"); err != nil {
-		return err
-	}
-	if _, ok := m.queued[incidentID]; !ok {
-		m.queued[incidentID] = fired
-	}
-	return nil
-}
-
-func (m *memState) fireIssue(_ context.Context, incidentID int64) error {
-	if fired, ok := m.queued[incidentID]; ok && !fired {
-		m.queued[incidentID] = true
-	}
-	return m.fail("fire")
-}
+func newMemState() *memState { return &memState{marked: map[int64]*int64{}} }
 
 func (m *memState) lock(_ context.Context, fp string) error {
 	m.locks = append(m.locks, fp)
@@ -409,43 +391,5 @@ func TestProcessGroupIgnoredOlderEventIsUnlinked(t *testing.T) {
 	}
 	if id := m.marked[3]; id == nil || *id != 2 {
 		t.Fatalf("refire row not linked to the second incident: %v", id)
-	}
-}
-
-func TestProcessGroupQueuesOneIssuePerNewIncident(t *testing.T) {
-	end := at(5 * time.Minute)
-	m := newMemState()
-	m.run(t,
-		[]Event{withID(firing(t0), 1), withID(resolvedEv(t0, &end), 2)},
-		[]Event{withID(firing(at(10*time.Minute)), 3)},
-		[]Event{withID(firing(at(10*time.Minute)), 4)},
-		[]Event{withID(resolvedEv(at(10*time.Minute), ptr(at(11*time.Minute))), 5)},
-		[]Event{withID(resolvedEv(at(5*time.Hour), ptr(at(6*time.Hour))), 6)},
-	)
-	if want := map[int64]bool{1: true, 2: false}; !reflect.DeepEqual(m.queued, want) {
-		t.Fatalf("queued = %v, want %v (reopen queues nothing; resolve-only incident queued as not fired)", m.queued, want)
-	}
-	m.failOn = "enqueue"
-	if _, err := processGroup(context.Background(), m, []Event{withID(firing(at(9*time.Hour)), 7)}, cooldown, now); err == nil {
-		t.Fatal("enqueue error swallowed; the incident would commit without its issue row")
-	}
-}
-
-func TestProcessGroupReopenFiresResolveOnlyIssue(t *testing.T) {
-	m := newMemState()
-	m.run(t, []Event{withID(resolvedEv(t0, ptr(at(5*time.Minute))), 1)})
-	if !reflect.DeepEqual(m.queued, map[int64]bool{1: false}) {
-		t.Fatalf("queued = %v", m.queued)
-	}
-	if got := m.run(t, []Event{withID(firing(at(10*time.Minute)), 2)}); got[Reopened] != 1 {
-		t.Fatalf("outcomes = %v, want reopened", got)
-	}
-	if !reflect.DeepEqual(m.queued, map[int64]bool{1: true}) {
-		t.Fatalf("queued = %v; a refire must arm the resolve-only incident's issue", m.queued)
-	}
-	m.failOn = "fire"
-	m.run(t, []Event{withID(resolvedEv(at(10*time.Minute), ptr(at(11*time.Minute))), 3)})
-	if _, err := processGroup(context.Background(), m, []Event{withID(firing(at(20*time.Minute)), 4)}, cooldown, now); err == nil {
-		t.Fatal("fire error swallowed; the reopen would commit with its issue still skipped")
 	}
 }

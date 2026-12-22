@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/IUCLabs/autosre/internal/issue/provider"
 )
 
 func env(m map[string]string) func(string) (string, bool) {
@@ -96,57 +98,61 @@ func TestLoadErrors(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		"unknown key":         {file: "listen_adr: :1\n", want: "listen_adr"},
-		"bad yaml":            {file: "listen_addr: [\n", want: "parse config"},
-		"bad level":           {file: "log_level: loud\n", want: "log_level"},
-		"bad format":          {file: "log_format: xml\n", want: "log_format"},
-		"zero timeout":        {file: "shutdown_timeout: 0s\n", want: "shutdown_timeout"},
-		"bare int timeout":    {file: "shutdown_timeout: 30\n", want: "parse config"},
-		"ns timeout":          {file: "shutdown_timeout: 30ns\n", want: "shutdown_timeout"},
-		"sub-second env":      {env: map[string]string{"AUTOSRE_SHUTDOWN_TIMEOUT": "500ms"}, want: "shutdown_timeout"},
-		"bare int delay":      {file: "shutdown_delay: 5\n", want: "parse config"},
-		"sub-second delay":    {file: "shutdown_delay: 500ms\n", want: "shutdown_delay"},
-		"negative delay":      {file: "shutdown_delay: -1s\n", want: "shutdown_delay"},
-		"bad env duration":    {env: map[string]string{"AUTOSRE_SHUTDOWN_TIMEOUT": "soon"}, want: "AUTOSRE_SHUTDOWN_TIMEOUT"},
-		"bad env delay":       {env: map[string]string{"AUTOSRE_SHUTDOWN_DELAY": "soon"}, want: "AUTOSRE_SHUTDOWN_DELAY"},
-		"empty listen addr":   {file: "listen_addr: \"\"\n", want: "listen_addr"},
-		"short token":         {env: map[string]string{"AUTOSRE_WEBHOOK_TOKEN": "short"}, want: "AUTOSRE_WEBHOOK_TOKEN"},
-		"token in yaml":       {file: "webhook_token: abcdefghijklmnopqrstuvwxyz\n", want: "webhook_token"},
-		"tiny body limit":     {file: "webhook_max_body_bytes: 10\n", want: "webhook_max_body_bytes"},
-		"bad body env":        {env: map[string]string{"AUTOSRE_WEBHOOK_MAX_BODY_BYTES": "4MiB"}, want: "AUTOSRE_WEBHOOK_MAX_BODY_BYTES"},
-		"url no scheme":       {file: "alertmanager_urls: [am:9093]\n", want: "alertmanager_urls[0]"},
-		"url with creds":      {env: map[string]string{"AUTOSRE_ALERTMANAGER_URLS": "http://a:9093,http://u:p@b:9093"}, want: "alertmanager_urls[1]"},
-		"url with query":      {file: "alertmanager_urls: [\"http://am:9093/?x=1\"]\n", want: "alertmanager_urls[0]"},
-		"sub-second poll":     {file: "poll_interval: 500ms\n", want: "poll_interval"},
-		"timeout > poll":      {file: "poll_interval: 5s\npoll_timeout: 10s\n", want: "poll_timeout"},
-		"bad poll env":        {env: map[string]string{"AUTOSRE_POLL_TIMEOUT": "soon"}, want: "AUTOSRE_POLL_TIMEOUT"},
-		"bad receiver":        {file: "poll_receiver: \"(\"\n", want: "poll_receiver"},
-		"sub-second cooldown": {file: "incident_cooldown: 500ms\n", want: "incident_cooldown"},
-		"negative cooldown":   {file: "incident_cooldown: -1m\n", want: "incident_cooldown"},
-		"huge cooldown":       {env: map[string]string{"AUTOSRE_INCIDENT_COOLDOWN": "300h"}, want: "incident_cooldown"},
-		"bad cooldown env":    {env: map[string]string{"AUTOSRE_INCIDENT_COOLDOWN": "soon"}, want: "AUTOSRE_INCIDENT_COOLDOWN"},
-		"sub-second interval": {file: "incident_interval: 100ms\n", want: "incident_interval"},
-		"bare int interval":   {file: "incident_interval: 10\n", want: "parse config"},
-		"padded short token":  {env: map[string]string{"AUTOSRE_WEBHOOK_TOKEN": "  short-token  \n"}, want: "AUTOSRE_WEBHOOK_TOKEN"},
-		"app without install": {file: "github_app_id: \"123\"\ngithub_private_key_file: /k\n", want: "github_installation_id"},
-		"app without key":     {file: "github_app_id: \"123\"\ngithub_installation_id: 9\n", want: "github_private_key_file"},
-		"app with two keys":   {file: "github_app_id: \"123\"\ngithub_installation_id: 9\ngithub_private_key_file: /k\n", env: map[string]string{"AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "exactly one"},
-		"key without app":     {env: map[string]string{"AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "github_app_id"},
-		"install without app": {file: "github_installation_id: 9\n", want: "github_app_id"},
-		"bad app id":          {env: map[string]string{"AUTOSRE_GITHUB_APP_ID": "12 3", "AUTOSRE_GITHUB_INSTALLATION_ID": "9", "AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "github_app_id"},
-		"bad install env":     {env: map[string]string{"AUTOSRE_GITHUB_INSTALLATION_ID": "nine"}, want: "AUTOSRE_GITHUB_INSTALLATION_ID"},
-		"api url creds":       {file: "github_api_url: https://u:p@api.github.com\n", want: "github_api_url"},
-		"api url scheme":      {file: "github_api_url: api.github.com\n", want: "github_api_url"},
-		"github timeout low":  {file: "github_timeout: 500ms\n", want: "github_timeout"},
-		"github timeout high": {env: map[string]string{"AUTOSRE_GITHUB_TIMEOUT": "5m"}, want: "github_timeout"},
-		"bad default repo":    {file: "issue_default_repo: argocd-apps\n", want: "issue_default_repo"},
-		"bad allowed repo":    {env: map[string]string{"AUTOSRE_ISSUE_ALLOWED_REPOS": "IUCLabs/vmalerts,../etc"}, want: "issue_allowed_repos[1]"},
-		"label too long":      {file: "issue_label: " + strings.Repeat("a", 51) + "\n", want: "issue_label"},
-		"empty label":         {file: "issue_label: \"\"\n", want: "issue_label"},
-		"dotted annotation":   {file: "issue_repo_annotation: sre.unkin.net/repo\n", want: "issue_repo_annotation"},
-		"same annotations":    {file: "issue_repo_annotation: x\nissue_summary_annotation: x\n", want: "must differ"},
-		"sub-second issues":   {file: "issue_interval: 100ms\n", want: "issue_interval"},
-		"bad opened_resolved": {env: map[string]string{"AUTOSRE_ISSUE_OPENED_RESOLVED": "maybe"}, want: "AUTOSRE_ISSUE_OPENED_RESOLVED"},
+		"unknown key":             {file: "listen_adr: :1\n", want: "listen_adr"},
+		"bad yaml":                {file: "listen_addr: [\n", want: "parse config"},
+		"bad level":               {file: "log_level: loud\n", want: "log_level"},
+		"bad format":              {file: "log_format: xml\n", want: "log_format"},
+		"zero timeout":            {file: "shutdown_timeout: 0s\n", want: "shutdown_timeout"},
+		"bare int timeout":        {file: "shutdown_timeout: 30\n", want: "parse config"},
+		"ns timeout":              {file: "shutdown_timeout: 30ns\n", want: "shutdown_timeout"},
+		"sub-second env":          {env: map[string]string{"AUTOSRE_SHUTDOWN_TIMEOUT": "500ms"}, want: "shutdown_timeout"},
+		"bare int delay":          {file: "shutdown_delay: 5\n", want: "parse config"},
+		"sub-second delay":        {file: "shutdown_delay: 500ms\n", want: "shutdown_delay"},
+		"negative delay":          {file: "shutdown_delay: -1s\n", want: "shutdown_delay"},
+		"bad env duration":        {env: map[string]string{"AUTOSRE_SHUTDOWN_TIMEOUT": "soon"}, want: "AUTOSRE_SHUTDOWN_TIMEOUT"},
+		"bad env delay":           {env: map[string]string{"AUTOSRE_SHUTDOWN_DELAY": "soon"}, want: "AUTOSRE_SHUTDOWN_DELAY"},
+		"empty listen addr":       {file: "listen_addr: \"\"\n", want: "listen_addr"},
+		"short token":             {env: map[string]string{"AUTOSRE_WEBHOOK_TOKEN": "short"}, want: "AUTOSRE_WEBHOOK_TOKEN"},
+		"token in yaml":           {file: "webhook_token: abcdefghijklmnopqrstuvwxyz\n", want: "webhook_token"},
+		"tiny body limit":         {file: "webhook_max_body_bytes: 10\n", want: "webhook_max_body_bytes"},
+		"bad body env":            {env: map[string]string{"AUTOSRE_WEBHOOK_MAX_BODY_BYTES": "4MiB"}, want: "AUTOSRE_WEBHOOK_MAX_BODY_BYTES"},
+		"url no scheme":           {file: "alertmanager_urls: [am:9093]\n", want: "alertmanager_urls[0]"},
+		"url with creds":          {env: map[string]string{"AUTOSRE_ALERTMANAGER_URLS": "http://a:9093,http://u:p@b:9093"}, want: "alertmanager_urls[1]"},
+		"url with query":          {file: "alertmanager_urls: [\"http://am:9093/?x=1\"]\n", want: "alertmanager_urls[0]"},
+		"sub-second poll":         {file: "poll_interval: 500ms\n", want: "poll_interval"},
+		"timeout > poll":          {file: "poll_interval: 5s\npoll_timeout: 10s\n", want: "poll_timeout"},
+		"bad poll env":            {env: map[string]string{"AUTOSRE_POLL_TIMEOUT": "soon"}, want: "AUTOSRE_POLL_TIMEOUT"},
+		"bad receiver":            {file: "poll_receiver: \"(\"\n", want: "poll_receiver"},
+		"sub-second cooldown":     {file: "incident_cooldown: 500ms\n", want: "incident_cooldown"},
+		"negative cooldown":       {file: "incident_cooldown: -1m\n", want: "incident_cooldown"},
+		"huge cooldown":           {env: map[string]string{"AUTOSRE_INCIDENT_COOLDOWN": "300h"}, want: "incident_cooldown"},
+		"bad cooldown env":        {env: map[string]string{"AUTOSRE_INCIDENT_COOLDOWN": "soon"}, want: "AUTOSRE_INCIDENT_COOLDOWN"},
+		"sub-second interval":     {file: "incident_interval: 100ms\n", want: "incident_interval"},
+		"bare int interval":       {file: "incident_interval: 10\n", want: "parse config"},
+		"padded short token":      {env: map[string]string{"AUTOSRE_WEBHOOK_TOKEN": "  short-token  \n"}, want: "AUTOSRE_WEBHOOK_TOKEN"},
+		"app without install":     {file: "github_app_id: \"123\"\ngithub_private_key_file: /k\n", want: "github_installation_id"},
+		"app without key":         {file: "github_app_id: \"123\"\ngithub_installation_id: 9\n", want: "github_private_key_file"},
+		"app with two keys":       {file: "github_app_id: \"123\"\ngithub_installation_id: 9\ngithub_private_key_file: /k\n", env: map[string]string{"AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "exactly one"},
+		"key without app":         {env: map[string]string{"AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "github_app_id"},
+		"install without app":     {file: "github_installation_id: 9\n", want: "github_app_id"},
+		"bad app id":              {env: map[string]string{"AUTOSRE_GITHUB_APP_ID": "12 3", "AUTOSRE_GITHUB_INSTALLATION_ID": "9", "AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "github_app_id"},
+		"bad install env":         {env: map[string]string{"AUTOSRE_GITHUB_INSTALLATION_ID": "nine"}, want: "AUTOSRE_GITHUB_INSTALLATION_ID"},
+		"api url creds":           {file: "github_api_url: https://u:p@api.github.com\n", want: "github_api_url"},
+		"api url scheme":          {file: "github_api_url: api.github.com\n", want: "github_api_url"},
+		"github timeout low":      {file: "github_timeout: 500ms\n", want: "github_timeout"},
+		"github timeout high":     {env: map[string]string{"AUTOSRE_GITHUB_TIMEOUT": "5m"}, want: "github_timeout"},
+		"removed default repo":    {file: "issue_default_repo: IUCLabs/argocd-apps\n", want: "issue_default_repo"},
+		"bad allowed env":         {env: map[string]string{"AUTOSRE_ISSUE_ALLOWED_REPOS": "IUCLabs/vmalerts,../etc"}, want: "AUTOSRE_ISSUE_ALLOWED_REPOS"},
+		"bad github repo":         {file: "issue_allowed_repos:\n  github: [argocd-apps]\n", want: "issue_allowed_repos.github"},
+		"bad provider name":       {file: "issue_allowed_repos:\n  GitHub: [o/r]\n", want: "issue_allowed_repos"},
+		"bad private path":        {file: "issue_private_repos:\n  wiki: [/abs]\n", want: "issue_private_repos"},
+		"bad api label":           {file: "issue_api_labels: [\"a,b\"]\n", want: "issue_api_labels[0]"},
+		"short api token":         {env: map[string]string{"AUTOSRE_API_TOKEN": " short \n"}, want: "AUTOSRE_API_TOKEN"},
+		"label too long":          {file: "issue_label: " + strings.Repeat("a", 51) + "\n", want: "issue_label"},
+		"empty label":             {file: "issue_label: \"\"\n", want: "issue_label"},
+		"removed annotation":      {file: "issue_repo_annotation: x\n", want: "issue_repo_annotation"},
+		"sub-second issues":       {file: "issue_interval: 100ms\n", want: "issue_interval"},
+		"removed opened_resolved": {file: "issue_opened_resolved: true\n", want: "issue_opened_resolved"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -264,15 +270,28 @@ func TestIssueSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.IssuesEnabled() || cfg.IssueDefaultRepo != "IUCLabs/argocd-apps" || cfg.IssueOpenedResolved {
-		t.Fatalf("defaults: enabled=%v repo=%q opened_resolved=%v", cfg.IssuesEnabled(), cfg.IssueDefaultRepo, cfg.IssueOpenedResolved)
+	if cfg.IssuesEnabled() || cfg.APIToken != "" || !reflect.DeepEqual(cfg.AllowedTargets(), []provider.Target{{Provider: "github", Path: "IUCLabs/argocd-apps"}}) {
+		t.Fatalf("defaults: enabled=%v allowed=%v", cfg.IssuesEnabled(), cfg.AllowedTargets())
 	}
-	p := writeFile(t, "github_app_id: \"123\"\ngithub_installation_id: 456\ngithub_private_key_file: /etc/autosre/app.pem\nissue_allowed_repos: [IUCLabs/argocd-apps]\nissue_interval: 1m\n")
+	p := writeFile(t, "github_app_id: \"123\"\ngithub_installation_id: 456\ngithub_private_key_file: /etc/autosre/app.pem\n"+
+		"issue_allowed_repos:\n  github: [IUCLabs/autosre]\n  wiki: [sre/incidents]\nissue_private_repos:\n  github: [IUCLabs/puppet-prod]\n"+
+		"issue_api_labels: [bug, enhancement]\nissue_interval: 1m\n")
+	cfg, err = Load(p, env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.AllowedTargets(), []provider.Target{{Provider: "github", Path: "IUCLabs/autosre"}, {Provider: "wiki", Path: "sre/incidents"}}) ||
+		!reflect.DeepEqual(cfg.PrivateTargets(), []provider.Target{{Provider: "github", Path: "IUCLabs/puppet-prod"}}) ||
+		!reflect.DeepEqual(cfg.IssueAPILabels, []string{"bug", "enhancement"}) {
+		t.Fatalf("file targets: %v %v %v", cfg.AllowedTargets(), cfg.PrivateTargets(), cfg.IssueAPILabels)
+	}
 	cfg, err = Load(p, env(map[string]string{
-		"AUTOSRE_ISSUE_ALLOWED_REPOS":   " IUCLabs/argocd-apps , IUCLabs/vmalerts ",
-		"AUTOSRE_ISSUE_LABEL":           "alert",
-		"AUTOSRE_ISSUE_OPENED_RESOLVED": "true",
-		"AUTOSRE_GITHUB_TIMEOUT":        "20s",
+		"AUTOSRE_ISSUE_ALLOWED_REPOS": " IUCLabs/argocd-apps , github:IUCLabs/vmalerts, wiki:sre/x ",
+		"AUTOSRE_ISSUE_PRIVATE_REPOS": "wiki:sre/x",
+		"AUTOSRE_ISSUE_API_LABELS":    " bug , priority/high",
+		"AUTOSRE_API_TOKEN":           " 0123456789abcdef-api\n",
+		"AUTOSRE_ISSUE_LABEL":         "alert",
+		"AUTOSRE_GITHUB_TIMEOUT":      "20s",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -280,7 +299,9 @@ func TestIssueSettings(t *testing.T) {
 	if !cfg.IssuesEnabled() || cfg.GitHubInstallationID != 456 || cfg.IssueInterval != time.Minute || cfg.GitHubTimeout != 20*time.Second {
 		t.Fatalf("file values not applied: %+v", cfg)
 	}
-	if !reflect.DeepEqual(cfg.IssueAllowedRepos, []string{"IUCLabs/argocd-apps", "IUCLabs/vmalerts"}) || cfg.IssueLabel != "alert" || !cfg.IssueOpenedResolved {
+	if !reflect.DeepEqual(cfg.IssueAllowedRepos, map[string][]string{"github": {"IUCLabs/argocd-apps", "IUCLabs/vmalerts"}, "wiki": {"sre/x"}}) ||
+		!reflect.DeepEqual(cfg.IssuePrivateRepos, map[string][]string{"wiki": {"sre/x"}}) || !reflect.DeepEqual(cfg.IssueAPILabels, []string{"bug", "priority/high"}) ||
+		cfg.IssueLabel != "alert" || cfg.APIToken != "0123456789abcdef-api" {
 		t.Fatalf("env values not applied: %+v", cfg)
 	}
 	cfg, err = Load("", env(map[string]string{"AUTOSRE_GITHUB_APP_ID": "Iv23liAbc", "AUTOSRE_GITHUB_INSTALLATION_ID": "7", "AUTOSRE_GITHUB_PRIVATE_KEY": "\n-----BEGIN RSA PRIVATE KEY-----\n"}))
@@ -309,5 +330,20 @@ func TestGitHubKeyNeverInErrors(t *testing.T) {
 func TestExampleConfigLoads(t *testing.T) {
 	if _, err := Load(filepath.Join("..", "..", "config.example.yaml"), env(nil)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A file's allowlist replaces the default instead of merging into it, so the default repo cannot linger.
+func TestAllowlistFileReplacesDefault(t *testing.T) {
+	cfg, err := Load(writeFile(t, "issue_allowed_repos:\n  wiki: [sre/incidents]\n"), env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.IssueAllowedRepos, map[string][]string{"wiki": {"sre/incidents"}}) {
+		t.Fatalf("allowed = %v", cfg.IssueAllowedRepos)
+	}
+	cfg, err = Load(writeFile(t, "issue_allowed_repos: {}\n"), env(nil))
+	if err != nil || len(cfg.AllowedTargets()) != 0 {
+		t.Fatalf("empty allowlist: %v %v", err, cfg.AllowedTargets())
 	}
 }

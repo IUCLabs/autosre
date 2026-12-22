@@ -15,12 +15,14 @@ import (
 	"syscall"
 
 	"github.com/IUCLabs/golib/pg"
-	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/IUCLabs/autosre/internal/config"
 	"github.com/IUCLabs/autosre/internal/inbox"
 	"github.com/IUCLabs/autosre/internal/incident"
 	"github.com/IUCLabs/autosre/internal/issue"
+	"github.com/IUCLabs/autosre/internal/issue/api"
+	"github.com/IUCLabs/autosre/internal/issue/provider"
+	"github.com/IUCLabs/autosre/internal/issue/provider/github"
 	"github.com/IUCLabs/autosre/internal/server"
 	"github.com/IUCLabs/autosre/migrations"
 )
@@ -30,7 +32,7 @@ var version = "dev"
 const usage = `usage: autosre <command> [flags]
 
 commands:
-  serve     run the HTTP server (probes, metrics, alert intake) after migrating the database
+  serve     run the HTTP server (probes, metrics, alert intake, issue api) after migrating the database
   version   print the version
 `
 
@@ -154,17 +156,16 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 		Interval: cfg.IncidentInterval,
 		Metrics:  incident.NewMetrics(srv.Registry()),
 		Log:      log,
-		Issues:   cfg.IssuesEnabled(),
 	})
 	if err != nil {
 		return err
 	}
-	writer, err := newIssueWriter(cfg, pool, srv.Registry(), log)
+	writer, err := newIssues(cfg, pool, srv, log)
 	if err != nil {
 		return err
 	}
 	if writer == nil {
-		log.Warn("issue writer disabled: github_app_id is not set")
+		log.Warn("issue writer and api disabled: no issue provider is configured (github_app_id is not set)")
 	}
 
 	// Leader election (phase 2.6) will gate the poller and writer; until then every replica runs both. The processor and writer are replica-safe as is.
@@ -180,8 +181,48 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	return srv.Serve(ctx, ln)
 }
 
-// newIssueWriter returns nil when no GitHub App is configured; key errors never quote the key.
-func newIssueWriter(cfg config.Config, db issue.Beginner, reg prometheus.Registerer, log *slog.Logger) (*issue.Writer, error) {
+// newIssues builds the providers, the writer and, when its token is set, the issue API; it returns nil when no provider is configured.
+func newIssues(cfg config.Config, db issue.Beginner, srv *server.Server, log *slog.Logger) (*issue.Writer, error) {
+	reg, err := newProviders(cfg)
+	if err != nil || reg == nil {
+		return nil, err
+	}
+	writer, err := issue.NewWriter(issue.Options{
+		Store:     issue.NewPGStore(db),
+		Providers: reg,
+		Label:     cfg.IssueLabel,
+		Interval:  cfg.IssueInterval,
+		Metrics:   issue.NewMetrics(srv.Registry()),
+		Log:       log,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if cfg.APIToken == "" {
+		log.Warn("issue api disabled: " + config.EnvPrefix + "API_TOKEN is not set")
+		return writer, nil
+	}
+	targets, err := issue.NewTargets(reg, cfg.AllowedTargets(), cfg.PrivateTargets())
+	if err != nil {
+		return nil, err
+	}
+	h, err := api.NewHandler(api.Options{
+		Token:   cfg.APIToken,
+		Targets: targets,
+		Labels:  cfg.IssueAPILabels,
+		Store:   api.NewPGStore(db),
+		Metrics: api.NewMetrics(srv.Registry()),
+		Log:     log,
+	})
+	if err != nil {
+		return nil, err
+	}
+	h.Register(srv.Handle)
+	return writer, nil
+}
+
+// newProviders registers every configured issue provider; key errors never quote the key.
+func newProviders(cfg config.Config) (*provider.Registry, error) {
 	if !cfg.IssuesEnabled() {
 		return nil, nil
 	}
@@ -193,11 +234,11 @@ func newIssueWriter(cfg config.Config, db issue.Beginner, reg prometheus.Registe
 		}
 		pemBytes = b
 	}
-	key, err := issue.ParsePrivateKey(pemBytes)
+	key, err := github.ParsePrivateKey(pemBytes)
 	if err != nil {
 		return nil, err
 	}
-	gh, err := issue.NewClient(issue.ClientOptions{
+	gh, err := github.NewClient(github.ClientOptions{
 		BaseURL:        cfg.GitHubAPIURL,
 		AppID:          cfg.GitHubAppID,
 		InstallationID: cfg.GitHubInstallationID,
@@ -207,19 +248,5 @@ func newIssueWriter(cfg config.Config, db issue.Beginner, reg prometheus.Registe
 	if err != nil {
 		return nil, err
 	}
-	router, err := issue.NewRouter(cfg.IssueRepoAnnotation, cfg.IssueDefaultRepo, cfg.IssueAllowedRepos)
-	if err != nil {
-		return nil, err
-	}
-	return issue.NewWriter(issue.Options{
-		Store:             issue.NewPGStore(db),
-		GitHub:            gh,
-		Router:            router,
-		Label:             cfg.IssueLabel,
-		SummaryAnnotation: cfg.IssueSummaryAnnotation,
-		OpenedResolved:    cfg.IssueOpenedResolved,
-		Interval:          cfg.IssueInterval,
-		Metrics:           issue.NewMetrics(reg),
-		Log:               log,
-	})
+	return provider.NewRegistry(gh)
 }

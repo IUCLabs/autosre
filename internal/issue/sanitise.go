@@ -1,0 +1,85 @@
+package issue
+
+import (
+	"net"
+	"regexp"
+	"strings"
+)
+
+// Scrub rules, returned to callers so they can fix the field; the matched text is never echoed.
+const (
+	RuleURL      = "url"
+	RuleEmail    = "email"
+	RuleMention  = "mention"
+	RuleIP       = "ip_address"
+	RuleHostname = "hostname"
+	RuleToken    = "token"
+	RuleHTML     = "html"
+)
+
+// lookalikes fold characters that render as a dot or hide inside a word, so obfuscated hosts are still caught.
+var lookalikes = strings.NewReplacer(
+	"\u3002", ".", "\uff0e", ".", "\uff61", ".", "\u2024", ".", "\u2027", ".",
+	"[.]", ".", "(.)", ".", "{.}", ".", "[dot]", ".", "(dot)", ".",
+	"\u200b", "", "\u200c", "", "\u200d", "", "\u2060", "", "\ufeff", "", "\u00ad", "",
+	"\uff20", "@", "\uff1a", ":", "\uff0f", "/",
+)
+
+type rule struct {
+	name string
+	re   *regexp.Regexp
+}
+
+// rules run in order on folded, lower-cased text; email precedes mention so an address reports as an email.
+var rules = []rule{
+	{RuleURL, regexp.MustCompile(`[a-z][a-z0-9+.-]*:/+[^\s]|\bwww\.|\bhxxps?\b|\bmailto:`)},
+	{RuleEmail, regexp.MustCompile(`[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)*`)},
+	{RuleMention, regexp.MustCompile(`(^|[^a-z0-9_])@[a-z0-9]`)},
+	{RuleToken, regexp.MustCompile(`\bgh[pousr]_[a-z0-9]{16,}|\bgithub_pat_|\beyj[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}\.|\bxox[abprs]-|\bakia[0-9a-z]{16}\b|-----begin [a-z ]*private key|\b[0-9a-f]{32,}\b|[a-z0-9+/_-]{40,}`)},
+	{RuleIP, regexp.MustCompile(`\b\d{1,3}(\.\d{1,3}){3}\b`)},
+	{RuleHTML, regexp.MustCompile(`<[a-z!/?]`)},
+}
+
+var (
+	v6RunRE    = regexp.MustCompile(`[0-9a-f:.%]*:[0-9a-f:.%]*:[0-9a-f:.%]*`)
+	dottedName = regexp.MustCompile(`[a-z0-9_-]+(\.[a-z0-9_-]+)+`)
+)
+
+// Scrub is the deterministic public-text check: it returns the first rule s breaks, or "" when s may go to a public target.
+// It fails closed: prose that merely looks like a host, such as a file name, is refused too.
+func Scrub(s string) string {
+	t := strings.ToLower(lookalikes.Replace(s))
+	for _, r := range rules {
+		if r.re.MatchString(t) {
+			return r.name
+		}
+	}
+	for _, run := range v6RunRE.FindAllString(t, -1) {
+		ip := strings.Trim(strings.SplitN(run, "%", 2)[0], ".")
+		if strings.ContainsAny(ip, "0123456789") && net.ParseIP(ip) != nil {
+			return RuleIP
+		}
+	}
+	for _, m := range dottedName.FindAllString(t, -1) {
+		if hostLike(m) {
+			return RuleHostname
+		}
+	}
+	return ""
+}
+
+// hostLike accepts decimals and versions (1.5, v1.2.3) and abbreviations (e.g, i.e) but nothing ending in a word of two or more letters.
+func hostLike(name string) bool {
+	labels := strings.Split(name, ".")
+	last := labels[len(labels)-1]
+	if len(last) < 2 {
+		return false
+	}
+	return strings.ContainsFunc(last, func(r rune) bool { return r < '0' || r > '9' })
+}
+
+// ForgesMarker reports whether s could pass for a hidden marker, which would let one issue be adopted as another's.
+func ForgesMarker(s string) bool {
+	l := strings.ToLower(lookalikes.Replace(s))
+	return strings.Contains(l, "<!--") || strings.Contains(l, "-->") || strings.Contains(l, MarkerPrefix)
+}

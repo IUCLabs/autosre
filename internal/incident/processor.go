@@ -24,8 +24,6 @@ type Options struct {
 	Metrics   *Metrics
 	Log       *slog.Logger
 	Now       func() time.Time
-	// Issues queues an issue row for every new incident; off while the issue writer is disabled.
-	Issues bool
 }
 
 // Processor folds unprocessed inbox rows into incidents; any number of replicas may run one.
@@ -37,7 +35,6 @@ type Processor struct {
 	metrics  *Metrics
 	log      *slog.Logger
 	now      func() time.Time
-	issues   bool
 }
 
 // Stats describes one committed batch.
@@ -63,7 +60,6 @@ func NewProcessor(opts Options) (*Processor, error) {
 		metrics:  opts.Metrics,
 		log:      opts.Log,
 		now:      opts.Now,
-		issues:   opts.Issues,
 	}
 	if p.batch <= 0 {
 		p.batch = DefaultBatchSize
@@ -156,7 +152,7 @@ func (p *Processor) processSavepoint(ctx context.Context, tx pgx.Tx, events []Ev
 	if err != nil {
 		return err
 	}
-	counts, err := processGroup(ctx, pgState{tx: sp, issues: p.issues}, events, p.cooldown, now)
+	counts, err := processGroup(ctx, pgState{tx: sp}, events, p.cooldown, now)
 	if err != nil {
 		if rbErr := sp.Rollback(ctx); rbErr != nil {
 			return errors.Join(err, rbErr)

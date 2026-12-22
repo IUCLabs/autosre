@@ -2,7 +2,7 @@
 
 Kubernetes operator that turns Alertmanager alerts and scheduled log/metric checks into deduplicated issues, human-approved plans and pull requests.
 
-Today it is an HTTP server with probes and metrics that migrates its Postgres schema at startup and records Alertmanager alerts in an inbox, folds them into deduplicated incidents and writes one sanitised GitHub issue per incident.
+Today it is an HTTP server with probes and metrics that migrates its Postgres schema at startup, records Alertmanager alerts in an inbox and folds them into deduplicated incidents. It also serves a typed issue API: callers send structured fields, and autosre validates, sanitises, renders and files the issue through a pluggable provider (GitHub today). Incidents do not raise issues by themselves; the API is the only producer.
 
 ## Run
 
@@ -18,6 +18,8 @@ AUTOSRE_DATABASE_URL=postgres://autosre:...@localhost:5432/autosre?sslmode=disab
 | `GET /readyz` | Readiness; pings Postgres, fails while shutting down. |
 | `GET /metrics` | Prometheus metrics, including `autosre_build_info`. |
 | `POST /api/v1/alertmanager` | Alertmanager webhook intake (payload version 4); only mounted when `AUTOSRE_WEBHOOK_TOKEN` is set. |
+| `POST /api/v1/issues` | Queue an issue ([Issue API](#issue-api)); only mounted when a provider is configured and `AUTOSRE_API_TOKEN` is set. |
+| `GET /api/v1/issues/{ref}` | Read an issue's state back. |
 
 On SIGTERM the server fails readiness but keeps serving for `shutdown_delay`, so probes see the 503 and the Service drops the pod before the listener closes; it then drains in-flight requests for up to `shutdown_timeout`. A second SIGTERM or SIGINT exits immediately. Set the pod's `terminationGracePeriodSeconds` above `shutdown_delay` + `shutdown_timeout`.
 
@@ -42,19 +44,18 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `poll_receiver` | `AUTOSRE_POLL_RECEIVER` | empty (all receivers); regexp passed as the v2 API `receiver` filter |
 | `incident_cooldown` | `AUTOSRE_INCIDENT_COOLDOWN` | `30m` (`0` never reopens; otherwise `1s` to `168h`) |
 | `incident_interval` | `AUTOSRE_INCIDENT_INTERVAL` | `10s` (at least `1s`) |
-| `github_app_id` | `AUTOSRE_GITHUB_APP_ID` | empty (issue writer disabled); the App's numeric ID or client ID |
+| `github_app_id` | `AUTOSRE_GITHUB_APP_ID` | empty (GitHub provider off; with no provider the writer and API are off); the App's numeric ID or client ID |
 | `github_installation_id` | `AUTOSRE_GITHUB_INSTALLATION_ID` | unset; required with `github_app_id` |
 | `github_private_key_file` | `AUTOSRE_GITHUB_PRIVATE_KEY_FILE` | unset; path to the App's PEM key |
 | - | `AUTOSRE_GITHUB_PRIVATE_KEY` | unset; the PEM key itself, env only; set exactly one of this and the file |
 | `github_api_url` | `AUTOSRE_GITHUB_API_URL` | `https://api.github.com` |
 | `github_timeout` | `AUTOSRE_GITHUB_TIMEOUT` | `10s` per request (`1s` to `1m`) |
-| `issue_default_repo` | `AUTOSRE_ISSUE_DEFAULT_REPO` | `IUCLabs/argocd-apps`; always allowed |
-| `issue_allowed_repos` | `AUTOSRE_ISSUE_ALLOWED_REPOS` (comma-separated) | `[IUCLabs/argocd-apps]`; `owner/name` repos a rule may route to |
-| `issue_label` | `AUTOSRE_ISSUE_LABEL` | `sre-incident` (1 to 50 characters, no newline or surrounding space) |
-| `issue_repo_annotation` | `AUTOSRE_ISSUE_REPO_ANNOTATION` | `sre_issue_repo` |
-| `issue_summary_annotation` | `AUTOSRE_ISSUE_SUMMARY_ANNOTATION` | `sre_public_summary` |
+| `issue_allowed_repos` | `AUTOSRE_ISSUE_ALLOWED_REPOS` (comma-separated `provider:path`; bare `owner/name` means `github`) | `{github: [IUCLabs/argocd-apps]}`; targets API callers may file to, keyed by provider. A file's map replaces the default. |
+| `issue_private_repos` | `AUTOSRE_ISSUE_PRIVATE_REPOS` (same form) | empty; targets that accept `evidence` and skip the public scrub |
+| `issue_api_labels` | `AUTOSRE_ISSUE_API_LABELS` (comma-separated) | empty; labels callers may ask for |
+| `issue_label` | `AUTOSRE_ISSUE_LABEL` | `sre-incident` (1 to 50 characters, no newline or surrounding space); added to every issue on providers with labels |
 | `issue_interval` | `AUTOSRE_ISSUE_INTERVAL` | `30s` (at least `1s`) |
-| `issue_opened_resolved` | `AUTOSRE_ISSUE_OPENED_RESOLVED` | `false`; also write issues for incidents recorded from a resolve alone |
+| - | `AUTOSRE_API_TOKEN` | unset (issue API disabled); env only, surrounding whitespace trimmed, at least 16 characters; separate from the webhook token |
 
 Durations need a unit (`30s`); bare numbers and sub-second values are rejected.
 
@@ -92,7 +93,7 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 - A resolve with no incident to close (its firing was missed or has not been processed yet) records an incident that is already resolved.
 - An event older than the latest incident's first alert, ignored because it belongs to an earlier incident, is marked processed with no `incident_id`.
 - Fingerprints are locked in advisory-lock-key order (then fingerprint), so two replicas never take two colliding keys in opposite orders.
-- While the issue writer is enabled, every new incident queues an `issues` row in the same transaction. Reopens queue nothing, but a reopen of a resolve-only incident marks its row as fired in the same transaction.
+- Every new incident gets an opaque public `ref` (`inc-<16 hex>`) that issue API requests link to with `incident_ref`. Incidents queue no issues: a later triage gate decides which become code-repo issues.
 
 | Metric | Labels |
 | --- | --- |
@@ -103,28 +104,92 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 | `autosre_incidents_processing_errors_total` | `stage` (`batch`: nothing committed; `fingerprint`: one fingerprint's rows left pending) |
 | `autosre_incidents_inbox_rows_processed_total` | `outcome` (`ignored`, `attached`, `opened`, `reopened`, `resolved`, `opened_resolved`, `reopened_resolved`) |
 
+## Issue API
+
+`POST /api/v1/issues` with `Authorization: Bearer $AUTOSRE_API_TOKEN` and `Content-Type: application/json` queues an issue. autosre checks every field, scrubs text bound for a public target, renders the body from a fixed layout and creates the issue itself; callers never write to the provider. The body is at most 256 KiB, unknown fields are rejected, and every string is trimmed.
+
+| Field | | Rules |
+| --- | --- | --- |
+| `kind` | required | `bug` or `feat`; the title is prefixed `bug: ` or `feat: ` |
+| `target` | required | `"github:owner/repo"`, bare `"owner/repo"` (GitHub), or `{"provider": "github", "repo": "owner/repo"}`; must be in `issue_allowed_repos` with its provider configured. There is no fallback: anything else is a 400. |
+| `title` | required | 1 to 120 characters, one line |
+| `idempotency_key` | required | 1 to 128 of `A-Z a-z 0-9 . _ : -` |
+| `problem`, `expected`, `actual` | required for `bug`, refused for `feat` | markdown, up to 4000 characters each |
+| `reproduce` | required for `bug`, refused for `feat` | 1 to 20 items, each one line of up to 500 characters |
+| `need` | required for `feat`, refused for `bug` | markdown, up to 4000 characters |
+| `proposal` | required for `feat`, refused for `bug` | 1 to 20 items, each one line of up to 500 characters |
+| `acceptance` | required | 1 to 20 items, each one line of up to 500 characters |
+| `severity` | optional | `critical`, `high`, `medium` or `low` |
+| `labels` | optional | up to 5, each from `issue_api_labels` (case-insensitive, sent in the configured spelling); only for providers with labels |
+| `incident_ref` | optional | `inc-<16 hex>` or `iss-<16 hex>` of an existing incident or issue |
+| `evidence` | optional, private targets only | 1 to 20 items of up to 2000 characters, multi-line; each is rendered in its own fenced block so markup and mentions stay inert |
+
+No field may hold control or invisible format characters, an HTML comment (`<!--`, `-->`) or the marker prefix, so a caller cannot forge another issue's marker. A target is private when it is listed in `issue_private_repos` or its provider is private as a whole. For other targets, the title and every `problem`, `expected`, `actual`, `need`, `reproduce`, `proposal` and `acceptance` value must pass the scrub, which fails closed on URLs (including `www.` and `hxxp`), email addresses, `@` mentions, IPv4 and IPv6 addresses, dotted names ending in a word (hostnames and FQDNs, and so file names such as `main.go` too; decimals, versions and `e.g.` pass), token-like strings (`ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`, `github_pat_`, JWTs, AWS and Slack keys, PEM private keys, 32+ hex or 40+ base64 characters) and HTML tags. It folds zero-width characters, full-width `@ : / .` and defanged dots (`[.]`, `(dot)`) first.
+
+| Response | When |
+| --- | --- |
+| `202` `{"ref", "state": "pending", "target", "provider", "repo"}` | queued |
+| `200` the existing issue's status | same `idempotency_key` and the same request (after trimming, and with the target in canonical form) |
+| `400` `{"error", "fields": [{"field", "message"}]}` | any field invalid, including an unknown `incident_ref`, a target that is unknown, unconfigured or not allowlisted, and `evidence` for a public target; every invalid field is listed |
+| `401` | missing or wrong token |
+| `409` | same `idempotency_key`, different request |
+| `413`, `415` | body over 256 KiB; not `application/json` |
+| `422` `{"error", "fields"}` | public target and a field failed the scrub; each field names the rule it broke, never the value |
+| `503` | database unavailable |
+
+`GET /api/v1/issues/{ref}` returns `{"ref", "state", "target", "provider", "repo", "external_id", "number"}`: `state` is `pending`, `created` or `failed`, and `external_id` is the provider's id (for GitHub the issue number, also in `number`). The body is never returned.
+
+```sh
+curl -sS -X POST https://autosre.example/api/v1/issues \
+  -H "Authorization: Bearer $AUTOSRE_API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{
+    "kind": "bug",
+    "target": "github:IUCLabs/autosre",
+    "title": "Writer retries a permanent error forever",
+    "idempotency_key": "inc-3f6c2a1b0d9e8f7a:bug:1",
+    "problem": "A request GitHub rejects as malformed is retried every hour.",
+    "expected": "The row is marked failed.",
+    "actual": "The row stays pending.",
+    "reproduce": ["Queue an issue with a malformed body", "Run the writer twice"],
+    "acceptance": ["A row that fails validation ends in state failed"],
+    "severity": "medium",
+    "incident_ref": "inc-3f6c2a1b0d9e8f7a"
+  }'
+# 202 {"ref":"iss-91c2...","state":"pending","target":"github:IUCLabs/autosre","provider":"github","repo":"IUCLabs/autosre"}
+```
+
+A bug body is the hidden marker, a header (`Severity`, `Related`, `Reference` lines), then `## Problem`, `## Expected`, `## Actual`, `## Reproduce` (numbered), `## Acceptance` (task list) and, for private targets, `## Evidence`. A feat has `## Need`, `## Proposal` (bullets) and `## Acceptance`. The request is stored in `issue_requests` with the rendered title and body and a SHA-256 of the canonical request; the issue row it queues is written by the shared writer below.
+
+| Metric | Labels |
+| --- | --- |
+| `autosre_issue_api_requests_total` | `outcome` (`accepted`, `duplicate`, `conflict`, `invalid`, `rejected_sanitiser`, `unauthorized`, `error`) |
+
 ## Issues
 
-With `github_app_id` set, every replica runs an issue writer that, each `issue_interval`, turns up to 20 queued `issues` rows into GitHub issues through the App installation. The installation token is minted from an RS256 JWT (`iat` 60s back, 9 minute life), narrowed to `issues: write`, and cached until 5 minutes before it expires. Neither the key nor tokens are logged.
+With at least one provider configured (today: `github_app_id`), every replica runs an issue writer that, each `issue_interval`, turns up to 20 pending `issues` rows into provider issues. The GitHub provider mints an installation token from an RS256 JWT (`iat` 60s back, 9 minute life), narrowed to `issues: write`, and caches it until 5 minutes before it expires. Neither the key nor tokens are logged.
 
-- **One issue per incident.** `issues.incident_id` is the primary key, and the row is queued in the incident's own transaction. A writer claims one row at a time with `FOR UPDATE SKIP LOCKED` and a 5 minute lease (its GitHub calls are bounded to 2 minutes), and every later write is fenced by the lease token, so two replicas never work on one row.
-- **Crash recovery.** Every attempt after the first lists the target repo's issues created since the first attempt (newest first, all states, at most 10 pages, failing closed past that) and adopts one whose body holds the row's hidden marker instead of creating another. This covers a process dying between the create and the database write, and a create answered with a 5xx or a timeout, which is never retried blindly. The list endpoint is used because the search index lags new issues.
-- **Routing.** The rule annotation `issue_repo_annotation` names `owner/name`. A missing, malformed or non-allowlisted value falls back to `issue_default_repo` and is counted. The repo is pinned at the first attempt, so a later annotation change cannot send the recovery search elsewhere.
-- **Template only.** The title is `Alert: <alertname>` and the body holds the alert name, the severity, the opaque reference `inc-<16 hex>`, and a fixed sentence. An alert name that is not an identifier is replaced, and a severity outside `critical`, `error`, `warning`, `info` and `none` shows as `unspecified`. The `issue_summary_annotation` is included only if it is plain prose under 500 characters with no label value, dotted token (hostname, IP, URL), letter-and-digit token, `/`, `@`, `#`, markup or link; otherwise it is dropped and counted. No other label or annotation value is read. The body starts with `<!-- sre-incident:<ref> -->`, and the issue gets the fixed `issue_label`.
-- **Reopens** add no second issue or comment, which would let a flapping alert spam it; the reopen count stays in the database.
-- **Resolve-only incidents** (`opened_resolved`, where a resolve arrived with no firing seen) are marked `skipped` unless `issue_opened_resolved` is true. If one refires inside the cooldown, the reopen marks its row fired and pending again (even if already skipped), so it gets an issue like any firing incident.
-- **Retries.** A failed row backs off from 30s, doubling up to 1h. A rate limit (429, or 403 with `Retry-After`, `x-ratelimit-remaining: 0` or a secondary-limit message) waits as GitHub asks: inline up to 30s, otherwise as the row's next attempt. Until it lifts, the client sends no request (token, list or create) and the writer ends its pass. Creates go out at least 1s apart. Token and list calls retry 5xx inline. Other 4xx responses are not retried inline. Response bodies are never logged.
+- **One writer path.** A writer claims one row at a time with `FOR UPDATE SKIP LOCKED` and a 5 minute lease (its provider calls are bounded to 2 minutes), and every later write is fenced by the lease token, so two replicas never work on one row. Each row carries its `provider`, `target` and, once written, `external_id`.
+- **Crash recovery.** Every attempt after the first asks the provider for an issue created since the first attempt whose body holds the row's hidden marker `<!-- sre-incident:<ref> -->`, and adopts it instead of creating another. This covers a process dying between the create and the database write, and a create answered with a 5xx or a timeout, which is never retried blindly. GitHub lists the repo's issues newest first (all states, at most 10 pages, failing closed past that) because the search index lags new issues.
+- **Retries.** A failed row backs off from 30s, doubling up to 1h. An error the provider marks permanent (GitHub: 400 or 422, or an invalid repo) ends the row in `failed`. A row whose provider is no longer configured is retried, so restoring the provider recovers it. A rate limit (GitHub: 429, or 403 with `Retry-After`, `x-ratelimit-remaining: 0` or a secondary-limit message) waits as the provider asks: inline up to 30s, otherwise as the row's next attempt. Until it lifts the provider sends nothing, and the writer claims none of that provider's rows while other providers carry on. GitHub creates go out at least 1s apart; token and list calls retry 5xx inline. Response bodies are never logged.
+- **Labels.** Providers with labels get `issue_label` plus the request's labels.
 - Storm limits (2.5) and leader election (2.6) are not here yet; every replica runs the writer, which the lease makes safe.
 
 | Metric | Labels |
 | --- | --- |
-| `autosre_issues_created_total` | - |
-| `autosre_issues_recovered_total` | - (adopted by marker instead of created) |
-| `autosre_issues_errors_total` | `stage` (`claim`, `token`, `search`, `create`, `record`) |
-| `autosre_issues_skipped_total` | `reason` (`opened_resolved`) |
-| `autosre_issues_repo_fallback_total` | `reason` (`missing`, `invalid`, `not_allowed`) |
-| `autosre_issues_summary_dropped_total` | - |
+| `autosre_issues_created_total` | `provider` |
+| `autosre_issues_recovered_total` | `provider` (adopted by marker instead of created) |
+| `autosre_issues_failed_total` | `provider` (given up on after a permanent error) |
+| `autosre_issues_errors_total` | `stage` (`claim`, `token`, `search`, `create`, `record`, `provider`) |
 | `autosre_issues_pending` | - (gauge, read from the database after each pass) |
+
+Migration `0005` converted the `issues` table from one row per incident to this shape. Rows already created keep their GitHub number as `external_id`, alert rows still pending are marked `failed` with stage `retired`, and each incident gets its existing `inc-` ref. The old `repo`, `number`, `fired` and `skip_reason` columns remain as history and are no longer written.
+
+### Adding a provider
+
+1. Implement `provider.Provider` (`internal/issue/provider`) in a package under `internal/issue/provider/<name>`: `Name`, `Capabilities` (labels; private if every target is private), `ValidTarget` (check and canonicalise a path), `Create`, `FindByMarker` (find an issue holding `provider.Marker(ref)` created since a time) and `BlockedFor`. Keep rate limiting and pacing inside the provider and return `*provider.Error` with `RetryAfter` for rate limits and `Permanent` for requests that cannot succeed.
+2. Providers get the finished, sanitised markdown. They may convert it to their own format but must not add caller text to it or bypass the scrub.
+3. Add its config and register it in `newProviders` in `cmd/autosre/main.go`; list its targets under its name in `issue_allowed_repos` (and `issue_private_repos`).
+4. Test it against an `httptest` server like `provider/github`; `providertest.Fake` stands in for providers in writer and API tests.
 
 ## Schema
 

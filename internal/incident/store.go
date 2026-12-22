@@ -29,8 +29,9 @@ ORDER BY id DESC
 LIMIT 1
 FOR UPDATE`
 
-const insertSQL = `INSERT INTO incidents (fingerprint, state, labels, annotations, first_starts_at, episode_starts_at, resolved_at, reopen_count)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+// insertSQL gives every incident an opaque public ref that issue API callers link to.
+const insertSQL = `INSERT INTO incidents (fingerprint, state, labels, annotations, first_starts_at, episode_starts_at, resolved_at, reopen_count, ref)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 RETURNING id`
 
 const updateSQL = `UPDATE incidents
@@ -38,19 +39,6 @@ SET state = $2, labels = $3, annotations = $4, episode_starts_at = $5, resolved_
 WHERE id = $1`
 
 const markSQL = `UPDATE inbox SET processed_at = now(), incident_id = $2 WHERE id = $1`
-
-// enqueueIssueSQL queues the issue writer in the incident's own transaction, so an incident and its issue row commit together.
-const enqueueIssueSQL = `INSERT INTO issues (incident_id, ref, fired) VALUES ($1, $2, $3) ON CONFLICT (incident_id) DO NOTHING`
-
-// fireIssueSQL re-arms a resolve-only incident's row on refire. A pending row keeps its lease, so a writer mid-create is not
-// raced by a second claim; a writer about to skip it is fenced by skippedSQL's NOT fired instead.
-const fireIssueSQL = `UPDATE issues
-SET fired = true,
-    state = 'pending',
-    skip_reason = NULL,
-    next_attempt_at = CASE WHEN state = 'skipped' THEN now() ELSE next_attempt_at END,
-    updated_at = now()
-WHERE incident_id = $1 AND NOT fired AND state IN ('pending', 'skipped')`
 
 const openCountSQL = `SELECT count(*) FROM incidents WHERE state = 'open'`
 
@@ -69,14 +57,10 @@ type stateTx interface {
 	insert(ctx context.Context, inc *Incident) (int64, error)
 	update(ctx context.Context, inc *Incident) error
 	markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error
-	enqueueIssue(ctx context.Context, incidentID int64, fired bool) error
-	fireIssue(ctx context.Context, incidentID int64) error
 }
 
-// pgState writes issue rows only when issues is set, so a disabled writer leaves no backlog to flood GitHub when enabled.
 type pgState struct {
-	tx     pgx.Tx
-	issues bool
+	tx pgx.Tx
 }
 
 func claim(ctx context.Context, tx pgx.Tx, limit int) ([]Event, error) {
@@ -128,9 +112,13 @@ func (s pgState) latest(ctx context.Context, fingerprint string) (*Incident, err
 }
 
 func (s pgState) insert(ctx context.Context, inc *Incident) (int64, error) {
+	ref, err := NewRef()
+	if err != nil {
+		return 0, err
+	}
 	var id int64
-	err := s.tx.QueryRow(ctx, insertSQL,
-		inc.Fingerprint, inc.State, inc.Labels, inc.Annotations, inc.FirstStartsAt, inc.EpisodeStartsAt, nullTime(inc.ResolvedAt), inc.ReopenCount,
+	err = s.tx.QueryRow(ctx, insertSQL,
+		inc.Fingerprint, inc.State, inc.Labels, inc.Annotations, inc.FirstStartsAt, inc.EpisodeStartsAt, nullTime(inc.ResolvedAt), inc.ReopenCount, ref,
 	).Scan(&id)
 	return id, err
 }
@@ -153,26 +141,6 @@ func (s pgState) markProcessed(ctx context.Context, inboxID int64, incidentID *i
 		id = *incidentID
 	}
 	_, err := s.tx.Exec(ctx, markSQL, inboxID, id)
-	return err
-}
-
-func (s pgState) enqueueIssue(ctx context.Context, incidentID int64, fired bool) error {
-	if !s.issues {
-		return nil
-	}
-	ref, err := NewRef()
-	if err != nil {
-		return err
-	}
-	_, err = s.tx.Exec(ctx, enqueueIssueSQL, incidentID, ref, fired)
-	return err
-}
-
-func (s pgState) fireIssue(ctx context.Context, incidentID int64) error {
-	if !s.issues {
-		return nil
-	}
-	_, err := s.tx.Exec(ctx, fireIssueSQL, incidentID)
 	return err
 }
 
@@ -215,19 +183,9 @@ func processGroup(ctx context.Context, st stateTx, events []Event, cooldown time
 					return nil, err
 				}
 				next.ID = id
-				if out == Opened || out == OpenedResolved {
-					if err := st.enqueueIssue(ctx, id, out == Opened); err != nil {
-						return nil, err
-					}
-				}
 			} else {
 				if err := st.update(ctx, next); err != nil {
 					return nil, err
-				}
-				if out == Reopened {
-					if err := st.fireIssue(ctx, next.ID); err != nil {
-						return nil, err
-					}
 				}
 			}
 			cur = next

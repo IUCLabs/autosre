@@ -252,97 +252,33 @@ func TestLockKeyIsPinned(t *testing.T) {
 	}
 }
 
-func TestProcessOnceQueuesIssueOnlyWhenEnabled(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		var enq [][]any
-		db := &pgfake.DB{Handler: func(sql string, args []any) ([][]any, error) {
-			switch sql {
-			case claimSQL:
-				return [][]any{inboxRow(1, "aa", statusFiring, t0)}, nil
-			case insertSQL:
-				return [][]any{{int64(42)}}, nil
-			case enqueueIssueSQL:
-				enq = append(enq, args)
-			}
-			return nil, nil
-		}}
-		m := NewMetrics(prometheus.NewRegistry())
-		p, err := NewProcessor(Options{DB: db, Cooldown: cooldown, Interval: time.Hour, Metrics: m, Log: quietLog(), Now: func() time.Time { return now }, Issues: enabled})
-		if err != nil {
-			t.Fatal(err)
+func TestInsertGivesIncidentOpaqueRef(t *testing.T) {
+	var ins []any
+	db := &pgfake.DB{Handler: func(sql string, args []any) ([][]any, error) {
+		switch sql {
+		case claimSQL:
+			return [][]any{inboxRow(1, "aa", statusFiring, t0)}, nil
+		case insertSQL:
+			ins = args
+			return [][]any{{int64(42)}}, nil
 		}
-		if _, err := p.ProcessOnce(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if !enabled {
-			if len(enq) != 0 {
-				t.Fatalf("disabled writer queued %v", enq)
-			}
-			continue
-		}
-		if len(enq) != 1 || enq[0][0] != int64(42) || enq[0][2] != true {
-			t.Fatalf("enqueue args = %v", enq)
-		}
-		ref, _ := enq[0][1].(string)
-		if !regexp.MustCompile(`^inc-[0-9a-f]{16}$`).MatchString(ref) {
-			t.Fatalf("ref %q is not an opaque inc-<16 hex>", ref)
-		}
+		return nil, nil
+	}}
+	p, _ := newTestProcessor(t, db, 10)
+	if _, err := p.ProcessOnce(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-}
-
-// A resolve-only incident queued an unfired row; its refire inside the cooldown must re-arm that row in the same transaction.
-func TestProcessOnceReopenFiresQueuedIssue(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		var fired [][]any
-		db := &pgfake.DB{Handler: func(sql string, args []any) ([][]any, error) {
-			switch sql {
-			case claimSQL:
-				return [][]any{inboxRow(1, "aa", statusFiring, t0)}, nil
-			case latestSQL:
-				return [][]any{{int64(9), StateResolved, map[string]string{}, map[string]string{}, at(-time.Hour), at(-time.Hour), at(-10 * time.Minute), 0}}, nil
-			case updateSQL:
-				return [][]any{{}}, nil
-			case fireIssueSQL:
-				fired = append(fired, args)
-			}
-			return nil, nil
-		}}
-		m := NewMetrics(prometheus.NewRegistry())
-		p, err := NewProcessor(Options{DB: db, Cooldown: cooldown, Interval: time.Hour, Metrics: m, Log: quietLog(), Now: func() time.Time { return now }, Issues: enabled})
-		if err != nil {
-			t.Fatal(err)
-		}
-		st, err := p.ProcessOnce(context.Background())
-		if err != nil || st.Outcomes[Reopened] != 1 {
-			t.Fatalf("stats=%+v err=%v", st, err)
-		}
-		if !enabled {
-			if len(fired) != 0 {
-				t.Fatalf("disabled writer touched issues: %v", fired)
-			}
-			continue
-		}
-		if !reflect.DeepEqual(fired, [][]any{{int64(9)}}) {
-			t.Fatalf("fire args = %v", fired)
-		}
-		want := []string{"begin", claimSQL, "savepoint", lockSQL, latestSQL, updateSQL, fireIssueSQL, markSQL, "release", "commit"}
-		if got := db.Log(); !reflect.DeepEqual(got, want) {
-			t.Fatalf("statements:\n got %q\nwant %q", got, want)
-		}
+	if len(ins) != 9 {
+		t.Fatalf("insert args = %v", ins)
 	}
-	for _, want := range []string{"fired = true", "state = 'pending'", "skip_reason = NULL", "NOT fired", "state IN ('pending', 'skipped')",
-		"next_attempt_at = CASE WHEN state = 'skipped' THEN now() ELSE next_attempt_at END"} {
-		if !strings.Contains(fireIssueSQL, want) {
-			t.Errorf("fireIssueSQL lacks %q", want)
-		}
+	if ref, _ := ins[8].(string); !regexp.MustCompile(`^inc-[0-9a-f]{16}$`).MatchString(ref) {
+		t.Fatalf("ref %q is not an opaque inc-<16 hex>", ref)
 	}
-}
-
-// A refire of a leased pending row must leave the lease alone, or a second replica could claim it mid-create.
-func TestFireIssueSQLKeepsPendingLease(t *testing.T) {
-	for _, banned := range []string{"lease_token", "lease_until", "attempts"} {
-		if strings.Contains(fireIssueSQL, banned) {
-			t.Errorf("fireIssueSQL touches %s", banned)
+	for _, banned := range []string{"issues", "fired"} {
+		for _, sql := range db.Log() {
+			if strings.Contains(sql, banned) {
+				t.Fatalf("processor touched %s: %q", banned, sql)
+			}
 		}
 	}
 }
@@ -375,22 +311,5 @@ func TestRefreshOpenReadsTable(t *testing.T) {
 	}
 	if !strings.Contains(openCountSQL, "state = 'open'") {
 		t.Fatal("open count must read open incidents")
-	}
-}
-
-// The issue row the processor queues must match migrations/0004_issues.sql.
-func TestEnqueueMatchesIssuesMigration(t *testing.T) {
-	b, err := migrations.FS.ReadFile("0004_issues.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body := string(b)
-	for _, want := range []string{"incident_id      BIGINT PRIMARY KEY REFERENCES incidents (id)", "ref              TEXT NOT NULL UNIQUE", "fired            BOOLEAN NOT NULL"} {
-		if !strings.Contains(body, want) {
-			t.Errorf("0004 lacks %q", want)
-		}
-	}
-	if !strings.Contains(enqueueIssueSQL, "ON CONFLICT (incident_id) DO NOTHING") {
-		t.Error("enqueue must be idempotent on incident_id")
 	}
 }

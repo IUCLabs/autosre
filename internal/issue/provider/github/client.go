@@ -1,4 +1,5 @@
-package issue
+// Package github is the GitHub App issue provider.
+package github
 
 import (
 	"bytes"
@@ -19,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/IUCLabs/autosre/internal/issue/provider"
 )
 
 const (
@@ -42,31 +45,14 @@ const (
 	createGap = time.Second
 )
 
-// Error stages, also the values of the errors metric's stage label.
+// APIError is a failed GitHub call.
+type APIError = provider.Error
+
 const (
-	StageClaim  = "claim"
-	StageToken  = "token"
-	StageSearch = "search"
-	StageCreate = "create"
-	StageRecord = "record"
+	StageToken  = provider.StageToken
+	StageSearch = provider.StageSearch
+	StageCreate = provider.StageCreate
 )
-
-// APIError is a failed GitHub call; it never carries the response body, which could echo request data.
-type APIError struct {
-	Stage      string
-	Status     int
-	RetryAfter time.Duration
-	Err        error
-}
-
-func (e *APIError) Error() string {
-	if e.Err != nil {
-		return fmt.Sprintf("github %s: %v", e.Stage, e.Err)
-	}
-	return fmt.Sprintf("github %s: status %d", e.Stage, e.Status)
-}
-
-func (e *APIError) Unwrap() error { return e.Err }
 
 // ParsePrivateKey reads a GitHub App PEM key (PKCS#1 as GitHub issues it, or PKCS#8); errors never quote the input.
 func ParsePrivateKey(pemBytes []byte) (*rsa.PrivateKey, error) {
@@ -232,7 +218,7 @@ func repoPath(repo string) (string, error) {
 func (c *Client) CreateIssue(ctx context.Context, repo string, in NewIssue) (int, error) {
 	p, err := repoPath(repo)
 	if err != nil {
-		return 0, &APIError{Stage: StageCreate, Err: err}
+		return 0, &APIError{Stage: StageCreate, Permanent: true, Err: err}
 	}
 	tok, err := c.installationToken(ctx)
 	if err != nil {
@@ -256,12 +242,12 @@ func (c *Client) CreateIssue(ctx context.Context, repo string, in NewIssue) (int
 	return out.Number, nil
 }
 
-// FindByMarker looks for an issue created since 'since' whose body holds marker.
+// findMarker looks for an issue created since 'since' whose body holds marker.
 // It lists the repo's issues newest-first rather than using the search API, whose index lags new issues.
-func (c *Client) FindByMarker(ctx context.Context, repo, marker string, since time.Time) (int, bool, error) {
+func (c *Client) findMarker(ctx context.Context, repo, marker string, since time.Time) (int, bool, error) {
 	p, err := repoPath(repo)
 	if err != nil {
-		return 0, false, &APIError{Stage: StageSearch, Err: err}
+		return 0, false, &APIError{Stage: StageSearch, Permanent: true, Err: err}
 	}
 	tok, err := c.installationToken(ctx)
 	if err != nil {
@@ -386,7 +372,9 @@ func (c *Client) do(ctx context.Context, stage, method, path string, q url.Value
 			wait = backoff
 			backoff *= 2
 		default:
-			return &APIError{Stage: stage, Status: status, Err: transportErr(status, err)}
+			// GitHub answers a malformed request the same way every time.
+			permanent := status == http.StatusBadRequest || status == http.StatusUnprocessableEntity
+			return &APIError{Stage: stage, Status: status, Permanent: permanent, Err: transportErr(status, err)}
 		}
 		if err := c.sleep(ctx, wait); err != nil {
 			return &APIError{Stage: stage, Status: status, Err: err}

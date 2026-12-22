@@ -5,8 +5,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/pgfake"
 	"github.com/IUCLabs/autosre/migrations"
 )
@@ -17,22 +17,21 @@ func TestPGStoreClaimScansJobs(t *testing.T) {
 	db := &pgfake.DB{Handler: func(sql string, args []any) ([][]any, error) {
 		if sql == claimSQL {
 			claimArgs = args
-			repo := "IUCLabs/vmalerts"
 			return [][]any{
-				{int64(7), testRef, true, 2, first, repo, map[string]string{"alertname": "X"}, map[string]string{}},
-				{int64(8), testRef, false, 1, first, nil, map[string]string{}, map[string]string{}},
+				{int64(7), "iss-0123456789abcdef", 2, first, "github", "IUCLabs/vmalerts", "feat: x", "body", []string{"enhancement"}},
+				{int64(8), "iss-fedcba9876543210", 1, first, "wiki", "sre/x", "bug: y", "body", []string{}},
 			}, nil
 		}
 		return nil, nil
 	}}
-	jobs, err := NewPGStore(db).Claim(context.Background(), 5, leaseDuration, "tok")
+	jobs, err := NewPGStore(db).Claim(context.Background(), 5, leaseDuration, "tok", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(claimArgs, []any{5, "tok", leaseDuration.Seconds()}) {
+	if !reflect.DeepEqual(claimArgs, []any{5, "tok", leaseDuration.Seconds(), []string{}}) {
 		t.Fatalf("claim args = %v", claimArgs)
 	}
-	if len(jobs) != 2 || jobs[0].Repo != "IUCLabs/vmalerts" || jobs[0].Attempts != 2 || jobs[1].Repo != "" || jobs[1].Fired {
+	if len(jobs) != 2 || jobs[0].Target != (provider.Target{Provider: "github", Path: "IUCLabs/vmalerts"}) || jobs[1].Target.Provider != "wiki" || jobs[0].Labels[0] != "enhancement" || jobs[0].Attempts != 2 {
 		t.Fatalf("jobs = %+v", jobs)
 	}
 	if got := db.Log(); !reflect.DeepEqual(got, []string{"begin", claimSQL, "commit"}) {
@@ -52,57 +51,50 @@ func TestPGStoreFencedWrites(t *testing.T) {
 	}}
 	s := NewPGStore(db)
 	ctx := context.Background()
-	if ok, err := s.Created(ctx, 7, "tok", "o/r", 12); !ok || err != nil {
+	if ok, err := s.Created(ctx, 7, "tok", "12"); !ok || err != nil {
 		t.Fatalf("created ok=%v err=%v", ok, err)
 	}
-	if ok, err := s.SetRepo(ctx, 7, "tok", "o/r"); !ok || err != nil {
-		t.Fatalf("set repo ok=%v err=%v", ok, err)
-	}
-	if err := s.Failed(ctx, 7, "tok", StageCreate, 90*time.Second); err != nil {
+	if err := s.Failed(ctx, 7, "tok", "create", 90e9); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(seen[2], []any{int64(7), "tok", StageCreate, 90.0}) {
-		t.Fatalf("failed args = %v", seen[2])
+	if !reflect.DeepEqual(seen[1], []any{int64(7), "tok", "create", 90.0}) {
+		t.Fatalf("failed args = %v", seen[1])
+	}
+	if ok, err := s.Abandon(ctx, 7, "tok", "create"); !ok || err != nil {
+		t.Fatalf("abandon ok=%v err=%v", ok, err)
 	}
 	if n, err := s.Pending(ctx); n != 4 || err != nil {
 		t.Fatalf("pending = %d %v", n, err)
 	}
 	affected = 0
-	if ok, _ := s.Created(ctx, 7, "stale", "o/r", 12); ok {
+	if ok, _ := s.Created(ctx, 7, "stale", "12"); ok {
 		t.Fatal("a write with a lost lease reported success")
-	}
-	if ok, err := s.Skipped(ctx, 7, "stale", SkipOpenedResolved); ok || err != nil {
-		t.Fatalf("skip with a lost lease or a refire: ok=%v err=%v", ok, err)
 	}
 }
 
 func TestStoreSQLIsFencedAndMatchesMigration(t *testing.T) {
-	for name, sql := range map[string]string{"setRepo": setRepoSQL, "created": createdSQL, "failed": failedSQL, "skipped": skippedSQL} {
+	for name, sql := range map[string]string{"created": createdSQL, "failed": failedSQL, "abandon": abandonSQL} {
 		if !strings.Contains(sql, "lease_token = $2 AND state = 'pending'") {
 			t.Errorf("%s is not fenced by the lease token", name)
 		}
 	}
-	if !strings.Contains(skippedSQL, "AND NOT fired") {
-		t.Error("skippedSQL is not fenced against a refire")
-	}
-	for _, want := range []string{"FOR UPDATE SKIP LOCKED", "state = 'pending'", "next_attempt_at <= now()", "lease_until < now()", "attempts = s.attempts + 1", "COALESCE(s.first_attempt_at, now())"} {
+	for _, want := range []string{"FOR UPDATE SKIP LOCKED", "state = 'pending'", "next_attempt_at <= now()", "lease_until < now()", "attempts = s.attempts + 1",
+		"COALESCE(s.first_attempt_at, now())", "NOT (provider = ANY($4::text[]))", "JOIN issue_requests r ON r.issue_id = c.id"} {
 		if !strings.Contains(claimSQL, want) {
 			t.Errorf("claimSQL lacks %q", want)
 		}
 	}
-	b, err := migrations.FS.ReadFile("0004_issues.sql")
+	b, err := migrations.FS.ReadFile("0005_issue_requests.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
 	body := string(b)
-	for _, col := range []string{"incident_id", "ref", "fired", "state", "repo", "number", "attempts", "first_attempt_at", "next_attempt_at", "lease_token", "lease_until", "last_error_stage", "skip_reason", "updated_at"} {
-		if !strings.Contains(body, "\n    "+col+" ") {
-			t.Errorf("issues lacks column %s", col)
-		}
-	}
-	for _, want := range []string{"incident_id      BIGINT PRIMARY KEY", "CHECK (state IN ('pending', 'created', 'skipped'))"} {
+	for _, want := range []string{"ADD COLUMN IF NOT EXISTS id BIGINT GENERATED ALWAYS AS IDENTITY", "PRIMARY KEY (id)", "ADD COLUMN IF NOT EXISTS provider TEXT",
+		"ADD COLUMN IF NOT EXISTS target TEXT", "ADD COLUMN IF NOT EXISTS external_id TEXT", "ALTER COLUMN fired DROP NOT NULL",
+		"'pending', 'created', 'skipped', 'failed'", "idempotency_key TEXT PRIMARY KEY", "issue_id        BIGINT NOT NULL UNIQUE REFERENCES issues (id)",
+		"SET provider = 'github', target = repo", "SET external_id = number::text"} {
 		if !strings.Contains(body, want) {
-			t.Errorf("migration lacks %q", want)
+			t.Errorf("0005 lacks %q", want)
 		}
 	}
 }

@@ -1,4 +1,4 @@
-package issue
+package github
 
 import (
 	"context"
@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -38,8 +37,6 @@ func appKey(t *testing.T) *rsa.PrivateKey {
 	})
 	return testKey
 }
-
-func quietLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
 // clock is a settable time shared by the fake store and fake GitHub.
 type clock struct {
@@ -135,16 +132,6 @@ func (f *fakeGitHub) all(repo string) []*fakeIssue {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]*fakeIssue(nil), f.issues[repo]...)
-}
-
-func (f *fakeGitHub) total() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	n := 0
-	for _, is := range f.issues {
-		n += len(is)
-	}
-	return n
 }
 
 func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
