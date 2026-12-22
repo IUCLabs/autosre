@@ -24,6 +24,8 @@ type Options struct {
 	Metrics   *Metrics
 	Log       *slog.Logger
 	Now       func() time.Time
+	// Issues queues an issue row for every new incident; off while the issue writer is disabled.
+	Issues bool
 }
 
 // Processor folds unprocessed inbox rows into incidents; any number of replicas may run one.
@@ -35,6 +37,7 @@ type Processor struct {
 	metrics  *Metrics
 	log      *slog.Logger
 	now      func() time.Time
+	issues   bool
 }
 
 // Stats describes one committed batch.
@@ -60,6 +63,7 @@ func NewProcessor(opts Options) (*Processor, error) {
 		metrics:  opts.Metrics,
 		log:      opts.Log,
 		now:      opts.Now,
+		issues:   opts.Issues,
 	}
 	if p.batch <= 0 {
 		p.batch = DefaultBatchSize
@@ -85,6 +89,7 @@ func (p *Processor) Run(ctx context.Context) {
 		if err == nil && st.Claimed == p.batch && st.FailedGroups == 0 {
 			continue
 		}
+		p.RefreshOpen(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -129,12 +134,29 @@ func (p *Processor) ProcessOnce(ctx context.Context) (Stats, error) {
 	return st, nil
 }
 
+// RefreshOpen sets the open-incidents gauge from the table, since counters cannot tell an open incident from a resolved one.
+func (p *Processor) RefreshOpen(ctx context.Context) {
+	tctx, cancel := context.WithTimeout(ctx, processTimeout)
+	defer cancel()
+	var n int64
+	err := pgx.BeginFunc(tctx, p.db, func(tx pgx.Tx) error {
+		return tx.QueryRow(tctx, openCountSQL).Scan(&n)
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			p.log.Debug("open incident count failed", "err", err)
+		}
+		return
+	}
+	p.metrics.open.Set(float64(n))
+}
+
 func (p *Processor) processSavepoint(ctx context.Context, tx pgx.Tx, events []Event, now time.Time, st *Stats) error {
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	counts, err := processGroup(ctx, pgState{tx: sp}, events, p.cooldown, now)
+	counts, err := processGroup(ctx, pgState{tx: sp, issues: p.issues}, events, p.cooldown, now)
 	if err != nil {
 		if rbErr := sp.Rollback(ctx); rbErr != nil {
 			return errors.Join(err, rbErr)

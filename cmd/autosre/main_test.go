@@ -3,8 +3,21 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/IUCLabs/autosre/internal/config"
+	"github.com/IUCLabs/autosre/internal/pgfake"
 )
 
 func runArgs(t *testing.T, args ...string) (int, string, string) {
@@ -59,5 +72,36 @@ func TestServeRequiresDatabaseSettings(t *testing.T) {
 	code, _, stderr := runArgs(t, "serve")
 	if code != 1 || !strings.Contains(stderr, "database config") {
 		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestNewIssueWriter(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := config.Default()
+	if w, err := newIssueWriter(cfg, &pgfake.DB{}, reg, log); w != nil || err != nil {
+		t.Fatalf("disabled writer built: %v %v", w, err)
+	}
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.GitHubAppID, cfg.GitHubInstallationID = "123", 9
+	cfg.GitHubPrivateKey = string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}))
+	if w, err := newIssueWriter(cfg, &pgfake.DB{}, reg, log); w == nil || err != nil {
+		t.Fatalf("env key: %v", err)
+	}
+	cfg.GitHubPrivateKey = ""
+	cfg.GitHubPrivateKeyFile = filepath.Join(t.TempDir(), "absent.pem")
+	if _, err := newIssueWriter(cfg, &pgfake.DB{}, prometheus.NewRegistry(), log); err == nil {
+		t.Fatal("missing key file accepted")
+	}
+	p := filepath.Join(t.TempDir(), "bad.pem")
+	if err := os.WriteFile(p, []byte("MIIsecretmaterial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.GitHubPrivateKeyFile = p
+	if _, err := newIssueWriter(cfg, &pgfake.DB{}, prometheus.NewRegistry(), log); err == nil || strings.Contains(err.Error(), "MIIsecret") {
+		t.Fatalf("bad key: %v", err)
 	}
 }

@@ -3,6 +3,7 @@ package incident
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -131,8 +132,28 @@ func TestGroupByFingerprintOrdersByAlertTime(t *testing.T) {
 		}
 		ids = append(ids, row)
 	}
-	if want := [][]int64{{4, 2, 3}, {1}}; !reflect.DeepEqual(ids, want) {
-		t.Fatalf("groups = %v, want %v (fingerprint order, then starts_at, firing before resolved)", ids, want)
+	want := [][]int64{{4, 2, 3}, {1}}
+	if lockKey("bb") < lockKey("aa") {
+		want = [][]int64{{1}, {4, 2, 3}}
+	}
+	if !reflect.DeepEqual(ids, want) {
+		t.Fatalf("groups = %v, want %v (lock-key order, then starts_at, firing before resolved)", ids, want)
+	}
+}
+
+// Sorting by fingerprint alone could take two colliding FNV keys in opposite orders on two replicas and deadlock.
+func TestGroupByFingerprintOrdersByLockKey(t *testing.T) {
+	var evs []Event
+	for i := range 200 {
+		evs = append(evs, Event{InboxID: int64(i), Fingerprint: fmt.Sprintf("%016x", i*7919), Status: statusFiring, StartsAt: t0})
+	}
+	groups := groupByFingerprint(evs)
+	for i := 1; i < len(groups); i++ {
+		a, b := groups[i-1][0].Fingerprint, groups[i][0].Fingerprint
+		ka, kb := lockKey(a), lockKey(b)
+		if ka > kb || (ka == kb && a >= b) {
+			t.Fatalf("group %d (%s, key %d) sorted before %s (key %d)", i-1, a, ka, b, kb)
+		}
 	}
 }
 
@@ -142,9 +163,27 @@ type memState struct {
 	marked    map[int64]*int64
 	locks     []string
 	failOn    string
+	queued    map[int64]bool
 }
 
-func newMemState() *memState { return &memState{marked: map[int64]*int64{}} }
+func newMemState() *memState { return &memState{marked: map[int64]*int64{}, queued: map[int64]bool{}} }
+
+func (m *memState) enqueueIssue(_ context.Context, incidentID int64, fired bool) error {
+	if err := m.fail("enqueue"); err != nil {
+		return err
+	}
+	if _, ok := m.queued[incidentID]; !ok {
+		m.queued[incidentID] = fired
+	}
+	return nil
+}
+
+func (m *memState) fireIssue(_ context.Context, incidentID int64) error {
+	if fired, ok := m.queued[incidentID]; ok && !fired {
+		m.queued[incidentID] = true
+	}
+	return m.fail("fire")
+}
 
 func (m *memState) lock(_ context.Context, fp string) error {
 	m.locks = append(m.locks, fp)
@@ -344,5 +383,69 @@ func TestProcessGroupStopsOnStoreError(t *testing.T) {
 	m.failOn = "update"
 	if _, err := processGroup(context.Background(), m, []Event{withID(resolvedEv(t0, nil), 2)}, cooldown, now); err == nil {
 		t.Fatal("update error swallowed")
+	}
+}
+
+// A late event from before the latest incident began belongs to an earlier incident, so it must not be linked to the latest one.
+func TestProcessGroupIgnoredOlderEventIsUnlinked(t *testing.T) {
+	end := at(5 * time.Minute)
+	m := newMemState()
+	m.run(t,
+		[]Event{withID(firing(t0), 1), withID(resolvedEv(t0, &end), 2)},
+		[]Event{withID(firing(end.Add(time.Hour)), 3), withID(resolvedEv(end.Add(time.Hour), ptr(end.Add(2*time.Hour))), 6)},
+	)
+	if len(m.incidents) != 2 {
+		t.Fatalf("incidents = %d, want 2", len(m.incidents))
+	}
+	got := m.run(t, []Event{withID(firing(t0.Add(-time.Hour)), 4), withID(resolvedEv(t0, &end), 5)})
+	if got[Ignored] != 2 {
+		t.Fatalf("outcomes = %v, want both ignored", got)
+	}
+	if id := m.marked[4]; id != nil {
+		t.Fatalf("row older than the latest incident linked to %d", *id)
+	}
+	if id := m.marked[5]; id != nil {
+		t.Fatalf("late resolve of the first incident linked to %d", *id)
+	}
+	if id := m.marked[3]; id == nil || *id != 2 {
+		t.Fatalf("refire row not linked to the second incident: %v", id)
+	}
+}
+
+func TestProcessGroupQueuesOneIssuePerNewIncident(t *testing.T) {
+	end := at(5 * time.Minute)
+	m := newMemState()
+	m.run(t,
+		[]Event{withID(firing(t0), 1), withID(resolvedEv(t0, &end), 2)},
+		[]Event{withID(firing(at(10*time.Minute)), 3)},
+		[]Event{withID(firing(at(10*time.Minute)), 4)},
+		[]Event{withID(resolvedEv(at(10*time.Minute), ptr(at(11*time.Minute))), 5)},
+		[]Event{withID(resolvedEv(at(5*time.Hour), ptr(at(6*time.Hour))), 6)},
+	)
+	if want := map[int64]bool{1: true, 2: false}; !reflect.DeepEqual(m.queued, want) {
+		t.Fatalf("queued = %v, want %v (reopen queues nothing; resolve-only incident queued as not fired)", m.queued, want)
+	}
+	m.failOn = "enqueue"
+	if _, err := processGroup(context.Background(), m, []Event{withID(firing(at(9*time.Hour)), 7)}, cooldown, now); err == nil {
+		t.Fatal("enqueue error swallowed; the incident would commit without its issue row")
+	}
+}
+
+func TestProcessGroupReopenFiresResolveOnlyIssue(t *testing.T) {
+	m := newMemState()
+	m.run(t, []Event{withID(resolvedEv(t0, ptr(at(5*time.Minute))), 1)})
+	if !reflect.DeepEqual(m.queued, map[int64]bool{1: false}) {
+		t.Fatalf("queued = %v", m.queued)
+	}
+	if got := m.run(t, []Event{withID(firing(at(10*time.Minute)), 2)}); got[Reopened] != 1 {
+		t.Fatalf("outcomes = %v, want reopened", got)
+	}
+	if !reflect.DeepEqual(m.queued, map[int64]bool{1: true}) {
+		t.Fatalf("queued = %v; a refire must arm the resolve-only incident's issue", m.queued)
+	}
+	m.failOn = "fire"
+	m.run(t, []Event{withID(resolvedEv(at(10*time.Minute), ptr(at(11*time.Minute))), 3)})
+	if _, err := processGroup(context.Background(), m, []Event{withID(firing(at(20*time.Minute)), 4)}, cooldown, now); err == nil {
+		t.Fatal("fire error swallowed; the reopen would commit with its issue still skipped")
 	}
 }

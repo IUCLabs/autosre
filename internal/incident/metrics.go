@@ -7,8 +7,9 @@ const (
 	stageFingerprint = "fingerprint"
 )
 
-// Metrics are the incident processor's Prometheus collectors; opened + reopened - resolved tracks open incidents.
+// Metrics are the incident processor's Prometheus collectors.
 type Metrics struct {
+	open      prometheus.Gauge
 	opened    prometheus.Counter
 	reopened  prometheus.Counter
 	resolved  prometheus.Counter
@@ -19,6 +20,10 @@ type Metrics struct {
 // NewMetrics registers the incident collectors on reg.
 func NewMetrics(reg prometheus.Registerer) *Metrics {
 	m := &Metrics{
+		open: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "autosre_incidents_open",
+			Help: "Incidents in state open, read from the database after each processing pass.",
+		}),
 		opened: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "autosre_incidents_opened_total",
 			Help: "Incidents created, including ones whose resolve arrived first.",
@@ -40,7 +45,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Inbox rows folded into incidents, by outcome.",
 		}, []string{"outcome"}),
 	}
-	reg.MustRegister(m.opened, m.reopened, m.resolved, m.errors, m.processed)
+	reg.MustRegister(m.open, m.opened, m.reopened, m.resolved, m.errors, m.processed)
 	for _, s := range []string{stageBatch, stageFingerprint} {
 		m.errors.WithLabelValues(s)
 	}

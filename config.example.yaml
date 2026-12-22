@@ -12,3 +12,15 @@ poll_timeout: 10s
 poll_receiver: ""
 incident_cooldown: 30m
 incident_interval: 10s
+# Issue writer: disabled until github_app_id is set; the key comes from a file or AUTOSRE_GITHUB_PRIVATE_KEY.
+github_app_id: ""
+github_api_url: https://api.github.com
+github_timeout: 10s
+issue_default_repo: IUCLabs/argocd-apps
+issue_allowed_repos:
+  - IUCLabs/argocd-apps
+issue_label: sre-incident
+issue_repo_annotation: sre_issue_repo
+issue_summary_annotation: sre_public_summary
+issue_interval: 30s
+issue_opened_resolved: false

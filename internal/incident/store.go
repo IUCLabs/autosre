@@ -2,6 +2,8 @@ package incident
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"hash/fnv"
 	"time"
@@ -37,6 +39,21 @@ WHERE id = $1`
 
 const markSQL = `UPDATE inbox SET processed_at = now(), incident_id = $2 WHERE id = $1`
 
+// enqueueIssueSQL queues the issue writer in the incident's own transaction, so an incident and its issue row commit together.
+const enqueueIssueSQL = `INSERT INTO issues (incident_id, ref, fired) VALUES ($1, $2, $3) ON CONFLICT (incident_id) DO NOTHING`
+
+// fireIssueSQL re-arms a resolve-only incident's row on refire. A pending row keeps its lease, so a writer mid-create is not
+// raced by a second claim; a writer about to skip it is fenced by skippedSQL's NOT fired instead.
+const fireIssueSQL = `UPDATE issues
+SET fired = true,
+    state = 'pending',
+    skip_reason = NULL,
+    next_attempt_at = CASE WHEN state = 'skipped' THEN now() ELSE next_attempt_at END,
+    updated_at = now()
+WHERE incident_id = $1 AND NOT fired AND state IN ('pending', 'skipped')`
+
+const openCountSQL = `SELECT count(*) FROM incidents WHERE state = 'open'`
+
 // lockClass keeps fingerprint locks in the two-key advisory space, apart from golib's single-key migration lock.
 const lockClass int32 = 0x61737265
 
@@ -52,9 +69,15 @@ type stateTx interface {
 	insert(ctx context.Context, inc *Incident) (int64, error)
 	update(ctx context.Context, inc *Incident) error
 	markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error
+	enqueueIssue(ctx context.Context, incidentID int64, fired bool) error
+	fireIssue(ctx context.Context, incidentID int64) error
 }
 
-type pgState struct{ tx pgx.Tx }
+// pgState writes issue rows only when issues is set, so a disabled writer leaves no backlog to flood GitHub when enabled.
+type pgState struct {
+	tx     pgx.Tx
+	issues bool
+}
 
 func claim(ctx context.Context, tx pgx.Tx, limit int) ([]Event, error) {
 	rows, err := tx.Query(ctx, claimSQL, limit)
@@ -133,6 +156,35 @@ func (s pgState) markProcessed(ctx context.Context, inboxID int64, incidentID *i
 	return err
 }
 
+func (s pgState) enqueueIssue(ctx context.Context, incidentID int64, fired bool) error {
+	if !s.issues {
+		return nil
+	}
+	ref, err := NewRef()
+	if err != nil {
+		return err
+	}
+	_, err = s.tx.Exec(ctx, enqueueIssueSQL, incidentID, ref, fired)
+	return err
+}
+
+func (s pgState) fireIssue(ctx context.Context, incidentID int64) error {
+	if !s.issues {
+		return nil
+	}
+	_, err := s.tx.Exec(ctx, fireIssueSQL, incidentID)
+	return err
+}
+
+// NewRef returns an opaque public incident reference that reveals neither the fingerprint nor the row id.
+func NewRef() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "inc-" + hex.EncodeToString(b[:]), nil
+}
+
 func nullTime(t *time.Time) any {
 	if t == nil {
 		return nil
@@ -163,13 +215,26 @@ func processGroup(ctx context.Context, st stateTx, events []Event, cooldown time
 					return nil, err
 				}
 				next.ID = id
-			} else if err := st.update(ctx, next); err != nil {
-				return nil, err
+				if out == Opened || out == OpenedResolved {
+					if err := st.enqueueIssue(ctx, id, out == Opened); err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				if err := st.update(ctx, next); err != nil {
+					return nil, err
+				}
+				if out == Reopened {
+					if err := st.fireIssue(ctx, next.ID); err != nil {
+						return nil, err
+					}
+				}
 			}
 			cur = next
 		}
 		var incID *int64
-		if cur != nil {
+		// An ignored event older than the latest incident belongs to some earlier episode, not to it.
+		if cur != nil && (out != Ignored || !ev.StartsAt.Before(cur.FirstStartsAt)) {
 			incID = &cur.ID
 		}
 		if err := st.markProcessed(ctx, ev.InboxID, incID); err != nil {

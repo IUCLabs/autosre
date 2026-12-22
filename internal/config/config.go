@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/IUCLabs/autosre/internal/issue"
 )
 
 // EnvPrefix namespaces every autosre environment variable, including the
@@ -43,7 +45,26 @@ type Config struct {
 	// IncidentCooldown is how long after a resolve a refire reopens the same incident; 0 never reopens.
 	IncidentCooldown time.Duration `yaml:"incident_cooldown"`
 	IncidentInterval time.Duration `yaml:"incident_interval"`
+
+	// GitHubAppID (app or client ID) enables the issue writer; the installation and a private key must then be set too.
+	GitHubAppID          string `yaml:"github_app_id"`
+	GitHubInstallationID int64  `yaml:"github_installation_id"`
+	GitHubPrivateKeyFile string `yaml:"github_private_key_file"`
+	// GitHubPrivateKey is the PEM key itself; env only, an alternative to the file.
+	GitHubPrivateKey       string        `yaml:"-"`
+	GitHubAPIURL           string        `yaml:"github_api_url"`
+	GitHubTimeout          time.Duration `yaml:"github_timeout"`
+	IssueDefaultRepo       string        `yaml:"issue_default_repo"`
+	IssueAllowedRepos      []string      `yaml:"issue_allowed_repos"`
+	IssueLabel             string        `yaml:"issue_label"`
+	IssueRepoAnnotation    string        `yaml:"issue_repo_annotation"`
+	IssueSummaryAnnotation string        `yaml:"issue_summary_annotation"`
+	IssueInterval          time.Duration `yaml:"issue_interval"`
+	IssueOpenedResolved    bool          `yaml:"issue_opened_resolved"`
 }
+
+// IssuesEnabled reports whether the GitHub issue writer runs.
+func (c Config) IssuesEnabled() bool { return c.GitHubAppID != "" }
 
 // minWebhookTokenLen rejects guessable tokens.
 const minWebhookTokenLen = 16
@@ -67,6 +88,15 @@ func Default() Config {
 
 		IncidentCooldown: 30 * time.Minute,
 		IncidentInterval: 10 * time.Second,
+
+		GitHubAPIURL:           "https://api.github.com",
+		GitHubTimeout:          10 * time.Second,
+		IssueDefaultRepo:       "IUCLabs/argocd-apps",
+		IssueAllowedRepos:      []string{"IUCLabs/argocd-apps"},
+		IssueLabel:             "sre-incident",
+		IssueRepoAnnotation:    "sre_issue_repo",
+		IssueSummaryAnnotation: "sre_public_summary",
+		IssueInterval:          30 * time.Second,
 	}
 }
 
@@ -134,6 +164,9 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	if v, ok := lookup(EnvPrefix + "POLL_RECEIVER"); ok && v != "" {
 		cfg.PollReceiver = v
 	}
+	if err := applyIssueEnv(cfg, lookup); err != nil {
+		return err
+	}
 	for name, dst := range map[string]*time.Duration{
 		"SHUTDOWN_DELAY":    &cfg.ShutdownDelay,
 		"SHUTDOWN_TIMEOUT":  &cfg.ShutdownTimeout,
@@ -141,10 +174,54 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		"POLL_TIMEOUT":      &cfg.PollTimeout,
 		"INCIDENT_COOLDOWN": &cfg.IncidentCooldown,
 		"INCIDENT_INTERVAL": &cfg.IncidentInterval,
+		"GITHUB_TIMEOUT":    &cfg.GitHubTimeout,
+		"ISSUE_INTERVAL":    &cfg.IssueInterval,
 	} {
 		if err := envDuration(lookup, name, dst); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func applyIssueEnv(cfg *Config, lookup func(string) (string, bool)) error {
+	for name, dst := range map[string]*string{
+		"GITHUB_APP_ID":            &cfg.GitHubAppID,
+		"GITHUB_PRIVATE_KEY_FILE":  &cfg.GitHubPrivateKeyFile,
+		"GITHUB_API_URL":           &cfg.GitHubAPIURL,
+		"ISSUE_DEFAULT_REPO":       &cfg.IssueDefaultRepo,
+		"ISSUE_LABEL":              &cfg.IssueLabel,
+		"ISSUE_REPO_ANNOTATION":    &cfg.IssueRepoAnnotation,
+		"ISSUE_SUMMARY_ANNOTATION": &cfg.IssueSummaryAnnotation,
+	} {
+		if v, ok := lookup(EnvPrefix + name); ok && v != "" {
+			*dst = strings.TrimSpace(v)
+		}
+	}
+	if v, ok := lookup(EnvPrefix + "GITHUB_PRIVATE_KEY"); ok {
+		cfg.GitHubPrivateKey = strings.TrimSpace(v)
+	}
+	if v, ok := lookup(EnvPrefix + "GITHUB_INSTALLATION_ID"); ok && v != "" {
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid %sGITHUB_INSTALLATION_ID: %w", EnvPrefix, err)
+		}
+		cfg.GitHubInstallationID = n
+	}
+	if v, ok := lookup(EnvPrefix + "ISSUE_ALLOWED_REPOS"); ok && v != "" {
+		cfg.IssueAllowedRepos = nil
+		for _, r := range strings.Split(v, ",") {
+			if r = strings.TrimSpace(r); r != "" {
+				cfg.IssueAllowedRepos = append(cfg.IssueAllowedRepos, r)
+			}
+		}
+	}
+	if v, ok := lookup(EnvPrefix + "ISSUE_OPENED_RESOLVED"); ok && v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid %sISSUE_OPENED_RESOLVED: %w", EnvPrefix, err)
+		}
+		cfg.IssueOpenedResolved = b
 	}
 	return nil
 }
@@ -184,7 +261,65 @@ func (c Config) Validate() error {
 	if err := c.validateInbox(); err != nil {
 		return err
 	}
-	return c.validateIncidents()
+	if err := c.validateIncidents(); err != nil {
+		return err
+	}
+	return c.validateIssues()
+}
+
+var (
+	appIDRE      = regexp.MustCompile(`^[A-Za-z0-9.]{1,64}$`)
+	annotationRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+)
+
+// maxGitHubTimeout keeps one slow request well inside the writer's per-incident work budget.
+const maxGitHubTimeout = time.Minute
+
+func (c Config) validateIssues() error {
+	if c.IssuesEnabled() {
+		if !appIDRE.MatchString(c.GitHubAppID) {
+			return errors.New("github_app_id must be the App's numeric ID or client ID")
+		}
+		if c.GitHubInstallationID <= 0 {
+			return errors.New("github_installation_id must be set when github_app_id is")
+		}
+		if (c.GitHubPrivateKeyFile == "") == (c.GitHubPrivateKey == "") {
+			return fmt.Errorf("set exactly one of github_private_key_file and %sGITHUB_PRIVATE_KEY", EnvPrefix)
+		}
+	} else if c.GitHubInstallationID != 0 || c.GitHubPrivateKeyFile != "" || c.GitHubPrivateKey != "" {
+		return errors.New("github_app_id must be set when any other GitHub App setting is")
+	}
+	u, err := url.Parse(c.GitHubAPIURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.RawQuery != "" || u.User != nil {
+		return errors.New("github_api_url must be an http(s) base URL without query or credentials")
+	}
+	if c.GitHubTimeout < minDuration || c.GitHubTimeout > maxGitHubTimeout {
+		return fmt.Errorf("github_timeout must be between %s and %s, got %s", minDuration, maxGitHubTimeout, c.GitHubTimeout)
+	}
+	if !issue.ValidRepo(c.IssueDefaultRepo) {
+		return fmt.Errorf("issue_default_repo must be owner/name, got %q", c.IssueDefaultRepo)
+	}
+	for i, r := range c.IssueAllowedRepos {
+		if !issue.ValidRepo(r) {
+			return fmt.Errorf("issue_allowed_repos[%d] must be owner/name, got %q", i, r)
+		}
+	}
+	// GitHub caps label names at 50 characters.
+	if l := c.IssueLabel; l == "" || len(l) > 50 || strings.TrimSpace(l) != l || strings.ContainsRune(l, '\n') {
+		return fmt.Errorf("issue_label must be 1 to 50 characters with no newline or surrounding space, got %q", l)
+	}
+	for key, v := range map[string]string{"issue_repo_annotation": c.IssueRepoAnnotation, "issue_summary_annotation": c.IssueSummaryAnnotation} {
+		if !annotationRE.MatchString(v) {
+			return fmt.Errorf("%s must be a Prometheus annotation name, got %q", key, v)
+		}
+	}
+	if c.IssueRepoAnnotation == c.IssueSummaryAnnotation {
+		return errors.New("issue_repo_annotation and issue_summary_annotation must differ")
+	}
+	if c.IssueInterval < minDuration {
+		return fmt.Errorf("issue_interval must be at least %s, got %s", minDuration, c.IssueInterval)
+	}
+	return nil
 }
 
 // maxIncidentCooldown catches unit slips such as 30h meant as 30m, which would fold unrelated outages into one incident.
