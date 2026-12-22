@@ -10,11 +10,13 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 
 	"github.com/IUCLabs/golib/pg"
 
 	"github.com/IUCLabs/autosre/internal/config"
+	"github.com/IUCLabs/autosre/internal/inbox"
 	"github.com/IUCLabs/autosre/internal/server"
 	"github.com/IUCLabs/autosre/migrations"
 )
@@ -24,7 +26,7 @@ var version = "dev"
 const usage = `usage: autosre <command> [flags]
 
 commands:
-  serve     run the HTTP server (probes, metrics) after migrating the database
+  serve     run the HTTP server (probes, metrics, alert intake) after migrating the database
   version   print the version
 `
 
@@ -108,5 +110,45 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 		ShutdownDelay:   cfg.ShutdownDelay,
 		ShutdownTimeout: cfg.ShutdownTimeout,
 	})
+
+	store := inbox.NewPGStore(pool)
+	metrics := inbox.NewMetrics(srv.Registry())
+	if cfg.WebhookToken == "" {
+		log.Warn("webhook intake disabled: " + config.EnvPrefix + "WEBHOOK_TOKEN is not set")
+	} else {
+		wh, err := inbox.NewWebhook(inbox.WebhookOptions{
+			Token:        cfg.WebhookToken,
+			MaxBodyBytes: cfg.WebhookMaxBodyBytes,
+			Store:        store,
+			Metrics:      metrics,
+			Log:          log,
+		})
+		if err != nil {
+			return err
+		}
+		srv.Handle("POST "+inbox.WebhookPath, wh)
+	}
+	poller, err := inbox.NewPoller(inbox.PollerOptions{
+		URLs:     cfg.AlertmanagerURLs,
+		Interval: cfg.PollInterval,
+		Timeout:  cfg.PollTimeout,
+		Receiver: cfg.PollReceiver,
+		Store:    store,
+		Metrics:  metrics,
+		Log:      log,
+	})
+	if err != nil {
+		return err
+	}
+	if len(cfg.AlertmanagerURLs) == 0 {
+		log.Warn("alertmanager polling disabled: alertmanager_urls is empty")
+	}
+
+	// Leader election (phase 2.6) will gate the poller; until then every replica polls.
+	pollCtx, stopPoll := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { poller.Run(pollCtx) })
+	defer wg.Wait()
+	defer stopPoll()
 	return srv.Serve(ctx, ln)
 }

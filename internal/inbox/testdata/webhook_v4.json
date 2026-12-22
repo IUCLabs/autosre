@@ -1,0 +1,45 @@
+{
+  "receiver": "autosre",
+  "status": "firing",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "CNPGClusterUnhealthy",
+        "namespace": "litellm",
+        "severity": "warning"
+      },
+      "annotations": {
+        "summary": "A CloudNativePG cluster is not healthy"
+      },
+      "startsAt": "2026-12-21T10:15:30.123456789Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://vmalert.example/vmalert/alert?group_id=1&alert_id=2",
+      "fingerprint": "3f6c2a1b9e8d7c60"
+    },
+    {
+      "status": "resolved",
+      "labels": {
+        "alertname": "KubePodCrashLooping",
+        "namespace": "media",
+        "severity": "warning"
+      },
+      "annotations": {},
+      "startsAt": "2026-12-21T09:00:00Z",
+      "endsAt": "2026-12-21T10:00:00Z",
+      "generatorURL": "",
+      "fingerprint": "a1b2c3d4e5f60718"
+    }
+  ],
+  "groupLabels": {
+    "alertname": "CNPGClusterUnhealthy"
+  },
+  "commonLabels": {
+    "severity": "warning"
+  },
+  "commonAnnotations": {},
+  "externalURL": "http://alertmanager.example:9093",
+  "version": "4",
+  "groupKey": "{}:{alertname=\"CNPGClusterUnhealthy\"}",
+  "truncatedAlerts": 0
+}

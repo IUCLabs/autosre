@@ -204,3 +204,20 @@ func TestServeReportsListenerFailure(t *testing.T) {
 		t.Fatal("Serve on a closed listener returned nil")
 	}
 }
+
+func TestHandleMountsRoute(t *testing.T) {
+	s := newTestServer(fakeDB{})
+	s.Handle("POST /api/v1/thing", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	h := s.Handler()
+	if rec := get(t, h, http.MethodPost, "/api/v1/thing"); rec.Code != http.StatusAccepted {
+		t.Fatalf("mounted route = %d, want 202", rec.Code)
+	}
+	if rec := get(t, h, http.MethodGet, "/api/v1/thing"); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("wrong method = %d, want 405", rec.Code)
+	}
+	if rec := get(t, h, http.MethodGet, "/healthz"); rec.Code != http.StatusOK {
+		t.Fatalf("built-in route lost: %d", rec.Code)
+	}
+}

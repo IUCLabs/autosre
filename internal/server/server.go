@@ -1,4 +1,5 @@
-// Package server is autosre's HTTP surface: probes and Prometheus metrics.
+// Package server is autosre's HTTP surface: probes, Prometheus metrics and
+// endpoints other packages mount.
 package server
 
 import (
@@ -42,6 +43,12 @@ type Server struct {
 	shutdownDelay   time.Duration
 	shutdownTimeout time.Duration
 	draining        atomic.Bool
+	routes          []route
+}
+
+type route struct {
+	pattern string
+	handler http.Handler
 }
 
 // New builds a Server with its own metrics registry.
@@ -74,9 +81,17 @@ func New(opts Options) *Server {
 // Registry is where later packages register their collectors.
 func (s *Server) Registry() *prometheus.Registry { return s.registry }
 
+// Handle adds an endpoint; call it before Serve or Handler.
+func (s *Server) Handle(pattern string, h http.Handler) {
+	s.routes = append(s.routes, route{pattern: pattern, handler: h})
+}
+
 // Handler routes the server's endpoints.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	for _, r := range s.routes {
+		mux.Handle(r.pattern, r.handler)
+	}
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("GET /readyz", s.readyz)
 	mux.Handle("GET /metrics", promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{Registry: s.registry}))
