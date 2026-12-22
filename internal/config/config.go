@@ -8,16 +8,19 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/IUCLabs/autosre/internal/issue"
+	"github.com/IUCLabs/autosre/internal/issue/provider"
+	"github.com/IUCLabs/autosre/internal/issue/provider/github"
 )
 
 // EnvPrefix namespaces every autosre environment variable, including the
@@ -51,22 +54,26 @@ type Config struct {
 	GitHubInstallationID int64  `yaml:"github_installation_id"`
 	GitHubPrivateKeyFile string `yaml:"github_private_key_file"`
 	// GitHubPrivateKey is the PEM key itself; env only, an alternative to the file.
-	GitHubPrivateKey       string        `yaml:"-"`
-	GitHubAPIURL           string        `yaml:"github_api_url"`
-	GitHubTimeout          time.Duration `yaml:"github_timeout"`
-	IssueDefaultRepo       string        `yaml:"issue_default_repo"`
-	IssueAllowedRepos      []string      `yaml:"issue_allowed_repos"`
-	IssueLabel             string        `yaml:"issue_label"`
-	IssueRepoAnnotation    string        `yaml:"issue_repo_annotation"`
-	IssueSummaryAnnotation string        `yaml:"issue_summary_annotation"`
-	IssueInterval          time.Duration `yaml:"issue_interval"`
-	IssueOpenedResolved    bool          `yaml:"issue_opened_resolved"`
+	GitHubPrivateKey string        `yaml:"-"`
+	GitHubAPIURL     string        `yaml:"github_api_url"`
+	GitHubTimeout    time.Duration `yaml:"github_timeout"`
+	IssueLabel       string        `yaml:"issue_label"`
+	IssueInterval    time.Duration `yaml:"issue_interval"`
+	// IssueMaxAttempts caps how often the writer tries a row before failing it; rate-limit waits do not count.
+	IssueMaxAttempts int `yaml:"issue_max_attempts"`
+	// IssueAllowedRepos and IssuePrivateRepos are keyed by provider name; private targets take evidence and skip the public scrub.
+	IssueAllowedRepos map[string][]string `yaml:"issue_allowed_repos"`
+	IssuePrivateRepos map[string][]string `yaml:"issue_private_repos"`
+	// IssueAPILabels are the labels API callers may ask for.
+	IssueAPILabels []string `yaml:"issue_api_labels"`
+	// APIToken is the issue API bearer token; env only, empty disables the API.
+	APIToken string `yaml:"-"`
 }
 
 // IssuesEnabled reports whether the GitHub issue writer runs.
 func (c Config) IssuesEnabled() bool { return c.GitHubAppID != "" }
 
-// minWebhookTokenLen rejects guessable tokens.
+// minWebhookTokenLen rejects guessable tokens; the issue API token uses it too.
 const minWebhookTokenLen = 16
 
 // minDuration catches unit typos such as 30ns or 30ms meant as seconds.
@@ -89,14 +96,12 @@ func Default() Config {
 		IncidentCooldown: 30 * time.Minute,
 		IncidentInterval: 10 * time.Second,
 
-		GitHubAPIURL:           "https://api.github.com",
-		GitHubTimeout:          10 * time.Second,
-		IssueDefaultRepo:       "IUCLabs/argocd-apps",
-		IssueAllowedRepos:      []string{"IUCLabs/argocd-apps"},
-		IssueLabel:             "sre-incident",
-		IssueRepoAnnotation:    "sre_issue_repo",
-		IssueSummaryAnnotation: "sre_public_summary",
-		IssueInterval:          30 * time.Second,
+		GitHubAPIURL:      "https://api.github.com",
+		GitHubTimeout:     10 * time.Second,
+		IssueAllowedRepos: map[string][]string{"github": {"IUCLabs/argocd-apps"}},
+		IssueLabel:        "sre-incident",
+		IssueInterval:     30 * time.Second,
+		IssueMaxAttempts:  20,
 	}
 }
 
@@ -127,8 +132,14 @@ func Load(path string, lookup func(string) (string, bool)) (Config, error) {
 func decode(b []byte, cfg *Config) error {
 	dec := yaml.NewDecoder(bytes.NewReader(b))
 	dec.KnownFields(true)
+	// yaml merges into a non-nil map, so a file's allowlist would keep the default entries.
+	allowed := cfg.IssueAllowedRepos
+	cfg.IssueAllowedRepos = nil
 	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 		return err
+	}
+	if cfg.IssueAllowedRepos == nil {
+		cfg.IssueAllowedRepos = allowed
 	}
 	return nil
 }
@@ -186,13 +197,10 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 
 func applyIssueEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	for name, dst := range map[string]*string{
-		"GITHUB_APP_ID":            &cfg.GitHubAppID,
-		"GITHUB_PRIVATE_KEY_FILE":  &cfg.GitHubPrivateKeyFile,
-		"GITHUB_API_URL":           &cfg.GitHubAPIURL,
-		"ISSUE_DEFAULT_REPO":       &cfg.IssueDefaultRepo,
-		"ISSUE_LABEL":              &cfg.IssueLabel,
-		"ISSUE_REPO_ANNOTATION":    &cfg.IssueRepoAnnotation,
-		"ISSUE_SUMMARY_ANNOTATION": &cfg.IssueSummaryAnnotation,
+		"GITHUB_APP_ID":           &cfg.GitHubAppID,
+		"GITHUB_PRIVATE_KEY_FILE": &cfg.GitHubPrivateKeyFile,
+		"GITHUB_API_URL":          &cfg.GitHubAPIURL,
+		"ISSUE_LABEL":             &cfg.IssueLabel,
 	} {
 		if v, ok := lookup(EnvPrefix + name); ok && v != "" {
 			*dst = strings.TrimSpace(v)
@@ -208,22 +216,78 @@ func applyIssueEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		}
 		cfg.GitHubInstallationID = n
 	}
-	if v, ok := lookup(EnvPrefix + "ISSUE_ALLOWED_REPOS"); ok && v != "" {
-		cfg.IssueAllowedRepos = nil
-		for _, r := range strings.Split(v, ",") {
-			if r = strings.TrimSpace(r); r != "" {
-				cfg.IssueAllowedRepos = append(cfg.IssueAllowedRepos, r)
+	if v, ok := lookup(EnvPrefix + "ISSUE_MAX_ATTEMPTS"); ok && v != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid %sISSUE_MAX_ATTEMPTS: %w", EnvPrefix, err)
+		}
+		cfg.IssueMaxAttempts = n
+	}
+	for name, dst := range map[string]*map[string][]string{"ISSUE_ALLOWED_REPOS": &cfg.IssueAllowedRepos, "ISSUE_PRIVATE_REPOS": &cfg.IssuePrivateRepos} {
+		if v, ok := lookup(EnvPrefix + name); ok && v != "" {
+			m, err := targetMap(v)
+			if err != nil {
+				return fmt.Errorf("invalid %s%s: %w", EnvPrefix, name, err)
 			}
+			*dst = m
 		}
 	}
-	if v, ok := lookup(EnvPrefix + "ISSUE_OPENED_RESOLVED"); ok && v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return fmt.Errorf("invalid %sISSUE_OPENED_RESOLVED: %w", EnvPrefix, err)
-		}
-		cfg.IssueOpenedResolved = b
+	if v, ok := lookup(EnvPrefix + "ISSUE_API_LABELS"); ok && v != "" {
+		cfg.IssueAPILabels = splitList(v)
+	}
+	if v, ok := lookup(EnvPrefix + "API_TOKEN"); ok {
+		cfg.APIToken = strings.TrimSpace(v)
 	}
 	return nil
+}
+
+func splitList(v string) []string {
+	var out []string
+	for _, s := range strings.Split(v, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// targetMap reads a comma-separated env list of provider:path, where a bare owner/repo means github.
+func targetMap(v string) (map[string][]string, error) {
+	m := map[string][]string{}
+	for _, s := range splitList(v) {
+		t, err := provider.ParseTarget(s)
+		if err != nil {
+			return nil, err
+		}
+		m[t.Provider] = append(m[t.Provider], t.Path)
+	}
+	return m, nil
+}
+
+func targets(m map[string][]string) ([]provider.Target, error) {
+	var out []provider.Target
+	for _, name := range slices.Sorted(maps.Keys(m)) {
+		for _, path := range m[name] {
+			t, err := provider.NewTarget(name, path)
+			if err != nil {
+				return nil, fmt.Errorf("%s:%s: %w", name, path, err)
+			}
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+// AllowedTargets is the issue allowlist as provider-qualified targets.
+func (c Config) AllowedTargets() []provider.Target {
+	t, _ := targets(c.IssueAllowedRepos)
+	return t
+}
+
+// PrivateTargets are the targets that take evidence and skip the public scrub.
+func (c Config) PrivateTargets() []provider.Target {
+	t, _ := targets(c.IssuePrivateRepos)
+	return t
 }
 
 func envDuration(lookup func(string) (string, bool), name string, dst *time.Duration) error {
@@ -267,10 +331,12 @@ func (c Config) Validate() error {
 	return c.validateIssues()
 }
 
-var (
-	appIDRE      = regexp.MustCompile(`^[A-Za-z0-9.]{1,64}$`)
-	annotationRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
-)
+var appIDRE = regexp.MustCompile(`^[A-Za-z0-9.]{1,64}$`)
+
+// validLabel follows GitHub's 50 character cap on label names.
+func validLabel(l string) bool {
+	return l != "" && len(l) <= 50 && strings.TrimSpace(l) == l && !strings.ContainsAny(l, "\r\n")
+}
 
 // maxGitHubTimeout keeps one slow request well inside the writer's per-incident work budget.
 const maxGitHubTimeout = time.Minute
@@ -296,31 +362,40 @@ func (c Config) validateIssues() error {
 	if c.GitHubTimeout < minDuration || c.GitHubTimeout > maxGitHubTimeout {
 		return fmt.Errorf("github_timeout must be between %s and %s, got %s", minDuration, maxGitHubTimeout, c.GitHubTimeout)
 	}
-	if !issue.ValidRepo(c.IssueDefaultRepo) {
-		return fmt.Errorf("issue_default_repo must be owner/name, got %q", c.IssueDefaultRepo)
-	}
-	for i, r := range c.IssueAllowedRepos {
-		if !issue.ValidRepo(r) {
-			return fmt.Errorf("issue_allowed_repos[%d] must be owner/name, got %q", i, r)
+	for key, m := range map[string]map[string][]string{"issue_allowed_repos": c.IssueAllowedRepos, "issue_private_repos": c.IssuePrivateRepos} {
+		if _, err := targets(m); err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		for _, p := range m["github"] {
+			if !github.ValidRepo(p) {
+				return fmt.Errorf("%s.github must hold owner/name, got %q", key, p)
+			}
 		}
 	}
-	// GitHub caps label names at 50 characters.
-	if l := c.IssueLabel; l == "" || len(l) > 50 || strings.TrimSpace(l) != l || strings.ContainsRune(l, '\n') {
-		return fmt.Errorf("issue_label must be 1 to 50 characters with no newline or surrounding space, got %q", l)
+	if len(c.IssueAPILabels) > 100 {
+		return errors.New("issue_api_labels may hold at most 100 labels")
 	}
-	for key, v := range map[string]string{"issue_repo_annotation": c.IssueRepoAnnotation, "issue_summary_annotation": c.IssueSummaryAnnotation} {
-		if !annotationRE.MatchString(v) {
-			return fmt.Errorf("%s must be a Prometheus annotation name, got %q", key, v)
+	for i, l := range c.IssueAPILabels {
+		if !validLabel(l) || strings.Contains(l, ",") {
+			return fmt.Errorf("issue_api_labels[%d] must be 1 to 50 characters with no comma, newline or surrounding space, got %q", i, l)
 		}
 	}
-	if c.IssueRepoAnnotation == c.IssueSummaryAnnotation {
-		return errors.New("issue_repo_annotation and issue_summary_annotation must differ")
+	if c.APIToken != "" && len(c.APIToken) < minWebhookTokenLen {
+		return fmt.Errorf("%sAPI_TOKEN must be at least %d characters", EnvPrefix, minWebhookTokenLen)
+	}
+	if !validLabel(c.IssueLabel) {
+		return fmt.Errorf("issue_label must be 1 to 50 characters with no newline or surrounding space, got %q", c.IssueLabel)
 	}
 	if c.IssueInterval < minDuration {
 		return fmt.Errorf("issue_interval must be at least %s, got %s", minDuration, c.IssueInterval)
 	}
+	if c.IssueMaxAttempts < 1 || c.IssueMaxAttempts > maxIssueAttempts {
+		return fmt.Errorf("issue_max_attempts must be 1 to %d, got %d", maxIssueAttempts, c.IssueMaxAttempts)
+	}
 	return nil
 }
+
+const maxIssueAttempts = 1000
 
 // maxIncidentCooldown catches unit slips such as 30h meant as 30m, which would fold unrelated outages into one incident.
 const maxIncidentCooldown = 7 * 24 * time.Hour

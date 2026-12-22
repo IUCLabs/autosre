@@ -6,64 +6,65 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/IUCLabs/autosre/internal/issue/provider"
 )
 
-// Job is one claimed issue row with the incident fields the template may read.
+// Job is one claimed issue row with the rendered issue the API stored for it.
 type Job struct {
-	IncidentID     int64
+	ID             int64
 	Ref            string
-	Fired          bool
 	Attempts       int
 	FirstAttemptAt time.Time
-	Repo           string
-	Labels         map[string]string
-	Annotations    map[string]string
+	Target         provider.Target
+	Title          string
+	Body           string
+	Labels         []string
 }
 
 // Store persists issue rows; every write after Claim is fenced by the claim's lease token.
 type Store interface {
-	Claim(ctx context.Context, limit int, lease time.Duration, token string) ([]Job, error)
-	SetRepo(ctx context.Context, incidentID int64, token, repo string) (bool, error)
-	Created(ctx context.Context, incidentID int64, token, repo string, number int) (bool, error)
-	Failed(ctx context.Context, incidentID int64, token, stage string, retryIn time.Duration) error
-	Skipped(ctx context.Context, incidentID int64, token, reason string) (bool, error)
+	// Claim leases due rows, skipping those whose provider is in exclude because it is rate limited.
+	Claim(ctx context.Context, limit int, lease time.Duration, token string, exclude []string) ([]Job, error)
+	Created(ctx context.Context, id int64, token, externalID string) (bool, error)
+	// Failed schedules a retry; refund hands back the claim's attempt, for a try the provider never weighed, such as a rate limit.
+	Failed(ctx context.Context, id int64, token, stage string, retryIn time.Duration, refund bool) error
+	// Abandon marks a row failed for good, after an error resending cannot fix.
+	Abandon(ctx context.Context, id int64, token, stage string) (bool, error)
 	Pending(ctx context.Context) (int64, error)
 }
 
 // claimSQL leases due rows for a bounded time; SKIP LOCKED lets two replicas split them and an expired lease frees a crashed replica's rows.
 const claimSQL = `WITH due AS (
-    SELECT incident_id FROM issues
+    SELECT id FROM issues
     WHERE state = 'pending' AND next_attempt_at <= now() AND (lease_until IS NULL OR lease_until < now())
-    ORDER BY next_attempt_at, incident_id
+      AND NOT (provider = ANY($4::text[]))
+    ORDER BY next_attempt_at, id
     LIMIT $1
     FOR UPDATE SKIP LOCKED
 ), claimed AS (
     UPDATE issues s
     SET lease_token = $2, lease_until = now() + $3::float8 * interval '1 second', attempts = s.attempts + 1,
         first_attempt_at = COALESCE(s.first_attempt_at, now()), updated_at = now()
-    FROM due WHERE s.incident_id = due.incident_id
-    RETURNING s.incident_id, s.ref, s.fired, s.attempts, s.first_attempt_at, s.repo
+    FROM due WHERE s.id = due.id
+    RETURNING s.id, s.ref, s.attempts, s.first_attempt_at, s.provider, s.target
 )
-SELECT c.incident_id, c.ref, c.fired, c.attempts, c.first_attempt_at, c.repo, i.labels, i.annotations
-FROM claimed c JOIN incidents i ON i.id = c.incident_id
-ORDER BY c.incident_id`
-
-// setRepoSQL pins the target before the first create, so a later annotation or allowlist change cannot send the recovery search elsewhere.
-const setRepoSQL = `UPDATE issues SET repo = $3, updated_at = now()
-WHERE incident_id = $1 AND lease_token = $2 AND state = 'pending' AND repo IS NULL`
+SELECT c.id, c.ref, c.attempts, c.first_attempt_at, c.provider, c.target, r.title, r.body, r.labels
+FROM claimed c JOIN issue_requests r ON r.issue_id = c.id
+ORDER BY c.id`
 
 const createdSQL = `UPDATE issues
-SET state = 'created', repo = $3, number = $4, lease_token = NULL, lease_until = NULL, last_error_stage = NULL, updated_at = now()
-WHERE incident_id = $1 AND lease_token = $2 AND state = 'pending'`
+SET state = 'created', external_id = $3, lease_token = NULL, lease_until = NULL, last_error_stage = NULL, updated_at = now()
+WHERE id = $1 AND lease_token = $2 AND state = 'pending'`
 
 const failedSQL = `UPDATE issues
-SET lease_token = NULL, lease_until = NULL, last_error_stage = $3, next_attempt_at = now() + $4::float8 * interval '1 second', updated_at = now()
-WHERE incident_id = $1 AND lease_token = $2 AND state = 'pending'`
+SET lease_token = NULL, lease_until = NULL, last_error_stage = $3, next_attempt_at = now() + $4::float8 * interval '1 second',
+    attempts = CASE WHEN $5::bool THEN GREATEST(attempts - 1, 0) ELSE attempts END, updated_at = now()
+WHERE id = $1 AND lease_token = $2 AND state = 'pending'`
 
-// skippedSQL matches no row once a refire has set fired, so a skip racing the refire cannot drop the issue.
-const skippedSQL = `UPDATE issues
-SET state = 'skipped', skip_reason = $3, lease_token = NULL, lease_until = NULL, updated_at = now()
-WHERE incident_id = $1 AND lease_token = $2 AND state = 'pending' AND NOT fired`
+const abandonSQL = `UPDATE issues
+SET state = 'failed', lease_token = NULL, lease_until = NULL, last_error_stage = $3, updated_at = now()
+WHERE id = $1 AND lease_token = $2 AND state = 'pending'`
 
 const pendingSQL = `SELECT count(*) FROM issues WHERE state = 'pending'`
 
@@ -78,23 +79,22 @@ type PGStore struct{ db Beginner }
 // NewPGStore wraps a pool.
 func NewPGStore(db Beginner) *PGStore { return &PGStore{db: db} }
 
-func (s *PGStore) Claim(ctx context.Context, limit int, lease time.Duration, token string) ([]Job, error) {
+func (s *PGStore) Claim(ctx context.Context, limit int, lease time.Duration, token string, exclude []string) ([]Job, error) {
+	if exclude == nil {
+		exclude = []string{}
+	}
 	var out []Job
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		out = nil
-		rows, err := tx.Query(ctx, claimSQL, limit, token, lease.Seconds())
+		rows, err := tx.Query(ctx, claimSQL, limit, token, lease.Seconds(), exclude)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var j Job
-			var repo *string
-			if err := rows.Scan(&j.IncidentID, &j.Ref, &j.Fired, &j.Attempts, &j.FirstAttemptAt, &repo, &j.Labels, &j.Annotations); err != nil {
+			if err := rows.Scan(&j.ID, &j.Ref, &j.Attempts, &j.FirstAttemptAt, &j.Target.Provider, &j.Target.Path, &j.Title, &j.Body, &j.Labels); err != nil {
 				return err
-			}
-			if repo != nil {
-				j.Repo = *repo
 			}
 			out = append(out, j)
 		}
@@ -113,21 +113,17 @@ func (s *PGStore) exec(ctx context.Context, sql string, args ...any) (bool, erro
 	return n == 1, err
 }
 
-func (s *PGStore) SetRepo(ctx context.Context, incidentID int64, token, repo string) (bool, error) {
-	return s.exec(ctx, setRepoSQL, incidentID, token, repo)
+func (s *PGStore) Created(ctx context.Context, id int64, token, externalID string) (bool, error) {
+	return s.exec(ctx, createdSQL, id, token, externalID)
 }
 
-func (s *PGStore) Created(ctx context.Context, incidentID int64, token, repo string, number int) (bool, error) {
-	return s.exec(ctx, createdSQL, incidentID, token, repo, number)
-}
-
-func (s *PGStore) Failed(ctx context.Context, incidentID int64, token, stage string, retryIn time.Duration) error {
-	_, err := s.exec(ctx, failedSQL, incidentID, token, stage, retryIn.Seconds())
+func (s *PGStore) Failed(ctx context.Context, id int64, token, stage string, retryIn time.Duration, refund bool) error {
+	_, err := s.exec(ctx, failedSQL, id, token, stage, retryIn.Seconds(), refund)
 	return err
 }
 
-func (s *PGStore) Skipped(ctx context.Context, incidentID int64, token, reason string) (bool, error) {
-	return s.exec(ctx, skippedSQL, incidentID, token, reason)
+func (s *PGStore) Abandon(ctx context.Context, id int64, token, stage string) (bool, error) {
+	return s.exec(ctx, abandonSQL, id, token, stage)
 }
 
 func (s *PGStore) Pending(ctx context.Context) (int64, error) {

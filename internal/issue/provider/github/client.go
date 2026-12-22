@@ -1,4 +1,5 @@
-package issue
+// Package github is the GitHub App issue provider.
+package github
 
 import (
 	"bytes"
@@ -19,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/IUCLabs/autosre/internal/issue/provider"
 )
 
 const (
@@ -42,31 +45,14 @@ const (
 	createGap = time.Second
 )
 
-// Error stages, also the values of the errors metric's stage label.
+// APIError is a failed GitHub call.
+type APIError = provider.Error
+
 const (
-	StageClaim  = "claim"
-	StageToken  = "token"
-	StageSearch = "search"
-	StageCreate = "create"
-	StageRecord = "record"
+	StageToken  = provider.StageToken
+	StageSearch = provider.StageSearch
+	StageCreate = provider.StageCreate
 )
-
-// APIError is a failed GitHub call; it never carries the response body, which could echo request data.
-type APIError struct {
-	Stage      string
-	Status     int
-	RetryAfter time.Duration
-	Err        error
-}
-
-func (e *APIError) Error() string {
-	if e.Err != nil {
-		return fmt.Sprintf("github %s: %v", e.Stage, e.Err)
-	}
-	return fmt.Sprintf("github %s: status %d", e.Stage, e.Status)
-}
-
-func (e *APIError) Unwrap() error { return e.Err }
 
 // ParsePrivateKey reads a GitHub App PEM key (PKCS#1 as GitHub issues it, or PKCS#8); errors never quote the input.
 func ParsePrivateKey(pemBytes []byte) (*rsa.PrivateKey, error) {
@@ -232,7 +218,7 @@ func repoPath(repo string) (string, error) {
 func (c *Client) CreateIssue(ctx context.Context, repo string, in NewIssue) (int, error) {
 	p, err := repoPath(repo)
 	if err != nil {
-		return 0, &APIError{Stage: StageCreate, Err: err}
+		return 0, &APIError{Stage: StageCreate, Permanent: true, Err: err}
 	}
 	tok, err := c.installationToken(ctx)
 	if err != nil {
@@ -256,12 +242,12 @@ func (c *Client) CreateIssue(ctx context.Context, repo string, in NewIssue) (int
 	return out.Number, nil
 }
 
-// FindByMarker looks for an issue created since 'since' whose body holds marker.
+// findMarker looks for an issue created since 'since' whose body holds marker.
 // It lists the repo's issues newest-first rather than using the search API, whose index lags new issues.
-func (c *Client) FindByMarker(ctx context.Context, repo, marker string, since time.Time) (int, bool, error) {
+func (c *Client) findMarker(ctx context.Context, repo, marker string, since time.Time) (int, bool, error) {
 	p, err := repoPath(repo)
 	if err != nil {
-		return 0, false, &APIError{Stage: StageSearch, Err: err}
+		return 0, false, &APIError{Stage: StageSearch, Permanent: true, Err: err}
 	}
 	tok, err := c.installationToken(ctx)
 	if err != nil {
@@ -386,7 +372,9 @@ func (c *Client) do(ctx context.Context, stage, method, path string, q url.Value
 			wait = backoff
 			backoff *= 2
 		default:
-			return &APIError{Stage: stage, Status: status, Err: transportErr(status, err)}
+			// Only a malformed create is answered the same way every time; token and search 4xx, and a throttle or spam 422, may clear.
+			permanent := stage == StageCreate && (status == http.StatusBadRequest || errors.Is(err, errValidation))
+			return &APIError{Stage: stage, Status: status, Permanent: permanent, Err: transportErr(status, err)}
 		}
 		if err := c.sleep(ctx, wait); err != nil {
 			return &APIError{Stage: stage, Status: status, Err: err}
@@ -408,7 +396,37 @@ func (c *Client) dropToken() {
 	c.token = ""
 }
 
-var errStatus = errors.New("unexpected status")
+var (
+	errStatus     = errors.New("unexpected status")
+	errValidation = fmt.Errorf("%w: validation failed", errStatus)
+)
+
+var fieldCodes = map[string]bool{"missing": true, "missing_field": true, "invalid": true, "already_exists": true, "unprocessable": true}
+
+// validationFailed reports whether a 422 body holds only field validation errors, including a custom "is too long", which fail the same way on retry; throttles and spam refusals do not.
+func validationFailed(body []byte) bool {
+	var v struct {
+		Message string `json:"message"`
+		Errors  []struct {
+			Field   string `json:"field"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if json.Unmarshal(body, &v) != nil || !strings.EqualFold(v.Message, "Validation Failed") || len(v.Errors) == 0 {
+		return false
+	}
+	for _, e := range v.Errors {
+		msg := strings.ToLower(e.Message)
+		if e.Field == "" || strings.Contains(msg, "too quickly") || strings.Contains(msg, "spam") {
+			return false
+		}
+		if !fieldCodes[e.Code] && (e.Code != "custom" || !strings.Contains(msg, "is too long")) {
+			return false
+		}
+	}
+	return true
+}
 
 // once returns the status (0 on transport failure) and, for a rate limit, how long GitHub asks us to wait.
 func (c *Client) once(ctx context.Context, method, target string, payload []byte, bearer string, want int, out any) (int, time.Duration, error) {
@@ -436,6 +454,9 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 	}()
 	if resp.StatusCode != want {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusUnprocessableEntity && validationFailed(snippet) {
+			return resp.StatusCode, 0, errValidation
+		}
 		return resp.StatusCode, c.rateLimitWait(resp, snippet), errStatus
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))

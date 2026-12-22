@@ -6,59 +6,60 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"slices"
 	"time"
+
+	"github.com/IUCLabs/autosre/internal/issue/provider"
 )
 
 const (
 	// DefaultBatchSize bounds how many rows one pass handles, so a backlog drains over several passes.
 	DefaultBatchSize = 20
-	// workTimeout bounds one row's GitHub calls; leaseDuration must exceed it so a live writer never loses its row mid-call.
+	// DefaultMaxAttempts bounds how often a row is tried before it is failed with stage attempts; rate-limit waits do not count.
+	DefaultMaxAttempts = 20
+	// StageAttempts marks a row failed because it ran out of attempts.
+	StageAttempts = "attempts"
+	// workTimeout bounds one row's provider calls; leaseDuration must exceed it so a live writer never loses its row mid-call.
 	workTimeout   = 2 * time.Minute
 	leaseDuration = 5 * time.Minute
 	recordTimeout = 10 * time.Second
 	retryBase     = 30 * time.Second
 	retryMax      = time.Hour
-	// searchSkew widens the marker search for clock difference between Postgres and GitHub.
+	// searchSkew widens the marker search for clock difference between Postgres and the provider.
 	searchSkew = 5 * time.Minute
 )
 
-// GitHub is the part of the API the writer needs; *Client satisfies it.
-type GitHub interface {
-	CreateIssue(ctx context.Context, repo string, in NewIssue) (int, error)
-	FindByMarker(ctx context.Context, repo, marker string, since time.Time) (int, bool, error)
-	BlockedFor() time.Duration
-}
-
 // Options configures a Writer.
 type Options struct {
-	Store             Store
-	GitHub            GitHub
-	Router            Router
-	Label             string
-	SummaryAnnotation string
-	// OpenedResolved also writes issues for incidents recorded from a resolve alone.
-	OpenedResolved bool
-	Interval       time.Duration
-	BatchSize      int
-	Metrics        *Metrics
-	Log            *slog.Logger
+	Store     Store
+	Providers *provider.Registry
+	// Label is added to every issue on providers that support labels.
+	Label       string
+	Interval    time.Duration
+	BatchSize   int
+	MaxAttempts int
+	Metrics     *Metrics
+	Log         *slog.Logger
 }
 
-// Writer turns pending issue rows into GitHub issues; any number of replicas may run one.
+// Writer turns pending issue rows into provider issues; any number of replicas may run one.
 type Writer struct {
 	o Options
 }
 
 // NewWriter builds a Writer; it does nothing until Run.
 func NewWriter(o Options) (*Writer, error) {
-	if o.Store == nil || o.GitHub == nil || o.Metrics == nil {
-		return nil, errors.New("issue writer needs a store, a github client and metrics")
+	if o.Store == nil || o.Providers == nil || o.Providers.Len() == 0 || o.Metrics == nil {
+		return nil, errors.New("issue writer needs a store, at least one provider and metrics")
 	}
-	if o.Interval <= 0 || o.Label == "" || o.Router.def == "" {
-		return nil, errors.New("issue writer needs a positive interval, a label and a router")
+	if o.Interval <= 0 || o.Label == "" {
+		return nil, errors.New("issue writer needs a positive interval and a label")
 	}
 	if o.BatchSize <= 0 {
 		o.BatchSize = DefaultBatchSize
+	}
+	if o.MaxAttempts <= 0 {
+		o.MaxAttempts = DefaultMaxAttempts
 	}
 	if o.Log == nil {
 		o.Log = slog.Default()
@@ -85,19 +86,24 @@ func (w *Writer) Run(ctx context.Context) {
 }
 
 // RunOnce claims and handles up to BatchSize rows one at a time, so each lease only has to cover one row's calls.
-// It ends the pass at a rate limit, and claims nothing while one runs, rather than spend rows' attempts against it.
+// A rate-limited provider's rows are left unclaimed for the rest of the pass, rather than spend their attempts against it; other providers carry on.
 func (w *Writer) RunOnce(ctx context.Context) int {
 	done := 0
-	for done < w.o.BatchSize && ctx.Err() == nil && w.o.GitHub.BlockedFor() <= 0 {
-		token, err := leaseToken()
-		if err != nil {
-			w.o.Metrics.errors.WithLabelValues(StageClaim).Inc()
+	limited := map[string]bool{}
+	for done < w.o.BatchSize && ctx.Err() == nil {
+		exclude := w.blocked(limited)
+		if len(exclude) == w.o.Providers.Len() {
 			return done
 		}
-		jobs, err := w.o.Store.Claim(ctx, 1, leaseDuration, token)
+		token, err := leaseToken()
+		if err != nil {
+			w.o.Metrics.errors.WithLabelValues(provider.StageClaim).Inc()
+			return done
+		}
+		jobs, err := w.o.Store.Claim(ctx, 1, leaseDuration, token, exclude)
 		if err != nil {
 			if ctx.Err() == nil {
-				w.o.Metrics.errors.WithLabelValues(StageClaim).Inc()
+				w.o.Metrics.errors.WithLabelValues(provider.StageClaim).Inc()
 				w.o.Log.Warn("issue claim failed")
 				w.o.Log.Debug("issue claim error", "err", err)
 			}
@@ -107,14 +113,24 @@ func (w *Writer) RunOnce(ctx context.Context) int {
 			return done
 		}
 		for _, j := range jobs {
-			limited := w.handle(ctx, j, token)
-			done++
-			if limited {
-				return done
+			if w.handle(ctx, j, token) {
+				limited[j.Target.Provider] = true
 			}
+			done++
 		}
 	}
 	return done
+}
+
+// blocked lists registered providers that are rate limited now or were during this pass.
+func (w *Writer) blocked(limited map[string]bool) []string {
+	var out []string
+	for _, n := range w.o.Providers.Names() {
+		if p, _ := w.o.Providers.Get(n); limited[n] || p.BlockedFor() > 0 {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func leaseToken() (string, error) {
@@ -125,78 +141,64 @@ func leaseToken() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// handle reports whether GitHub rate limited the row.
+// handle creates one row's issue, adopting an earlier attempt's issue when its marker is found; it reports whether the provider rate limited it.
 func (w *Writer) handle(parent context.Context, j Job, token string) bool {
 	ctx, cancel := context.WithTimeout(parent, workTimeout)
 	defer cancel()
-	log := w.o.Log.With("incident_id", j.IncidentID, "ref", j.Ref)
+	log := w.o.Log.With("issue_id", j.ID, "ref", j.Ref, "provider", j.Target.Provider)
 
-	if !j.Fired && !w.o.OpenedResolved {
-		ok, err := w.o.Store.Skipped(w.recordCtx(parent), j.IncidentID, token, SkipOpenedResolved)
-		if err != nil {
-			w.recordFailed(log, err)
-			return false
-		}
-		if !ok {
-			log.Info("issue refired before its skip was recorded; it is written once its lease expires")
-			return false
-		}
-		w.o.Metrics.skipped.WithLabelValues(SkipOpenedResolved).Inc()
+	p, ok := w.o.Providers.Get(j.Target.Provider)
+	if !ok {
+		// Retried rather than failed, so re-enabling the provider recovers the row.
+		return w.fail(parent, log, j, token, provider.StageProvider, errors.New("provider not configured"))
+	}
+	if !RefRE.MatchString(j.Ref) || j.Title == "" || j.Body == "" {
+		w.abandon(parent, log, j, token, provider.StageCreate)
 		return false
 	}
 
-	repo := j.Repo
-	if repo == "" {
-		r, reason := w.o.Router.Route(j.Annotations)
-		ok, err := w.o.Store.SetRepo(w.recordCtx(parent), j.IncidentID, token, r)
-		if err != nil || !ok {
-			w.recordFailed(log, errors.Join(err, leaseErr(ok)))
-			return false
-		}
-		if reason != "" {
-			w.o.Metrics.fallback.WithLabelValues(reason).Inc()
-			log.Info("issue routed to the default repo", "reason", reason, "repo", r)
-		}
-		repo = r
-	}
-
-	marker := Marker(j.Ref)
 	// Any earlier attempt may have created the issue and died before recording it.
 	if j.Attempts > 1 {
-		n, found, err := w.o.GitHub.FindByMarker(ctx, repo, marker, j.FirstAttemptAt.Add(-searchSkew))
+		id, found, err := p.FindByMarker(ctx, j.Target.Path, j.Ref, j.FirstAttemptAt.Add(-searchSkew))
 		if err != nil {
-			return w.fail(parent, log, j, token, StageSearch, err)
+			if w.exhausted(j) && retryAfter(err) == 0 {
+				w.abandon(parent, log, j, token, StageAttempts)
+				return false
+			}
+			return w.fail(parent, log, j, token, provider.StageSearch, err)
 		}
 		if found {
-			if w.record(parent, log, j, token, repo, n) {
-				w.o.Metrics.recovered.Inc()
-				log.Info("issue recovered by marker", "repo", repo, "number", n)
+			if w.record(parent, log, j, token, id) {
+				w.o.Metrics.recovered.WithLabelValues(p.Name()).Inc()
+				log.Info("issue recovered by marker", "external_id", id)
 			}
 			return false
 		}
 	}
 
-	r, err := Render(j.Ref, j.Labels, j.Annotations, w.o.SummaryAnnotation)
+	if w.exhausted(j) {
+		w.abandon(parent, log, j, token, StageAttempts)
+		return false
+	}
+
+	in := provider.Issue{Ref: j.Ref, Title: j.Title, Body: j.Body}
+	if p.Capabilities().Labels {
+		in.Labels = append([]string{w.o.Label}, slices.DeleteFunc(slices.Clone(j.Labels), func(l string) bool { return l == w.o.Label })...)
+	}
+	id, err := p.Create(ctx, j.Target.Path, in)
 	if err != nil {
-		return w.fail(parent, log, j, token, StageCreate, err)
+		return w.fail(parent, log, j, token, provider.StageCreate, err)
 	}
-	if r.SummaryDropped {
-		w.o.Metrics.summaryDropped.Inc()
-	}
-	n, err := w.o.GitHub.CreateIssue(ctx, repo, NewIssue{Title: r.Title, Body: r.Body, Labels: []string{w.o.Label}})
-	if err != nil {
-		return w.fail(parent, log, j, token, StageCreate, err)
-	}
-	if w.record(parent, log, j, token, repo, n) {
-		w.o.Metrics.created.Inc()
-		log.Info("issue created", "repo", repo, "number", n)
+	if w.record(parent, log, j, token, id) {
+		w.o.Metrics.created.WithLabelValues(p.Name()).Inc()
+		log.Info("issue created", "external_id", id)
 	}
 	return false
 }
 
-// record stores the issue number; on failure the lease lapses and the next claim's marker search adopts the issue.
-func (w *Writer) record(parent context.Context, log *slog.Logger, j Job, token, repo string, n int) bool {
-	ok, err := w.o.Store.Created(w.recordCtx(parent), j.IncidentID, token, repo, n)
+// record stores the external id; on failure the lease lapses and the next claim's marker search adopts the issue.
+func (w *Writer) record(parent context.Context, log *slog.Logger, j Job, token, id string) bool {
+	ok, err := w.o.Store.Created(w.recordCtx(parent), j.ID, token, id)
 	if err != nil || !ok {
 		w.recordFailed(log, errors.Join(err, leaseErr(ok)))
 		return false
@@ -212,29 +214,58 @@ func leaseErr(ok bool) error {
 }
 
 func (w *Writer) recordFailed(log *slog.Logger, err error) {
-	w.o.Metrics.errors.WithLabelValues(StageRecord).Inc()
+	w.o.Metrics.errors.WithLabelValues(provider.StageRecord).Inc()
 	log.Warn("issue state not recorded; the row is retried after its lease expires")
 	log.Debug("issue record error", "err", err)
 }
 
-// recordCtx outlives a timed-out GitHub call so its outcome can still be written.
+// recordCtx outlives a timed-out provider call so its outcome can still be written.
 func (w *Writer) recordCtx(parent context.Context) context.Context {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), recordTimeout)
 	context.AfterFunc(ctx, cancel)
 	return ctx
 }
 
+func (w *Writer) abandon(parent context.Context, log *slog.Logger, j Job, token, stage string) {
+	ok, err := w.o.Store.Abandon(w.recordCtx(parent), j.ID, token, stage)
+	if err != nil || !ok {
+		w.recordFailed(log, errors.Join(err, leaseErr(ok)))
+		return
+	}
+	w.o.Metrics.failed.WithLabelValues(j.Target.Provider).Inc()
+	log.Warn("issue failed for good", "stage", stage, "attempt", j.Attempts)
+}
+
+// exhausted reports whether this claim is past the attempt cap; the marker search still runs first so an earlier create is adopted, not orphaned.
+func (w *Writer) exhausted(j Job) bool { return j.Attempts > w.o.MaxAttempts }
+
+func retryAfter(err error) time.Duration {
+	var pErr *provider.Error
+	if errors.As(err, &pErr) {
+		return pErr.RetryAfter
+	}
+	return 0
+}
+
 func (w *Writer) fail(parent context.Context, log *slog.Logger, j Job, token, stage string, err error) bool {
-	var apiErr *APIError
+	var pErr *provider.Error
 	var wait time.Duration
-	if errors.As(err, &apiErr) {
-		stage, wait = apiErr.Stage, apiErr.RetryAfter
+	refund := stage == provider.StageProvider
+	if errors.As(err, &pErr) {
+		stage, wait = pErr.Stage, pErr.RetryAfter
+		refund = refund || wait > 0
+		if pErr.Permanent {
+			w.o.Metrics.errors.WithLabelValues(stage).Inc()
+			log.Debug("issue write error", "err", err)
+			w.abandon(parent, log, j, token, stage)
+			return false
+		}
 	}
 	retryIn := max(Backoff(j.Attempts), wait)
 	w.o.Metrics.errors.WithLabelValues(stage).Inc()
 	log.Warn("issue write failed; will retry", "stage", stage, "attempt", j.Attempts, "retry_in", retryIn.String())
 	log.Debug("issue write error", "err", err)
-	if ferr := w.o.Store.Failed(w.recordCtx(parent), j.IncidentID, token, stage, retryIn); ferr != nil {
+	if ferr := w.o.Store.Failed(w.recordCtx(parent), j.ID, token, stage, retryIn, refund); ferr != nil {
 		w.recordFailed(log, ferr)
 	}
 	return wait > 0

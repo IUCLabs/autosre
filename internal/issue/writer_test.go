@@ -4,56 +4,83 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
+	"io"
+	"log/slog"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/IUCLabs/autosre/internal/issue/provider"
+	"github.com/IUCLabs/autosre/internal/issue/provider/providertest"
 )
+
+func quietLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newClock() *clock { return &clock{t: time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)} }
+
+func (c *clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *clock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
 
 type memRow struct {
 	Job
 	state      string
-	number     int
+	externalID string
 	token      string
 	leaseUntil time.Time
 	next       time.Time
 	stage      string
-	skip       string
 }
 
-// memStore models the issues table, including lease expiry and token fencing.
+// memStore models the issues table, including lease expiry, token fencing and the provider exclusion.
 type memStore struct {
 	mu          sync.Mutex
 	clock       *clock
 	rows        []*memRow
 	failCreated int
 	claims      int
-	beforeSkip  func()
+	excluded    [][]string
 }
 
-func (m *memStore) add(fired bool, labels, ann map[string]string) *memRow {
+func (m *memStore) add(target provider.Target, title string) *memRow {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	id := int64(len(m.rows) + 1)
-	r := &memRow{Job: Job{IncidentID: id, Ref: fmt.Sprintf("inc-%016x", id*0x9e3779b9), Fired: fired, Labels: labels, Annotations: ann}, state: "pending", next: m.clock.Now()}
+	ref := fmt.Sprintf("iss-%016x", id*0x9e3779b9)
+	r := &memRow{Job: Job{ID: id, Ref: ref, Target: target, Title: title, Body: RenderBody(ref, []Section{{Heading: "Need", Text: title}})}, state: "pending", next: m.clock.Now()}
 	m.rows = append(m.rows, r)
 	return r
 }
 
-func (m *memStore) Claim(_ context.Context, limit int, lease time.Duration, token string) ([]Job, error) {
+func (m *memStore) Claim(_ context.Context, limit int, lease time.Duration, token string, exclude []string) ([]Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.claims++
+	m.excluded = append(m.excluded, exclude)
 	now := m.clock.Now()
 	var out []Job
 	for _, r := range m.rows {
 		if len(out) == limit {
 			break
 		}
-		if r.state != "pending" || r.next.After(now) || (r.token != "" && !r.leaseUntil.Before(now)) {
+		if r.state != "pending" || r.next.After(now) || (r.token != "" && !r.leaseUntil.Before(now)) || slices.Contains(exclude, r.Target.Provider) {
 			continue
 		}
 		r.token, r.leaseUntil = token, now.Add(lease)
@@ -74,18 +101,7 @@ func (m *memStore) fenced(id int64, token string) *memRow {
 	return r
 }
 
-func (m *memStore) SetRepo(_ context.Context, id int64, token, repo string) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	r := m.fenced(id, token)
-	if r == nil || r.Repo != "" {
-		return false, nil
-	}
-	r.Repo = repo
-	return true, nil
-}
-
-func (m *memStore) Created(_ context.Context, id int64, token, repo string, number int) (bool, error) {
+func (m *memStore) Created(_ context.Context, id int64, token, externalID string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failCreated > 0 {
@@ -96,45 +112,31 @@ func (m *memStore) Created(_ context.Context, id int64, token, repo string, numb
 	if r == nil {
 		return false, nil
 	}
-	r.state, r.Repo, r.number, r.token = "created", repo, number, ""
+	r.state, r.externalID, r.token = "created", externalID, ""
 	return true, nil
 }
 
-func (m *memStore) Failed(_ context.Context, id int64, token, stage string, retryIn time.Duration) error {
+func (m *memStore) Failed(_ context.Context, id int64, token, stage string, retryIn time.Duration, refund bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if r := m.fenced(id, token); r != nil {
 		r.token, r.stage, r.next = "", stage, m.clock.Now().Add(retryIn)
+		if refund {
+			r.Attempts--
+		}
 	}
 	return nil
 }
 
-func (m *memStore) Skipped(_ context.Context, id int64, token, reason string) (bool, error) {
-	if m.beforeSkip != nil {
-		m.beforeSkip()
-	}
+func (m *memStore) Abandon(_ context.Context, id int64, token, stage string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r := m.fenced(id, token)
-	if r == nil || r.Fired {
+	if r == nil {
 		return false, nil
 	}
-	r.state, r.skip, r.token = "skipped", reason, ""
+	r.state, r.stage, r.token = "failed", stage, ""
 	return true, nil
-}
-
-// fire mirrors incident.fireIssueSQL: a pending row keeps its lease and schedule, a skipped one is re-armed now.
-func (m *memStore) fire(id int64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	r := m.rows[id-1]
-	if r.Fired || (r.state != "pending" && r.state != "skipped") {
-		return
-	}
-	if r.state == "skipped" {
-		r.next = m.clock.Now()
-	}
-	r.Fired, r.state, r.skip = true, "pending", ""
 }
 
 func (m *memStore) Pending(context.Context) (int64, error) {
@@ -155,26 +157,35 @@ func (m *memStore) row(id int64) memRow {
 	return *m.rows[id-1]
 }
 
+var (
+	ghTarget   = provider.Target{Provider: "github", Path: "IUCLabs/argocd-apps"}
+	wikiTarget = provider.Target{Provider: "wiki", Path: "sre/incidents"}
+)
+
 type harness struct {
-	clock  *clock
-	store  *memStore
-	gh     *fakeGitHub
-	sleeps []time.Duration
+	clock *clock
+	store *memStore
+	gh    *providertest.Fake
+	wiki  *providertest.Fake
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness() *harness {
 	c := newClock()
-	return &harness{clock: c, store: &memStore{clock: c}, gh: newFakeGitHub(t, c)}
+	gh := providertest.New("github", c.Now)
+	gh.Caps.Labels = true
+	wiki := providertest.New("wiki", c.Now)
+	wiki.Caps.Private = true
+	return &harness{clock: c, store: &memStore{clock: c}, gh: gh, wiki: wiki}
 }
 
 func (h *harness) writer(t *testing.T, mod func(*Options)) (*Writer, *Metrics) {
 	t.Helper()
-	router, err := NewRouter("sre_issue_repo", "IUCLabs/argocd-apps", []string{"IUCLabs/vmalerts"})
+	reg, err := provider.NewRegistry(h.gh, h.wiki)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := NewMetrics(prometheus.NewRegistry())
-	o := Options{Store: h.store, GitHub: h.gh.client(t, &h.sleeps), Router: router, Label: "sre-incident", SummaryAnnotation: "sre_public_summary", Interval: time.Hour, Metrics: m, Log: quietLog()}
+	o := Options{Store: h.store, Providers: reg, Label: "sre", Interval: time.Hour, Metrics: m, Log: quietLog()}
 	if mod != nil {
 		mod(&o)
 	}
@@ -185,83 +196,92 @@ func (h *harness) writer(t *testing.T, mod func(*Options)) (*Writer, *Metrics) {
 	return w, m
 }
 
-func alert(name string) map[string]string {
-	return map[string]string{"alertname": name, "severity": "critical", "instance": "prodnxsr0011.main.unkin.net:9100"}
-}
-
-func TestWriterCreatesOneIssuePerIncident(t *testing.T) {
-	h := newHarness(t)
+func TestWriterCreatesOneIssuePerRow(t *testing.T) {
+	h := newHarness()
 	w, m := h.writer(t, nil)
-	h.store.add(true, alert("CNPGUnhealthy"), nil)
+	row := h.store.add(ghTarget, "bug: thing")
+	h.store.mu.Lock()
+	row.Labels = []string{"bug", "sre"}
+	h.store.mu.Unlock()
 	if n := w.RunOnce(context.Background()); n != 1 {
 		t.Fatalf("handled %d rows, want 1", n)
 	}
-	got := h.gh.all("IUCLabs/argocd-apps")
+	got := h.gh.All(ghTarget.Path)
 	if len(got) != 1 {
 		t.Fatalf("issues = %d, want 1", len(got))
 	}
 	r := h.store.row(1)
-	if r.state != "created" || r.number != got[0].Number || r.Repo != "IUCLabs/argocd-apps" {
+	if r.state != "created" || r.externalID != got[0].ID {
 		t.Fatalf("row = %+v", r)
 	}
-	if !strings.Contains(got[0].Body, Marker(r.Ref)) || len(got[0].Labels) != 1 || got[0].Labels[0] != "sre-incident" || got[0].Title != "Alert: CNPGUnhealthy" {
+	if got[0].Title != "bug: thing" || got[0].Body != r.Body || !slices.Equal(got[0].Labels, []string{"sre", "bug"}) {
 		t.Fatalf("issue = %+v", got[0])
 	}
-	if strings.Contains(got[0].Body, "prodnxsr0011") {
-		t.Fatal("label value leaked into the issue")
-	}
 	h.clock.Advance(24 * time.Hour)
-	if n := w.RunOnce(context.Background()); n != 0 || h.gh.total() != 1 {
-		t.Fatalf("second pass handled %d rows and left %d issues", n, h.gh.total())
+	if n := w.RunOnce(context.Background()); n != 0 || h.gh.Total() != 1 {
+		t.Fatalf("second pass handled %d rows and left %d issues", n, h.gh.Total())
 	}
-	if testutil.ToFloat64(m.created) != 1 || testutil.ToFloat64(m.fallback.WithLabelValues(FallbackMissing)) != 1 {
-		t.Fatal("created or fallback not counted")
-	}
-	if h.gh.perms()[0]["issues"] != "write" || len(h.gh.perms()[0]) != 1 {
-		t.Fatalf("installation token not narrowed to issues:write: %v", h.gh.perms())
+	if testutil.ToFloat64(m.created.WithLabelValues("github")) != 1 {
+		t.Fatal("created not counted")
 	}
 }
 
-// GitHub wrote the issue but the reply was a 502: the next attempt must adopt it, not create a twin.
+// Two providers registered at once: each row goes to its own provider, and labels only to the one that supports them.
+func TestWriterRoutesRowsToTheirProvider(t *testing.T) {
+	h := newHarness()
+	w, m := h.writer(t, nil)
+	h.store.add(ghTarget, "feat: a")
+	h.store.add(wikiTarget, "bug: b")
+	h.store.add(ghTarget, "feat: c")
+	w.RunOnce(context.Background())
+	if len(h.gh.All(ghTarget.Path)) != 2 || len(h.wiki.All(wikiTarget.Path)) != 1 {
+		t.Fatalf("github=%d wiki=%d", h.gh.Total(), h.wiki.Total())
+	}
+	if is := h.wiki.All(wikiTarget.Path)[0]; is.Title != "bug: b" || len(is.Labels) != 0 {
+		t.Fatalf("wiki issue = %+v", is)
+	}
+	if testutil.ToFloat64(m.created.WithLabelValues("wiki")) != 1 || testutil.ToFloat64(m.created.WithLabelValues("github")) != 2 {
+		t.Fatal("per-provider created not counted")
+	}
+}
+
+// The provider wrote the issue but answered with an error: the next attempt must adopt it, not create a twin.
 func TestWriterRecoversAmbiguousCreate(t *testing.T) {
-	h := newHarness(t)
-	h.gh.createHook = func(n int) *fakeResponse {
+	h := newHarness()
+	h.gh.OnCreate(func(n int) *providertest.Result {
 		if n == 1 {
-			return &fakeResponse{status: 502, created: true}
+			return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 502}, Created: true}
 		}
 		return nil
-	}
+	})
 	w, m := h.writer(t, nil)
-	h.store.add(true, alert("X"), nil)
+	h.store.add(ghTarget, "t")
 	w.RunOnce(context.Background())
-	if r := h.store.row(1); r.state != "pending" || r.stage != StageCreate || !r.next.After(h.clock.Now()) {
+	if r := h.store.row(1); r.state != "pending" || r.stage != provider.StageCreate || !r.next.After(h.clock.Now()) {
 		t.Fatalf("row after ambiguous create = %+v", r)
-	}
-	if h.gh.count(&h.gh.creates) != 1 {
-		t.Fatalf("create retried in-call %d times after a 5xx", h.gh.count(&h.gh.creates))
 	}
 	h.clock.Advance(Backoff(1))
 	w.RunOnce(context.Background())
-	if h.gh.total() != 1 || h.gh.count(&h.gh.creates) != 1 {
-		t.Fatalf("issues=%d creates=%d, want the first issue adopted", h.gh.total(), h.gh.count(&h.gh.creates))
+	if h.gh.Total() != 1 || h.gh.Creates() != 1 || h.gh.Searches() != 1 {
+		t.Fatalf("issues=%d creates=%d searches=%d, want the first issue adopted", h.gh.Total(), h.gh.Creates(), h.gh.Searches())
 	}
-	if r := h.store.row(1); r.state != "created" || r.number != 1 {
+	if r := h.store.row(1); r.state != "created" || r.externalID != "1" {
 		t.Fatalf("row = %+v", r)
 	}
-	if testutil.ToFloat64(m.recovered) != 1 || testutil.ToFloat64(m.created) != 0 || testutil.ToFloat64(m.errors.WithLabelValues(StageCreate)) != 1 {
+	if testutil.ToFloat64(m.recovered.WithLabelValues("github")) != 1 || testutil.ToFloat64(m.created.WithLabelValues("github")) != 0 {
 		t.Fatal("recovery not counted")
 	}
 }
 
-// The process died (here: the DB write failed) between the create and recording it; after the lease lapses another writer adopts the issue.
+// The DB write failed between the create and recording it; after the lease lapses another writer adopts the issue.
 func TestWriterRecoversCrashBeforeRecord(t *testing.T) {
-	h := newHarness(t)
+	h := newHarness()
 	h.store.failCreated = 1
 	a, ma := h.writer(t, nil)
 	b, mb := h.writer(t, nil)
-	h.store.add(true, alert("X"), nil)
+	h.store.add(wikiTarget, "t")
 	a.RunOnce(context.Background())
-	if testutil.ToFloat64(ma.errors.WithLabelValues(StageRecord)) != 1 {
+	if testutil.ToFloat64(ma.errors.WithLabelValues(provider.StageRecord)) != 1 {
 		t.Fatal("record failure not counted")
 	}
 	if n := b.RunOnce(context.Background()); n != 0 {
@@ -269,73 +289,42 @@ func TestWriterRecoversCrashBeforeRecord(t *testing.T) {
 	}
 	h.clock.Advance(leaseDuration + time.Second)
 	b.RunOnce(context.Background())
-	if h.gh.total() != 1 {
-		t.Fatalf("issues = %d, want 1", h.gh.total())
+	if h.wiki.Total() != 1 {
+		t.Fatalf("issues = %d, want 1", h.wiki.Total())
 	}
 	if r := h.store.row(1); r.state != "created" || r.Attempts != 2 {
 		t.Fatalf("row = %+v", r)
 	}
-	if testutil.ToFloat64(mb.recovered) != 1 {
+	if testutil.ToFloat64(mb.recovered.WithLabelValues("wiki")) != 1 {
 		t.Fatal("recovery not counted")
 	}
 }
 
-// A recovery search that finds nothing (only a PR and an older issue) creates the issue.
-func TestWriterSearchMissThenCreates(t *testing.T) {
-	h := newHarness(t)
-	h.gh.issues["IUCLabs/argocd-apps"] = []*fakeIssue{
-		{Number: 1, Body: "old", CreatedAt: h.clock.Now().Add(-48 * time.Hour)},
-	}
-	h.gh.tokenHook = func(n int) *fakeResponse {
-		if n == 1 {
-			return &fakeResponse{status: 503}
-		}
-		return nil
-	}
-	w, m := h.writer(t, nil)
-	row := h.store.add(true, alert("X"), nil)
-	h.gh.issues["IUCLabs/argocd-apps"] = append(h.gh.issues["IUCLabs/argocd-apps"], &fakeIssue{Number: 2, Body: Marker(row.Ref), CreatedAt: h.clock.Now(), PR: true})
-	w.RunOnce(context.Background())
-	if h.gh.count(&h.gh.tokenCalls) < 2 {
-		t.Fatalf("token 503 not retried: %d calls", h.gh.count(&h.gh.tokenCalls))
-	}
-	if h.gh.count(&h.gh.lists) != 0 || h.gh.count(&h.gh.creates) != 1 {
-		t.Fatalf("first attempt listed %d times and created %d", h.gh.count(&h.gh.lists), h.gh.count(&h.gh.creates))
-	}
-	h.store.mu.Lock()
-	h.store.rows[0].state, h.store.rows[0].Attempts = "pending", 1
-	h.store.mu.Unlock()
-	h.gh.issues["IUCLabs/argocd-apps"] = h.gh.issues["IUCLabs/argocd-apps"][:2]
-	w.RunOnce(context.Background())
-	if h.gh.count(&h.gh.lists) != 1 || h.gh.count(&h.gh.creates) != 2 {
-		t.Fatalf("lists=%d creates=%d; a PR carrying the marker must not count", h.gh.count(&h.gh.lists), h.gh.count(&h.gh.creates))
-	}
-	if testutil.ToFloat64(m.created) != 2 {
-		t.Fatal("created not counted")
-	}
-}
-
 func TestWriterTwoReplicasWriteEachIssueOnce(t *testing.T) {
-	h := newHarness(t)
+	h := newHarness()
 	var writers []*Writer
 	for range 2 {
 		w, _ := h.writer(t, func(o *Options) { o.BatchSize = 100 })
 		writers = append(writers, w)
 	}
 	for i := range 40 {
-		h.store.add(true, alert(fmt.Sprintf("Alert%d", i)), nil)
+		target := ghTarget
+		if i%3 == 0 {
+			target = wikiTarget
+		}
+		h.store.add(target, fmt.Sprintf("Issue%d", i))
 	}
 	var wg sync.WaitGroup
 	for _, w := range writers {
 		wg.Go(func() { w.RunOnce(context.Background()) })
 	}
 	wg.Wait()
-	got := h.gh.all("IUCLabs/argocd-apps")
-	if len(got) != 40 {
-		t.Fatalf("issues = %d, want 40", len(got))
+	all := append(h.gh.All(ghTarget.Path), h.wiki.All(wikiTarget.Path)...)
+	if len(all) != 40 {
+		t.Fatalf("issues = %d, want 40", len(all))
 	}
 	seen := map[string]bool{}
-	for _, is := range got {
+	for _, is := range all {
 		if seen[is.Title] {
 			t.Fatalf("duplicate issue %q", is.Title)
 		}
@@ -343,82 +332,181 @@ func TestWriterTwoReplicasWriteEachIssueOnce(t *testing.T) {
 	}
 }
 
-func TestWriterOpenedResolvedPolicy(t *testing.T) {
-	h := newHarness(t)
-	w, m := h.writer(t, nil)
-	h.store.add(false, alert("X"), nil)
-	w.RunOnce(context.Background())
-	if r := h.store.row(1); r.state != "skipped" || r.skip != SkipOpenedResolved || h.gh.total() != 0 {
-		t.Fatalf("row = %+v, issues = %d", r, h.gh.total())
-	}
-	if testutil.ToFloat64(m.skipped.WithLabelValues(SkipOpenedResolved)) != 1 {
-		t.Fatal("skip not counted")
-	}
-	on, _ := h.writer(t, func(o *Options) { o.OpenedResolved = true })
-	h.store.add(false, alert("Y"), nil)
-	on.RunOnce(context.Background())
-	if h.gh.total() != 1 {
-		t.Fatal("opened_resolved enabled but no issue written")
-	}
-}
-
-func TestWriterRoutesByAnnotation(t *testing.T) {
-	h := newHarness(t)
-	w, m := h.writer(t, nil)
-	h.store.add(true, alert("A"), map[string]string{"sre_issue_repo": "iuclabs/VMALERTS"})
-	h.store.add(true, alert("B"), map[string]string{"sre_issue_repo": "IUCLabs/secret-repo"})
-	h.store.add(true, alert("C"), map[string]string{"sre_issue_repo": "https://evil.example/x"})
-	w.RunOnce(context.Background())
-	if n := len(h.gh.all("IUCLabs/vmalerts")); n != 1 {
-		t.Fatalf("vmalerts issues = %d", n)
-	}
-	if n := len(h.gh.all("IUCLabs/argocd-apps")); n != 2 || len(h.gh.all("IUCLabs/secret-repo")) != 0 {
-		t.Fatalf("fallback issues = %d", n)
-	}
-	if testutil.ToFloat64(m.fallback.WithLabelValues(FallbackNotAllowed)) != 1 || testutil.ToFloat64(m.fallback.WithLabelValues(FallbackInvalid)) != 1 {
-		t.Fatal("fallback reasons not counted")
-	}
-}
-
-// The repo is pinned at the first attempt, so changing the annotation later cannot send the recovery search to another repo.
-func TestWriterPinsRepoAcrossAttempts(t *testing.T) {
-	h := newHarness(t)
-	h.gh.createHook = func(n int) *fakeResponse {
-		if n == 1 {
-			return &fakeResponse{status: 500, created: true}
-		}
-		return nil
-	}
-	w, _ := h.writer(t, nil)
-	row := h.store.add(true, alert("A"), map[string]string{"sre_issue_repo": "IUCLabs/vmalerts"})
-	w.RunOnce(context.Background())
-	h.store.mu.Lock()
-	row.Annotations = map[string]string{}
-	h.store.mu.Unlock()
-	h.clock.Advance(time.Hour)
-	w.RunOnce(context.Background())
-	if h.gh.total() != 1 || h.store.row(1).Repo != "IUCLabs/vmalerts" {
-		t.Fatalf("issues=%d repo=%q", h.gh.total(), h.store.row(1).Repo)
-	}
-}
-
 func TestWriterHonoursLongRetryAfter(t *testing.T) {
-	h := newHarness(t)
-	h.gh.createHook = func(int) *fakeResponse {
-		return &fakeResponse{status: 429, header: map[string]string{"Retry-After": "900"}}
-	}
+	h := newHarness()
+	h.gh.OnCreate(func(int) *providertest.Result {
+		return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 429, RetryAfter: 900 * time.Second}}
+	})
 	w, m := h.writer(t, nil)
-	h.store.add(true, alert("A"), nil)
+	h.store.add(ghTarget, "t")
 	w.RunOnce(context.Background())
 	r := h.store.row(1)
 	if r.state != "pending" || r.next.Sub(h.clock.Now()) != 900*time.Second {
 		t.Fatalf("next attempt in %s, want 900s", r.next.Sub(h.clock.Now()))
 	}
-	if h.gh.count(&h.gh.creates) != 1 || len(h.sleeps) != 0 {
-		t.Fatalf("creates=%d sleeps=%v: a long Retry-After must not be slept inline", h.gh.count(&h.gh.creates), h.sleeps)
-	}
-	if testutil.ToFloat64(m.errors.WithLabelValues(StageCreate)) != 1 {
+	if testutil.ToFloat64(m.errors.WithLabelValues(provider.StageCreate)) != 1 {
 		t.Fatal("error not counted")
+	}
+}
+
+// A rate limit on one provider stops its rows for the pass; the other provider's rows are still written.
+func TestWriterRateLimitIsPerProvider(t *testing.T) {
+	h := newHarness()
+	h.gh.OnCreate(func(n int) *providertest.Result {
+		if n == 1 {
+			return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 429, RetryAfter: 900 * time.Second}}
+		}
+		return nil
+	})
+	w, _ := h.writer(t, nil)
+	h.store.add(ghTarget, "A")
+	h.store.add(ghTarget, "B")
+	h.store.add(wikiTarget, "C")
+	if n := w.RunOnce(context.Background()); n != 2 {
+		t.Fatalf("handled %d rows, want the first github row and the wiki row", n)
+	}
+	if h.gh.Creates() != 1 || h.store.row(2).Attempts != 0 || h.wiki.Total() != 1 {
+		t.Fatalf("creates=%d row2=%+v wiki=%d", h.gh.Creates(), h.store.row(2), h.wiki.Total())
+	}
+	if last := h.store.excluded[len(h.store.excluded)-1]; !slices.Equal(last, []string{"github"}) {
+		t.Fatalf("claim excluded %v, want github", last)
+	}
+	h.clock.Advance(time.Minute)
+	if n := w.RunOnce(context.Background()); n != 0 || h.store.row(2).Attempts != 0 {
+		t.Fatalf("handled=%d: a blocked provider's row was claimed", n)
+	}
+	h.clock.Advance(15 * time.Minute)
+	w.RunOnce(context.Background())
+	if h.gh.Total() != 2 {
+		t.Fatalf("issues = %d after the limit lifted, want 2", h.gh.Total())
+	}
+}
+
+func TestWriterClaimsNothingWhileAllBlocked(t *testing.T) {
+	h := newHarness()
+	w, _ := h.writer(t, nil)
+	h.gh.Block(time.Minute)
+	h.wiki.Block(time.Minute)
+	h.store.add(ghTarget, "A")
+	if n := w.RunOnce(context.Background()); n != 0 || h.store.claims != 0 {
+		t.Fatalf("handled=%d claims=%d while blocked", n, h.store.claims)
+	}
+}
+
+func TestWriterAbandonsPermanentErrors(t *testing.T) {
+	h := newHarness()
+	h.gh.OnCreate(func(int) *providertest.Result {
+		return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 422, Permanent: true}}
+	})
+	w, m := h.writer(t, nil)
+	h.store.add(ghTarget, "A")
+	bad := h.store.add(wikiTarget, "B")
+	h.store.mu.Lock()
+	bad.Body = ""
+	h.store.mu.Unlock()
+	w.RunOnce(context.Background())
+	if r := h.store.row(1); r.state != "failed" || r.stage != provider.StageCreate {
+		t.Fatalf("row = %+v", r)
+	}
+	if r := h.store.row(2); r.state != "failed" || h.wiki.Creates() != 0 {
+		t.Fatalf("row without a body = %+v", r)
+	}
+	if testutil.ToFloat64(m.failed.WithLabelValues("github")) != 1 || testutil.ToFloat64(m.failed.WithLabelValues("wiki")) != 1 {
+		t.Fatal("failed not counted")
+	}
+	h.clock.Advance(24 * time.Hour)
+	if n := w.RunOnce(context.Background()); n != 0 || h.gh.Creates() != 1 {
+		t.Fatal("a failed row was retried")
+	}
+}
+
+// A row whose provider was unconfigured is retried, not failed, so restoring the provider recovers it.
+func TestWriterRetriesUnconfiguredProvider(t *testing.T) {
+	h := newHarness()
+	w, m := h.writer(t, nil)
+	h.store.add(provider.Target{Provider: "gitlab", Path: "o/r"}, "A")
+	w.RunOnce(context.Background())
+	if r := h.store.row(1); r.state != "pending" || r.stage != provider.StageProvider || r.Attempts != 0 {
+		t.Fatalf("row = %+v", r)
+	}
+	if testutil.ToFloat64(m.errors.WithLabelValues(provider.StageProvider)) != 1 {
+		t.Fatal("provider error not counted")
+	}
+}
+
+func TestWriterFailsRowPastMaxAttempts(t *testing.T) {
+	h := newHarness()
+	h.gh.OnCreate(func(int) *providertest.Result {
+		return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 422}}
+	})
+	w, m := h.writer(t, func(o *Options) { o.MaxAttempts = 3 })
+	h.store.add(ghTarget, "A")
+	for range 5 {
+		w.RunOnce(context.Background())
+		h.clock.Advance(retryMax)
+	}
+	if r := h.store.row(1); r.state != "failed" || r.stage != StageAttempts || r.Attempts != 4 {
+		t.Fatalf("row = %+v", r)
+	}
+	if h.gh.Creates() != 3 || testutil.ToFloat64(m.failed.WithLabelValues("github")) != 1 {
+		t.Fatalf("creates=%d failed=%v", h.gh.Creates(), testutil.ToFloat64(m.failed.WithLabelValues("github")))
+	}
+}
+
+// The capped claim still searches, so an issue an earlier attempt created is adopted rather than orphaned.
+func TestWriterAdoptsPastMaxAttempts(t *testing.T) {
+	h := newHarness()
+	h.gh.OnCreate(func(int) *providertest.Result {
+		return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 502}, Created: true}
+	})
+	w, _ := h.writer(t, func(o *Options) { o.MaxAttempts = 1 })
+	h.store.add(ghTarget, "A")
+	w.RunOnce(context.Background())
+	h.clock.Advance(retryMax)
+	w.RunOnce(context.Background())
+	if r := h.store.row(1); r.state != "created" || h.gh.Total() != 1 {
+		t.Fatalf("row = %+v issues=%d", r, h.gh.Total())
+	}
+}
+
+func TestWriterFailsRowPastMaxAttemptsWhenSearchFails(t *testing.T) {
+	h := newHarness()
+	h.gh.OnCreate(func(int) *providertest.Result {
+		return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 502}}
+	})
+	h.gh.OnSearch(func(int) *providertest.Result {
+		return &providertest.Result{Err: &provider.Error{Stage: provider.StageSearch, Status: 500}}
+	})
+	w, _ := h.writer(t, func(o *Options) { o.MaxAttempts = 1 })
+	h.store.add(ghTarget, "A")
+	w.RunOnce(context.Background())
+	h.clock.Advance(retryMax)
+	w.RunOnce(context.Background())
+	if r := h.store.row(1); r.state != "failed" || r.stage != StageAttempts {
+		t.Fatalf("row = %+v", r)
+	}
+}
+
+func TestWriterRateLimitsDoNotCountAsAttempts(t *testing.T) {
+	h := newHarness()
+	h.gh.OnCreate(func(n int) *providertest.Result {
+		if n <= 4 {
+			return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 429, RetryAfter: time.Minute}}
+		}
+		return nil
+	})
+	w, _ := h.writer(t, func(o *Options) { o.MaxAttempts = 1 })
+	h.store.add(ghTarget, "A")
+	for i := range 4 {
+		w.RunOnce(context.Background())
+		if r := h.store.row(1); r.state != "pending" || r.Attempts != 0 {
+			t.Fatalf("after rate limit %d: row = %+v", i+1, r)
+		}
+		h.clock.Advance(retryMax)
+	}
+	w.RunOnce(context.Background())
+	if r := h.store.row(1); r.state != "created" || r.Attempts != 1 || h.gh.Creates() != 5 {
+		t.Fatalf("row = %+v creates=%d", r, h.gh.Creates())
 	}
 }
 
@@ -431,117 +519,23 @@ func TestBackoff(t *testing.T) {
 }
 
 func TestNewWriterValidates(t *testing.T) {
-	h := newHarness(t)
-	router, _ := NewRouter("a", "o/r", nil)
+	h := newHarness()
+	reg, _ := provider.NewRegistry(h.gh)
+	empty, _ := provider.NewRegistry()
 	m := NewMetrics(prometheus.NewRegistry())
-	gh := h.gh.client(t, nil)
 	for name, o := range map[string]Options{
-		"no store":    {GitHub: gh, Metrics: m, Router: router, Label: "l", Interval: time.Second},
-		"no github":   {Store: h.store, Metrics: m, Router: router, Label: "l", Interval: time.Second},
-		"no metrics":  {Store: h.store, GitHub: gh, Router: router, Label: "l", Interval: time.Second},
-		"no interval": {Store: h.store, GitHub: gh, Metrics: m, Router: router, Label: "l"},
-		"no label":    {Store: h.store, GitHub: gh, Metrics: m, Router: router, Interval: time.Second},
-		"no router":   {Store: h.store, GitHub: gh, Metrics: m, Label: "l", Interval: time.Second},
+		"no store":     {Providers: reg, Metrics: m, Label: "l", Interval: time.Second},
+		"no providers": {Store: h.store, Metrics: m, Label: "l", Interval: time.Second},
+		"empty":        {Store: h.store, Providers: empty, Metrics: m, Label: "l", Interval: time.Second},
+		"no metrics":   {Store: h.store, Providers: reg, Label: "l", Interval: time.Second},
+		"no interval":  {Store: h.store, Providers: reg, Metrics: m, Label: "l"},
+		"no label":     {Store: h.store, Providers: reg, Metrics: m, Interval: time.Second},
 	} {
 		if _, err := NewWriter(o); err == nil {
 			t.Errorf("%s: want error", name)
 		}
 	}
 	if workTimeout >= leaseDuration {
-		t.Fatal("a row's GitHub calls must finish inside its lease")
-	}
-}
-
-func TestWriterStopsPassAtRateLimit(t *testing.T) {
-	h := newHarness(t)
-	h.gh.createHook = func(n int) *fakeResponse {
-		if n == 1 {
-			return &fakeResponse{status: 429, header: map[string]string{"Retry-After": "900"}}
-		}
-		return nil
-	}
-	w, _ := h.writer(t, nil)
-	for _, name := range []string{"A", "B", "C"} {
-		h.store.add(true, alert(name), nil)
-	}
-	if n := w.RunOnce(context.Background()); n != 1 {
-		t.Fatalf("handled %d rows, want the pass to end at the rate limit", n)
-	}
-	if h.gh.count(&h.gh.creates) != 1 || h.store.row(2).Attempts != 0 || h.store.row(3).Attempts != 0 {
-		t.Fatalf("creates=%d: rows after the rate limit were claimed", h.gh.count(&h.gh.creates))
-	}
-	h.clock.Advance(time.Minute)
-	if n := w.RunOnce(context.Background()); n != 0 || h.gh.count(&h.gh.creates) != 1 {
-		t.Fatalf("handled=%d creates=%d: nothing may be claimed while the client is blocked", n, h.gh.count(&h.gh.creates))
-	}
-	if r := h.store.row(2); r.state != "pending" || r.Attempts != 0 || !r.FirstAttemptAt.IsZero() {
-		t.Fatalf("row claimed while blocked: %+v", r)
-	}
-	h.clock.Advance(15 * time.Minute)
-	w.RunOnce(context.Background())
-	if h.gh.total() != 3 {
-		t.Fatalf("issues = %d after the limit lifted, want 3", h.gh.total())
-	}
-}
-
-type blockedGitHub struct{ GitHub }
-
-func (blockedGitHub) BlockedFor() time.Duration { return time.Minute }
-
-func TestWriterClaimsNothingWhileBlocked(t *testing.T) {
-	h := newHarness(t)
-	w, _ := h.writer(t, func(o *Options) { o.GitHub = blockedGitHub{o.GitHub} })
-	h.store.add(true, alert("A"), nil)
-	if n := w.RunOnce(context.Background()); n != 0 || h.store.claims != 0 {
-		t.Fatalf("handled=%d claims=%d while blocked", n, h.store.claims)
-	}
-	if r := h.store.row(1); r.Attempts != 0 || !r.FirstAttemptAt.IsZero() {
-		t.Fatalf("row = %+v", r)
-	}
-}
-
-// A refire landing while a writer creates the issue must not free the row for a second replica to create a twin.
-func TestWriterRefireDuringCreateKeepsLease(t *testing.T) {
-	h := newHarness(t)
-	var stolen []Job
-	h.gh.createHook = func(n int) *fakeResponse {
-		h.store.fire(1)
-		h.clock.Advance(time.Minute)
-		stolen, _ = h.store.Claim(context.Background(), 1, leaseDuration, "other")
-		return nil
-	}
-	w, _ := h.writer(t, func(o *Options) { o.OpenedResolved = true })
-	h.store.add(false, alert("A"), nil)
-	w.RunOnce(context.Background())
-	if len(stolen) != 0 {
-		t.Fatalf("refired row claimed by another replica mid-create: %+v", stolen)
-	}
-	if r := h.store.row(1); r.state != "created" || !r.Fired || h.gh.total() != 1 {
-		t.Fatalf("row=%+v issues=%d", r, h.gh.total())
-	}
-}
-
-// A skip that loses the race to a refire matches no row; the row is written once its lease lapses, without an error alarm.
-func TestWriterSkipRacingRefire(t *testing.T) {
-	h := newHarness(t)
-	h.store.beforeSkip = func() { h.store.fire(1) }
-	w, m := h.writer(t, nil)
-	h.store.add(false, alert("A"), nil)
-	w.RunOnce(context.Background())
-	r := h.store.row(1)
-	if r.state != "pending" || !r.Fired || r.token == "" || h.gh.total() != 0 {
-		t.Fatalf("row=%+v issues=%d", r, h.gh.total())
-	}
-	if testutil.ToFloat64(m.errors.WithLabelValues(StageRecord)) != 0 || testutil.ToFloat64(m.skipped.WithLabelValues(SkipOpenedResolved)) != 0 {
-		t.Fatal("a skip fenced by a refire was counted as an error or a skip")
-	}
-	h.store.beforeSkip = nil
-	if n := w.RunOnce(context.Background()); n != 0 {
-		t.Fatalf("handled %d rows inside the lease", n)
-	}
-	h.clock.Advance(leaseDuration + time.Second)
-	w.RunOnce(context.Background())
-	if r := h.store.row(1); r.state != "created" || h.gh.total() != 1 {
-		t.Fatalf("row=%+v issues=%d after the lease lapsed", r, h.gh.total())
+		t.Fatal("a row's provider calls must finish inside its lease")
 	}
 }

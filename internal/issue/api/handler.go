@@ -1,0 +1,294 @@
+package api
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/IUCLabs/autosre/internal/issue"
+)
+
+// Paths the handler serves.
+const (
+	CreatePath = "/api/v1/issues"
+	StatusPath = "/api/v1/issues/{ref}"
+)
+
+const readTimeout = 30 * time.Second
+
+// Request outcomes, also the values of the requests metric's outcome label.
+const (
+	OutcomeAccepted          = "accepted"
+	OutcomeDuplicate         = "duplicate"
+	OutcomeConflict          = "conflict"
+	OutcomeInvalid           = "invalid"
+	OutcomeRejectedSanitiser = "rejected_sanitiser"
+	OutcomeUnauthorized      = "unauthorized"
+	OutcomeError             = "error"
+)
+
+// Metrics are the issue API's collectors.
+type Metrics struct {
+	requests *prometheus.CounterVec
+}
+
+// NewMetrics registers the API collectors on reg.
+func NewMetrics(reg prometheus.Registerer) *Metrics {
+	m := &Metrics{requests: prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "autosre_issue_api_requests_total",
+		Help: "Issue API requests, by outcome (accepted, duplicate, conflict, invalid, rejected_sanitiser, unauthorized, error).",
+	}, []string{"outcome"})}
+	reg.MustRegister(m.requests)
+	for _, o := range []string{OutcomeAccepted, OutcomeDuplicate, OutcomeConflict, OutcomeInvalid, OutcomeRejectedSanitiser, OutcomeUnauthorized, OutcomeError} {
+		m.requests.WithLabelValues(o)
+	}
+	return m
+}
+
+// Options configures a Handler.
+type Options struct {
+	Token   string
+	Targets *issue.Targets
+	// Labels are the labels callers may ask for, in their configured spelling.
+	Labels  []string
+	Store   Store
+	Metrics *Metrics
+	Log     *slog.Logger
+	NewRef  func() (string, error)
+}
+
+// Handler serves the issue API.
+type Handler struct {
+	tokenSum [sha256.Size]byte
+	o        Options
+	labels   map[string]string
+}
+
+// NewHandler builds the API; the token must be set, as an unset token disables the API instead.
+func NewHandler(o Options) (*Handler, error) {
+	if o.Token == "" {
+		return nil, errors.New("issue api token is empty")
+	}
+	if o.Targets == nil || o.Store == nil || o.Metrics == nil {
+		return nil, errors.New("issue api needs targets, a store and metrics")
+	}
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+	if o.NewRef == nil {
+		o.NewRef = NewRef
+	}
+	h := &Handler{tokenSum: sha256.Sum256([]byte(o.Token)), o: o, labels: map[string]string{}}
+	for _, l := range o.Labels {
+		h.labels[strings.ToLower(l)] = l
+	}
+	return h, nil
+}
+
+// NewRef returns an opaque issue reference.
+func NewRef() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "iss-" + hex.EncodeToString(b[:]), nil
+}
+
+// Register mounts the endpoints on anything with a ServeMux-style Handle.
+func (h *Handler) Register(handle func(pattern string, handler http.Handler)) {
+	handle("POST "+CreatePath, http.HandlerFunc(h.create))
+	handle("GET "+StatusPath, http.HandlerFunc(h.status))
+}
+
+type errorBody struct {
+	Error  string       `json:"error"`
+	Fields []FieldError `json:"fields,omitempty"`
+}
+
+func (h *Handler) authorized(w http.ResponseWriter, r *http.Request) bool {
+	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	sum := sha256.Sum256([]byte(strings.TrimSpace(got)))
+	if ok && got != "" && subtle.ConstantTimeCompare(sum[:], h.tokenSum[:]) == 1 {
+		return true
+	}
+	h.o.Metrics.requests.WithLabelValues(OutcomeUnauthorized).Inc()
+	w.Header().Set("WWW-Authenticate", `Bearer realm="autosre"`)
+	writeJSON(w, http.StatusUnauthorized, errorBody{Error: "unauthorized"})
+	return false
+}
+
+func (h *Handler) reject(w http.ResponseWriter, code int, outcome, msg string, fields []FieldError) {
+	h.o.Metrics.requests.WithLabelValues(outcome).Inc()
+	if outcome == OutcomeInvalid || outcome == OutcomeRejectedSanitiser {
+		names := make([]string, 0, len(fields))
+		for _, f := range fields {
+			names = append(names, f.Field)
+		}
+		h.o.Log.Info("issue request rejected", "outcome", outcome, "fields", strings.Join(names, ","))
+	}
+	writeJSON(w, code, errorBody{Error: msg, Fields: fields})
+}
+
+func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
+	if !h.authorized(w, r) {
+		return
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(readTimeout))
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
+		h.reject(w, http.StatusUnsupportedMediaType, OutcomeInvalid, "content type must be application/json", nil)
+		return
+	}
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			h.reject(w, http.StatusRequestEntityTooLarge, OutcomeInvalid, fmt.Sprintf("body exceeds %d bytes", maxRequestBody), nil)
+			return
+		}
+		h.reject(w, http.StatusBadRequest, OutcomeInvalid, "body could not be read", nil)
+		return
+	}
+	req, fields := decode(b)
+	if fields != nil {
+		h.reject(w, http.StatusBadRequest, OutcomeInvalid, "invalid request", fields)
+		return
+	}
+	req.normalise()
+	fields = req.validate()
+	private, maxBody := false, 0
+	if req.Target.set {
+		f, p, mb := h.checkTarget(&req)
+		fields, private, maxBody = append(fields, f...), p, mb
+	}
+	if len(fields) > 0 {
+		h.reject(w, http.StatusBadRequest, OutcomeInvalid, "invalid request", fields)
+		return
+	}
+	if !private {
+		if f := req.scrubbed(); len(f) > 0 {
+			h.reject(w, http.StatusUnprocessableEntity, OutcomeRejectedSanitiser, "public target: fields failed the sanitiser", f)
+			return
+		}
+	}
+	h.submit(w, r, req, maxBody)
+}
+
+// checkTarget resolves the target against the allowlist with no fallback, applies the target's label and evidence rules, and returns its provider's body cap.
+func (h *Handler) checkTarget(req *Request) ([]FieldError, bool, int) {
+	var e errs
+	t, p, err := h.o.Targets.Resolve(req.Target.Target)
+	switch {
+	case errors.Is(err, issue.ErrUnknownProvider):
+		e.add("target", "provider %q is not configured", req.Target.Provider)
+		return e, false, 0
+	case errors.Is(err, issue.ErrInvalidTarget):
+		e.add("target", "is not a valid %s target", req.Target.Provider)
+		return e, false, 0
+	case err != nil:
+		e.add("target", "is not in the allowlist")
+		return e, false, 0
+	}
+	req.Target.Target = t
+	private := h.o.Targets.Private(t)
+	caps := p.Capabilities()
+	if len(req.Evidence) > 0 && !private {
+		e.add("evidence", "is only accepted for private targets")
+	}
+	if len(req.Labels) > 0 && !caps.Labels {
+		e.add("labels", "provider %s does not support labels", t.Provider)
+	}
+	for i, l := range req.Labels {
+		canon, ok := h.labels[strings.ToLower(l)]
+		if !ok {
+			e.add(fmt.Sprintf("labels[%d]", i), "is not an allowed label")
+			continue
+		}
+		req.Labels[i] = canon
+	}
+	return e, private, caps.MaxBody
+}
+
+func (h *Handler) submit(w http.ResponseWriter, r *http.Request, req Request, maxBody int) {
+	canon, err := json.Marshal(req)
+	if err != nil {
+		h.reject(w, http.StatusInternalServerError, OutcomeError, "request could not be encoded", nil)
+		return
+	}
+	sum := sha256.Sum256(canon)
+	ref, err := h.o.NewRef()
+	if err != nil {
+		h.reject(w, http.StatusInternalServerError, OutcomeError, "reference could not be generated", nil)
+		return
+	}
+	title, body := req.render(ref)
+	if maxBody > 0 && utf8.RuneCountInString(body) > maxBody {
+		field := "body"
+		if len(req.Evidence) > 0 {
+			field = "evidence"
+		}
+		h.reject(w, http.StatusBadRequest, OutcomeInvalid, "invalid request", []FieldError{{Field: field, Message: fmt.Sprintf("makes the rendered issue body longer than %d characters", maxBody)}})
+		return
+	}
+	st, out, err := h.o.Store.Submit(r.Context(), Submission{
+		Key: req.IdempotencyKey, Hash: hex.EncodeToString(sum[:]), Ref: ref, Target: req.Target.Target,
+		Title: title, Body: body, Labels: req.Labels, IncidentRef: req.IncidentRef,
+	})
+	switch {
+	case errors.Is(err, ErrUnknownIncidentRef):
+		h.reject(w, http.StatusBadRequest, OutcomeInvalid, "invalid request", []FieldError{{Field: "incident_ref", Message: "does not exist"}})
+	case err != nil:
+		h.o.Log.Warn("issue request not stored")
+		h.o.Log.Debug("issue request store error", "err", err)
+		h.reject(w, http.StatusServiceUnavailable, OutcomeError, "store failed", nil)
+	case out == Conflict:
+		h.reject(w, http.StatusConflict, OutcomeConflict, "idempotency_key was already used for a different request", nil)
+	case out == Duplicate:
+		h.o.Metrics.requests.WithLabelValues(OutcomeDuplicate).Inc()
+		writeJSON(w, http.StatusOK, st)
+	default:
+		h.o.Metrics.requests.WithLabelValues(OutcomeAccepted).Inc()
+		h.o.Log.Info("issue request accepted", "ref", st.Ref, "provider", st.Provider, "kind", req.Kind)
+		writeJSON(w, http.StatusAccepted, st)
+	}
+}
+
+func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+	if !h.authorized(w, r) {
+		return
+	}
+	ref := r.PathValue("ref")
+	if !issue.RefRE.MatchString(ref) {
+		writeJSON(w, http.StatusNotFound, errorBody{Error: "not found"})
+		return
+	}
+	st, found, err := h.o.Store.Lookup(r.Context(), ref)
+	switch {
+	case err != nil:
+		h.o.Log.Debug("issue lookup error", "err", err)
+		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "store failed"})
+	case !found:
+		writeJSON(w, http.StatusNotFound, errorBody{Error: "not found"})
+	default:
+		writeJSON(w, http.StatusOK, st)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}

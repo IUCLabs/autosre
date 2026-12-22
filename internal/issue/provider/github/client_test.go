@@ -1,4 +1,4 @@
-package issue
+package github
 
 import (
 	"context"
@@ -13,7 +13,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/IUCLabs/autosre/internal/issue/provider"
 )
+
+const testRef = "inc-0123456789abcdef"
 
 func TestClientCachesAndRefreshesToken(t *testing.T) {
 	c := newClock()
@@ -29,7 +33,7 @@ func TestClientCachesAndRefreshesToken(t *testing.T) {
 		t.Fatalf("token minted %d times for 3 calls", n)
 	}
 	c.Advance(56 * time.Minute)
-	if _, _, err := cl.FindByMarker(ctx, "IUCLabs/argocd-apps", "x", c.Now()); err != nil {
+	if _, _, err := cl.findMarker(ctx, "IUCLabs/argocd-apps", "x", c.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if n := gh.count(&gh.tokenCalls); n != 2 {
@@ -130,7 +134,7 @@ func TestClientRetriesSafeCallsOn5xx(t *testing.T) {
 		return nil
 	}
 	var sleeps []time.Duration
-	_, found, err := gh.client(t, &sleeps).FindByMarker(context.Background(), "o/r", "m", newClock().Now())
+	_, found, err := gh.client(t, &sleeps).findMarker(context.Background(), "o/r", "m", newClock().Now())
 	if err != nil || found {
 		t.Fatalf("found=%v err=%v", found, err)
 	}
@@ -138,7 +142,7 @@ func TestClientRetriesSafeCallsOn5xx(t *testing.T) {
 		t.Fatalf("sleeps = %v, want exponential backoff", sleeps)
 	}
 	gh.listHook = func(int) *fakeResponse { return &fakeResponse{status: 500} }
-	_, _, err = gh.client(t, nil).FindByMarker(context.Background(), "o/r", "m", newClock().Now())
+	_, _, err = gh.client(t, nil).findMarker(context.Background(), "o/r", "m", newClock().Now())
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.Stage != StageSearch {
 		t.Fatalf("err = %v", err)
@@ -153,9 +157,9 @@ func TestFindByMarkerPagesAndStops(t *testing.T) {
 	for i := 1; i <= 250; i++ {
 		issues = append(issues, &fakeIssue{Number: i, Body: "body " + strconv.Itoa(i), CreatedAt: since.Add(time.Duration(i) * time.Second)})
 	}
-	issues[9].Body = "x " + Marker(testRef) + " y"
+	issues[9].Body = "x " + provider.Marker(testRef) + " y"
 	gh.issues["o/r"] = issues
-	n, found, err := gh.client(t, nil).FindByMarker(context.Background(), "o/r", Marker(testRef), since)
+	n, found, err := gh.client(t, nil).findMarker(context.Background(), "o/r", provider.Marker(testRef), since)
 	if err != nil || !found || n != 10 {
 		t.Fatalf("n=%d found=%v err=%v", n, found, err)
 	}
@@ -165,7 +169,7 @@ func TestFindByMarkerPagesAndStops(t *testing.T) {
 	for i := range 1001 {
 		gh.issues["big/r"] = append(gh.issues["big/r"], &fakeIssue{Number: i + 1, CreatedAt: since})
 	}
-	if _, _, err := gh.client(t, nil).FindByMarker(context.Background(), "big/r", "absent", since); err == nil {
+	if _, _, err := gh.client(t, nil).findMarker(context.Background(), "big/r", "absent", since); err == nil {
 		t.Fatal("search past the page cap must fail closed, not report absent")
 	}
 }
@@ -260,7 +264,7 @@ func TestClientRateLimitBlocksAllCalls(t *testing.T) {
 	if !errors.As(err, &local) || local.Status != 0 || !errors.Is(err, errRateLimited) {
 		t.Fatalf("local block err = %#v, want status 0 and errRateLimited", err)
 	}
-	_, _, err = cl.FindByMarker(ctx, "o/r", "m", c.Now())
+	_, _, err = cl.findMarker(ctx, "o/r", "m", c.Now())
 	wantBlocked(err, StageToken)
 	if tc, cr, ls := gh.count(&gh.tokenCalls), gh.count(&gh.creates), gh.count(&gh.lists); tc != 1 || cr != 0 || ls != 0 {
 		t.Fatalf("requests sent while blocked: tokens=%d creates=%d lists=%d", tc, cr, ls)
@@ -278,7 +282,7 @@ func TestClientRateLimitBlocksAllCalls(t *testing.T) {
 	}
 	_, err = cl.CreateIssue(ctx, "o/r", NewIssue{Title: "t"})
 	wantBlocked(err, StageCreate)
-	_, _, err = cl.FindByMarker(ctx, "o/r", "m", c.Now())
+	_, _, err = cl.findMarker(ctx, "o/r", "m", c.Now())
 	wantBlocked(err, StageSearch)
 	if ls := gh.count(&gh.lists); ls != 0 {
 		t.Fatalf("list sent while blocked: %d", ls)
@@ -305,7 +309,7 @@ func TestClientPacesCreates(t *testing.T) {
 		if _, err := cl.CreateIssue(ctx, "o/r", NewIssue{Title: "t"}); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := cl.FindByMarker(ctx, "o/r", "m", c.Now()); err != nil {
+		if _, _, err := cl.findMarker(ctx, "o/r", "m", c.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -348,8 +352,103 @@ func TestFindByMarkerTreatsNullPullRequestAsIssue(t *testing.T) {
 		return &fakeResponse{status: 200, body: `[{"number":8,"body":"m","created_at":"` + created + `","pull_request":{"url":"x"}},` +
 			`{"number":7,"body":"m","created_at":"` + created + `","pull_request":null}]`}
 	}
-	n, found, err := gh.client(t, nil).FindByMarker(context.Background(), "o/r", "m", c.Now())
+	n, found, err := gh.client(t, nil).findMarker(context.Background(), "o/r", "m", c.Now())
 	if err != nil || !found || n != 7 {
 		t.Fatalf("n=%d found=%v err=%v", n, found, err)
+	}
+}
+
+func TestClientIsAProvider(t *testing.T) {
+	c := newClock()
+	gh := newFakeGitHub(t, c)
+	var p provider.Provider = gh.client(t, nil)
+	if p.Name() != "github" || !p.Capabilities().Labels || p.Capabilities().Private {
+		t.Fatalf("name=%q caps=%+v", p.Name(), p.Capabilities())
+	}
+	for path, ok := range map[string]bool{"IUCLabs/autosre": true, "o/r.git": false, "o": false, "o/r/x": false} {
+		if _, err := p.ValidTarget(path); (err == nil) != ok {
+			t.Errorf("ValidTarget(%q) err=%v", path, err)
+		}
+	}
+	ctx := context.Background()
+	id, err := p.Create(ctx, "o/r", provider.Issue{Ref: testRef, Title: "t", Body: provider.Marker(testRef) + "\nb", Labels: []string{"sre-incident"}})
+	if err != nil || id != "1" {
+		t.Fatalf("id=%q err=%v", id, err)
+	}
+	if got := gh.all("o/r"); len(got) != 1 || got[0].Labels[0] != "sre-incident" {
+		t.Fatalf("issues = %+v", got)
+	}
+	if perms := gh.perms(); perms[0]["issues"] != "write" || len(perms[0]) != 1 {
+		t.Fatalf("installation token not narrowed to issues:write: %v", perms)
+	}
+	found, ok, err := p.FindByMarker(ctx, "o/r", testRef, c.Now())
+	if err != nil || !ok || found != "1" {
+		t.Fatalf("found=%q ok=%v err=%v", found, ok, err)
+	}
+	if _, ok, err := p.FindByMarker(ctx, "o/r", "inc-ffffffffffffffff", c.Now()); err != nil || ok {
+		t.Fatalf("other ref found: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestClientMarksMalformedRequestsPermanent(t *testing.T) {
+	const validation = `{"message":"Validation Failed","errors":[{"resource":"Issue","code":"invalid","field":"labels"}]}`
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		permanent bool
+	}{
+		{"bad request", 400, "{}", true},
+		{"validation", 422, validation, true},
+		{"spam", 422, `{"message":"Validation Failed","errors":[{"code":"custom","message":"endpoint has been spammed"}]}`, false},
+		{"too quickly", 422, `{"message":"Validation Failed","errors":[{"resource":"Issue","code":"custom","field":"title","message":"was submitted too quickly"}]}`, false},
+		{"too quickly without code", 422, `{"message":"Validation Failed","errors":[{"resource":"Issue","field":"title","message":"was submitted too quickly"}]}`, false},
+		{"custom code", 422, `{"message":"Validation Failed","errors":[{"resource":"Issue","code":"custom","field":"body","message":"is not allowed"}]}`, false},
+		{"body too long", 422, `{"message":"Validation Failed","errors":[{"resource":"Issue","code":"custom","field":"body","message":"body is too long (maximum is 65536 characters)"}]}`, true},
+		{"title too long", 422, `{"message":"Validation Failed","errors":[{"resource":"Issue","code":"custom","field":"title","message":"title is too long (maximum is 256 characters)"}]}`, true},
+		{"too long without field", 422, `{"message":"Validation Failed","errors":[{"resource":"Issue","code":"custom","message":"body is too long"}]}`, false},
+		{"missing field", 422, `{"message":"Validation Failed","errors":[{"resource":"Issue","code":"missing_field","field":"title"}]}`, true},
+		{"mixed errors", 422, `{"message":"Validation Failed","errors":[{"resource":"Issue","code":"invalid","field":"labels"},{"resource":"Issue","code":"custom","message":"was submitted too quickly"}]}`, false},
+		{"string error", 422, `{"message":"Validation Failed","errors":["was submitted too quickly"]}`, false},
+		{"bare 422", 422, "{}", false},
+		{"422 no errors", 422, `{"message":"Validation Failed"}`, false},
+		{"truncated 422", 422, validation[:40], false},
+		{"not found", 404, "{}", false},
+		{"forbidden", 403, "{}", false},
+	} {
+		gh := newFakeGitHub(t, newClock())
+		gh.createHook = func(int) *fakeResponse { return &fakeResponse{status: tc.status, body: tc.body} }
+		_, err := gh.client(t, nil).Create(context.Background(), "o/r", provider.Issue{Title: "t"})
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.Permanent != tc.permanent || apiErr.Stage != StageCreate {
+			t.Errorf("%s: err=%v", tc.name, err)
+		}
+	}
+	for _, status := range []int{400, 422} {
+		gh := newFakeGitHub(t, newClock())
+		gh.tokenHook = func(int) *fakeResponse { return &fakeResponse{status: status, body: validation} }
+		_, err := gh.client(t, nil).Create(context.Background(), "o/r", provider.Issue{Title: "t"})
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.Permanent || apiErr.Stage != StageToken {
+			t.Errorf("token %d: err=%v", status, err)
+		}
+		gh = newFakeGitHub(t, newClock())
+		gh.listHook = func(int) *fakeResponse { return &fakeResponse{status: status, body: validation} }
+		_, _, err = gh.client(t, nil).FindByMarker(context.Background(), "o/r", testRef, newClock().Now())
+		if !errors.As(err, &apiErr) || apiErr.Permanent || apiErr.Stage != StageSearch {
+			t.Errorf("search %d: err=%v", status, err)
+		}
+	}
+	_, err := newFakeGitHub(t, newClock()).client(t, nil).Create(context.Background(), "../x", provider.Issue{Title: "t"})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || !apiErr.Permanent {
+		t.Fatalf("invalid repo not permanent: %v", err)
+	}
+}
+
+func TestCapabilitiesCapBody(t *testing.T) {
+	caps := newFakeGitHub(t, newClock()).client(t, nil).Capabilities()
+	if !caps.Labels || caps.Private || caps.MaxBody != 65536 {
+		t.Fatalf("%+v", caps)
 	}
 }

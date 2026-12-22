@@ -9,15 +9,16 @@ import (
 	"encoding/pem"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/prometheus/client_golang/prometheus"
-
 	"github.com/IUCLabs/autosre/internal/config"
 	"github.com/IUCLabs/autosre/internal/pgfake"
+	"github.com/IUCLabs/autosre/internal/server"
 )
 
 func runArgs(t *testing.T, args ...string) (int, string, string) {
@@ -75,12 +76,23 @@ func TestServeRequiresDatabaseSettings(t *testing.T) {
 	}
 }
 
-func TestNewIssueWriter(t *testing.T) {
-	reg := prometheus.NewRegistry()
+func apiStatus(srv *server.Server) int {
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/issues/iss-0000000000000001", nil))
+	return rec.Code
+}
+
+func TestNewIssues(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	newSrv := func() *server.Server { return server.New(server.Options{Log: log}) }
 	cfg := config.Default()
-	if w, err := newIssueWriter(cfg, &pgfake.DB{}, reg, log); w != nil || err != nil {
+	cfg.APIToken = "0123456789abcdef-api"
+	srv := newSrv()
+	if w, err := newIssues(cfg, &pgfake.DB{}, srv, log); w != nil || err != nil {
 		t.Fatalf("disabled writer built: %v %v", w, err)
+	}
+	if code := apiStatus(srv); code != http.StatusNotFound {
+		t.Fatalf("api mounted with no provider: %d", code)
 	}
 	k, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -88,12 +100,30 @@ func TestNewIssueWriter(t *testing.T) {
 	}
 	cfg.GitHubAppID, cfg.GitHubInstallationID = "123", 9
 	cfg.GitHubPrivateKey = string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}))
-	if w, err := newIssueWriter(cfg, &pgfake.DB{}, reg, log); w == nil || err != nil {
+	srv = newSrv()
+	if w, err := newIssues(cfg, &pgfake.DB{}, srv, log); w == nil || err != nil {
 		t.Fatalf("env key: %v", err)
 	}
+	if code := apiStatus(srv); code != http.StatusUnauthorized {
+		t.Fatalf("api not mounted with a token: %d", code)
+	}
+	cfg.APIToken = ""
+	srv = newSrv()
+	if w, err := newIssues(cfg, &pgfake.DB{}, srv, log); w == nil || err != nil {
+		t.Fatalf("writer without api token: %v", err)
+	}
+	if code := apiStatus(srv); code != http.StatusNotFound {
+		t.Fatalf("api mounted without a token: %d", code)
+	}
+	cfg.APIToken = "0123456789abcdef-api"
+	cfg.IssueAllowedRepos = map[string][]string{"github": {"not-a-repo"}}
+	if _, err := newIssues(cfg, &pgfake.DB{}, newSrv(), log); err == nil {
+		t.Fatal("invalid github target accepted")
+	}
+	cfg.IssueAllowedRepos = nil
 	cfg.GitHubPrivateKey = ""
 	cfg.GitHubPrivateKeyFile = filepath.Join(t.TempDir(), "absent.pem")
-	if _, err := newIssueWriter(cfg, &pgfake.DB{}, prometheus.NewRegistry(), log); err == nil {
+	if _, err := newIssues(cfg, &pgfake.DB{}, newSrv(), log); err == nil {
 		t.Fatal("missing key file accepted")
 	}
 	p := filepath.Join(t.TempDir(), "bad.pem")
@@ -101,7 +131,7 @@ func TestNewIssueWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.GitHubPrivateKeyFile = p
-	if _, err := newIssueWriter(cfg, &pgfake.DB{}, prometheus.NewRegistry(), log); err == nil || strings.Contains(err.Error(), "MIIsecret") {
+	if _, err := newIssues(cfg, &pgfake.DB{}, newSrv(), log); err == nil || strings.Contains(err.Error(), "MIIsecret") {
 		t.Fatalf("bad key: %v", err)
 	}
 }
