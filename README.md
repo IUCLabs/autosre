@@ -55,6 +55,7 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `issue_api_labels` | `AUTOSRE_ISSUE_API_LABELS` (comma-separated) | empty; labels callers may ask for |
 | `issue_label` | `AUTOSRE_ISSUE_LABEL` | `sre-incident` (1 to 50 characters, no newline or surrounding space); added to every issue on providers with labels |
 | `issue_interval` | `AUTOSRE_ISSUE_INTERVAL` | `30s` (at least `1s`) |
+| `issue_max_attempts` | `AUTOSRE_ISSUE_MAX_ATTEMPTS` | `20` (1 to 1000); tries per issue row before the writer fails it with stage `attempts`. Rate-limit waits and an unconfigured provider do not count. |
 | - | `AUTOSRE_API_TOKEN` | unset (issue API disabled); env only, surrounding whitespace trimmed, at least 16 characters; separate from the webhook token |
 
 Durations need a unit (`30s`); bare numbers and sub-second values are rejected.
@@ -184,7 +185,7 @@ With at least one provider configured (today: `github_app_id`), every replica ru
 
 - **One writer path.** A writer claims one row at a time with `FOR UPDATE SKIP LOCKED` and a 5 minute lease (its provider calls are bounded to 2 minutes), and every later write is fenced by the lease token, so two replicas never work on one row. Each row carries its `provider`, `target` and, once written, `external_id`.
 - **Crash recovery.** Every attempt after the first asks the provider for an issue created since the first attempt whose body holds the row's hidden marker `<!-- sre-incident:<ref> -->`, and adopts it instead of creating another. This covers a process dying between the create and the database write, and a create answered with a 5xx or a timeout, which is never retried blindly. GitHub lists the repo's issues newest first (all states, at most 10 pages, failing closed past that) because the search index lags new issues.
-- **Retries.** A failed row backs off from 30s, doubling up to 1h. An error the provider marks permanent ends the row in `failed`. For GitHub that is an invalid repo, or a create answered 400, or 422 with a field validation body (`Validation Failed` with an `errors` list); a create 422 that may be its spam refusal, and every token or list 4xx, back off and retry. A row whose provider is no longer configured is retried, so restoring the provider recovers it. A rate limit (GitHub: 429, or 403 with `Retry-After`, `x-ratelimit-remaining: 0` or a secondary-limit message) waits as the provider asks: inline up to 30s, otherwise as the row's next attempt. Until it lifts the provider sends nothing, and the writer claims none of that provider's rows while other providers carry on. GitHub creates go out at least 1s apart; token and list calls retry 5xx inline. Response bodies are never logged.
+- **Retries.** A failed row backs off from 30s, doubling up to 1h. An error the provider marks permanent ends the row in `failed`. For GitHub that is an invalid repo, or a create answered 400, or 422 with a field validation body (`Validation Failed` with an `errors` list, including a `custom` "is too long" error on a field); a create 422 that may be its spam refusal, and every token or list 4xx, back off and retry. After `issue_max_attempts` tries the row ends in `failed` with stage `attempts`; that last claim still searches for the marker first, so an issue an earlier try created is adopted rather than orphaned. A row whose provider is no longer configured is retried without spending an attempt, so restoring the provider recovers it. A rate limit (GitHub: 429, or 403 with `Retry-After`, `x-ratelimit-remaining: 0` or a secondary-limit message) waits as the provider asks: inline up to 30s, otherwise as the row's next attempt. Until it lifts the provider sends nothing, and the writer claims none of that provider's rows while other providers carry on. GitHub creates go out at least 1s apart; token and list calls retry 5xx inline. Response bodies are never logged.
 - **Labels.** Providers with labels get `issue_label` plus the request's labels.
 - Storm limits (2.5) and leader election (2.6) are not here yet; every replica runs the writer, which the lease makes safe.
 
@@ -192,7 +193,7 @@ With at least one provider configured (today: `github_app_id`), every replica ru
 | --- | --- |
 | `autosre_issues_created_total` | `provider` |
 | `autosre_issues_recovered_total` | `provider` (adopted by marker instead of created) |
-| `autosre_issues_failed_total` | `provider` (given up on after a permanent error) |
+| `autosre_issues_failed_total` | `provider` (given up on after a permanent error or `issue_max_attempts`) |
 | `autosre_issues_errors_total` | `stage` (`claim`, `token`, `search`, `create`, `record`, `provider`) |
 | `autosre_issues_pending` | - (gauge, read from the database after each pass) |
 

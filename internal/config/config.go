@@ -59,6 +59,8 @@ type Config struct {
 	GitHubTimeout    time.Duration `yaml:"github_timeout"`
 	IssueLabel       string        `yaml:"issue_label"`
 	IssueInterval    time.Duration `yaml:"issue_interval"`
+	// IssueMaxAttempts caps how often the writer tries a row before failing it; rate-limit waits do not count.
+	IssueMaxAttempts int `yaml:"issue_max_attempts"`
 	// IssueAllowedRepos and IssuePrivateRepos are keyed by provider name; private targets take evidence and skip the public scrub.
 	IssueAllowedRepos map[string][]string `yaml:"issue_allowed_repos"`
 	IssuePrivateRepos map[string][]string `yaml:"issue_private_repos"`
@@ -99,6 +101,7 @@ func Default() Config {
 		IssueAllowedRepos: map[string][]string{"github": {"IUCLabs/argocd-apps"}},
 		IssueLabel:        "sre-incident",
 		IssueInterval:     30 * time.Second,
+		IssueMaxAttempts:  20,
 	}
 }
 
@@ -212,6 +215,13 @@ func applyIssueEnv(cfg *Config, lookup func(string) (string, bool)) error {
 			return fmt.Errorf("invalid %sGITHUB_INSTALLATION_ID: %w", EnvPrefix, err)
 		}
 		cfg.GitHubInstallationID = n
+	}
+	if v, ok := lookup(EnvPrefix + "ISSUE_MAX_ATTEMPTS"); ok && v != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid %sISSUE_MAX_ATTEMPTS: %w", EnvPrefix, err)
+		}
+		cfg.IssueMaxAttempts = n
 	}
 	for name, dst := range map[string]*map[string][]string{"ISSUE_ALLOWED_REPOS": &cfg.IssueAllowedRepos, "ISSUE_PRIVATE_REPOS": &cfg.IssuePrivateRepos} {
 		if v, ok := lookup(EnvPrefix + name); ok && v != "" {
@@ -379,8 +389,13 @@ func (c Config) validateIssues() error {
 	if c.IssueInterval < minDuration {
 		return fmt.Errorf("issue_interval must be at least %s, got %s", minDuration, c.IssueInterval)
 	}
+	if c.IssueMaxAttempts < 1 || c.IssueMaxAttempts > maxIssueAttempts {
+		return fmt.Errorf("issue_max_attempts must be 1 to %d, got %d", maxIssueAttempts, c.IssueMaxAttempts)
+	}
 	return nil
 }
+
+const maxIssueAttempts = 1000
 
 // maxIncidentCooldown catches unit slips such as 30h meant as 30m, which would fold unrelated outages into one incident.
 const maxIncidentCooldown = 7 * 24 * time.Hour

@@ -403,7 +403,7 @@ var (
 
 var fieldCodes = map[string]bool{"missing": true, "missing_field": true, "invalid": true, "already_exists": true, "unprocessable": true}
 
-// validationFailed reports whether a 422 body holds only field validation errors, which fail the same way on retry; throttles and spam refusals do not.
+// validationFailed reports whether a 422 body holds only field validation errors, including a custom "is too long", which fail the same way on retry; throttles and spam refusals do not.
 func validationFailed(body []byte) bool {
 	var v struct {
 		Message string `json:"message"`
@@ -418,7 +418,10 @@ func validationFailed(body []byte) bool {
 	}
 	for _, e := range v.Errors {
 		msg := strings.ToLower(e.Message)
-		if e.Field == "" || !fieldCodes[e.Code] || strings.Contains(msg, "too quickly") || strings.Contains(msg, "spam") {
+		if e.Field == "" || strings.Contains(msg, "too quickly") || strings.Contains(msg, "spam") {
+			return false
+		}
+		if !fieldCodes[e.Code] && (e.Code != "custom" || !strings.Contains(msg, "is too long")) {
 			return false
 		}
 	}

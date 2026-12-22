@@ -15,6 +15,10 @@ import (
 const (
 	// DefaultBatchSize bounds how many rows one pass handles, so a backlog drains over several passes.
 	DefaultBatchSize = 20
+	// DefaultMaxAttempts bounds how often a row is tried before it is failed with stage attempts; rate-limit waits do not count.
+	DefaultMaxAttempts = 20
+	// StageAttempts marks a row failed because it ran out of attempts.
+	StageAttempts = "attempts"
 	// workTimeout bounds one row's provider calls; leaseDuration must exceed it so a live writer never loses its row mid-call.
 	workTimeout   = 2 * time.Minute
 	leaseDuration = 5 * time.Minute
@@ -30,11 +34,12 @@ type Options struct {
 	Store     Store
 	Providers *provider.Registry
 	// Label is added to every issue on providers that support labels.
-	Label     string
-	Interval  time.Duration
-	BatchSize int
-	Metrics   *Metrics
-	Log       *slog.Logger
+	Label       string
+	Interval    time.Duration
+	BatchSize   int
+	MaxAttempts int
+	Metrics     *Metrics
+	Log         *slog.Logger
 }
 
 // Writer turns pending issue rows into provider issues; any number of replicas may run one.
@@ -52,6 +57,9 @@ func NewWriter(o Options) (*Writer, error) {
 	}
 	if o.BatchSize <= 0 {
 		o.BatchSize = DefaultBatchSize
+	}
+	if o.MaxAttempts <= 0 {
+		o.MaxAttempts = DefaultMaxAttempts
 	}
 	if o.Log == nil {
 		o.Log = slog.Default()
@@ -153,6 +161,10 @@ func (w *Writer) handle(parent context.Context, j Job, token string) bool {
 	if j.Attempts > 1 {
 		id, found, err := p.FindByMarker(ctx, j.Target.Path, j.Ref, j.FirstAttemptAt.Add(-searchSkew))
 		if err != nil {
+			if w.exhausted(j) && retryAfter(err) == 0 {
+				w.abandon(parent, log, j, token, StageAttempts)
+				return false
+			}
 			return w.fail(parent, log, j, token, provider.StageSearch, err)
 		}
 		if found {
@@ -162,6 +174,11 @@ func (w *Writer) handle(parent context.Context, j Job, token string) bool {
 			}
 			return false
 		}
+	}
+
+	if w.exhausted(j) {
+		w.abandon(parent, log, j, token, StageAttempts)
+		return false
 	}
 
 	in := provider.Issue{Ref: j.Ref, Title: j.Title, Body: j.Body}
@@ -219,11 +236,24 @@ func (w *Writer) abandon(parent context.Context, log *slog.Logger, j Job, token,
 	log.Warn("issue failed for good", "stage", stage, "attempt", j.Attempts)
 }
 
+// exhausted reports whether this claim is past the attempt cap; the marker search still runs first so an earlier create is adopted, not orphaned.
+func (w *Writer) exhausted(j Job) bool { return j.Attempts > w.o.MaxAttempts }
+
+func retryAfter(err error) time.Duration {
+	var pErr *provider.Error
+	if errors.As(err, &pErr) {
+		return pErr.RetryAfter
+	}
+	return 0
+}
+
 func (w *Writer) fail(parent context.Context, log *slog.Logger, j Job, token, stage string, err error) bool {
 	var pErr *provider.Error
 	var wait time.Duration
+	refund := stage == provider.StageProvider
 	if errors.As(err, &pErr) {
 		stage, wait = pErr.Stage, pErr.RetryAfter
+		refund = refund || wait > 0
 		if pErr.Permanent {
 			w.o.Metrics.errors.WithLabelValues(stage).Inc()
 			log.Debug("issue write error", "err", err)
@@ -235,7 +265,7 @@ func (w *Writer) fail(parent context.Context, log *slog.Logger, j Job, token, st
 	w.o.Metrics.errors.WithLabelValues(stage).Inc()
 	log.Warn("issue write failed; will retry", "stage", stage, "attempt", j.Attempts, "retry_in", retryIn.String())
 	log.Debug("issue write error", "err", err)
-	if ferr := w.o.Store.Failed(w.recordCtx(parent), j.ID, token, stage, retryIn); ferr != nil {
+	if ferr := w.o.Store.Failed(w.recordCtx(parent), j.ID, token, stage, retryIn, refund); ferr != nil {
 		w.recordFailed(log, ferr)
 	}
 	return wait > 0

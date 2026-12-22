@@ -116,11 +116,14 @@ func (m *memStore) Created(_ context.Context, id int64, token, externalID string
 	return true, nil
 }
 
-func (m *memStore) Failed(_ context.Context, id int64, token, stage string, retryIn time.Duration) error {
+func (m *memStore) Failed(_ context.Context, id int64, token, stage string, retryIn time.Duration, refund bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if r := m.fenced(id, token); r != nil {
 		r.token, r.stage, r.next = "", stage, m.clock.Now().Add(retryIn)
+		if refund {
+			r.Attempts--
+		}
 	}
 	return nil
 }
@@ -423,11 +426,87 @@ func TestWriterRetriesUnconfiguredProvider(t *testing.T) {
 	w, m := h.writer(t, nil)
 	h.store.add(provider.Target{Provider: "gitlab", Path: "o/r"}, "A")
 	w.RunOnce(context.Background())
-	if r := h.store.row(1); r.state != "pending" || r.stage != provider.StageProvider {
+	if r := h.store.row(1); r.state != "pending" || r.stage != provider.StageProvider || r.Attempts != 0 {
 		t.Fatalf("row = %+v", r)
 	}
 	if testutil.ToFloat64(m.errors.WithLabelValues(provider.StageProvider)) != 1 {
 		t.Fatal("provider error not counted")
+	}
+}
+
+func TestWriterFailsRowPastMaxAttempts(t *testing.T) {
+	h := newHarness()
+	h.gh.OnCreate(func(int) *providertest.Result {
+		return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 422}}
+	})
+	w, m := h.writer(t, func(o *Options) { o.MaxAttempts = 3 })
+	h.store.add(ghTarget, "A")
+	for range 5 {
+		w.RunOnce(context.Background())
+		h.clock.Advance(retryMax)
+	}
+	if r := h.store.row(1); r.state != "failed" || r.stage != StageAttempts || r.Attempts != 4 {
+		t.Fatalf("row = %+v", r)
+	}
+	if h.gh.Creates() != 3 || testutil.ToFloat64(m.failed.WithLabelValues("github")) != 1 {
+		t.Fatalf("creates=%d failed=%v", h.gh.Creates(), testutil.ToFloat64(m.failed.WithLabelValues("github")))
+	}
+}
+
+// The capped claim still searches, so an issue an earlier attempt created is adopted rather than orphaned.
+func TestWriterAdoptsPastMaxAttempts(t *testing.T) {
+	h := newHarness()
+	h.gh.OnCreate(func(int) *providertest.Result {
+		return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 502}, Created: true}
+	})
+	w, _ := h.writer(t, func(o *Options) { o.MaxAttempts = 1 })
+	h.store.add(ghTarget, "A")
+	w.RunOnce(context.Background())
+	h.clock.Advance(retryMax)
+	w.RunOnce(context.Background())
+	if r := h.store.row(1); r.state != "created" || h.gh.Total() != 1 {
+		t.Fatalf("row = %+v issues=%d", r, h.gh.Total())
+	}
+}
+
+func TestWriterFailsRowPastMaxAttemptsWhenSearchFails(t *testing.T) {
+	h := newHarness()
+	h.gh.OnCreate(func(int) *providertest.Result {
+		return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 502}}
+	})
+	h.gh.OnSearch(func(int) *providertest.Result {
+		return &providertest.Result{Err: &provider.Error{Stage: provider.StageSearch, Status: 500}}
+	})
+	w, _ := h.writer(t, func(o *Options) { o.MaxAttempts = 1 })
+	h.store.add(ghTarget, "A")
+	w.RunOnce(context.Background())
+	h.clock.Advance(retryMax)
+	w.RunOnce(context.Background())
+	if r := h.store.row(1); r.state != "failed" || r.stage != StageAttempts {
+		t.Fatalf("row = %+v", r)
+	}
+}
+
+func TestWriterRateLimitsDoNotCountAsAttempts(t *testing.T) {
+	h := newHarness()
+	h.gh.OnCreate(func(n int) *providertest.Result {
+		if n <= 4 {
+			return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 429, RetryAfter: time.Minute}}
+		}
+		return nil
+	})
+	w, _ := h.writer(t, func(o *Options) { o.MaxAttempts = 1 })
+	h.store.add(ghTarget, "A")
+	for i := range 4 {
+		w.RunOnce(context.Background())
+		if r := h.store.row(1); r.state != "pending" || r.Attempts != 0 {
+			t.Fatalf("after rate limit %d: row = %+v", i+1, r)
+		}
+		h.clock.Advance(retryMax)
+	}
+	w.RunOnce(context.Background())
+	if r := h.store.row(1); r.state != "created" || r.Attempts != 1 || h.gh.Creates() != 5 {
+		t.Fatalf("row = %+v creates=%d", r, h.gh.Creates())
 	}
 }
 

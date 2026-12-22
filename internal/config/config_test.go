@@ -152,6 +152,9 @@ func TestLoadErrors(t *testing.T) {
 		"empty label":             {file: "issue_label: \"\"\n", want: "issue_label"},
 		"removed annotation":      {file: "issue_repo_annotation: x\n", want: "issue_repo_annotation"},
 		"sub-second issues":       {file: "issue_interval: 100ms\n", want: "issue_interval"},
+		"zero max attempts":       {file: "issue_max_attempts: 0\n", want: "issue_max_attempts"},
+		"huge max attempts":       {env: map[string]string{"AUTOSRE_ISSUE_MAX_ATTEMPTS": "1001"}, want: "issue_max_attempts"},
+		"bad max attempts env":    {env: map[string]string{"AUTOSRE_ISSUE_MAX_ATTEMPTS": "ten"}, want: "AUTOSRE_ISSUE_MAX_ATTEMPTS"},
 		"removed opened_resolved": {file: "issue_opened_resolved: true\n", want: "issue_opened_resolved"},
 	}
 	for name, tc := range cases {
@@ -270,19 +273,22 @@ func TestIssueSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cfg.IssueMaxAttempts != 20 {
+		t.Fatalf("default issue_max_attempts = %d", cfg.IssueMaxAttempts)
+	}
 	if cfg.IssuesEnabled() || cfg.APIToken != "" || !reflect.DeepEqual(cfg.AllowedTargets(), []provider.Target{{Provider: "github", Path: "IUCLabs/argocd-apps"}}) {
 		t.Fatalf("defaults: enabled=%v allowed=%v", cfg.IssuesEnabled(), cfg.AllowedTargets())
 	}
 	p := writeFile(t, "github_app_id: \"123\"\ngithub_installation_id: 456\ngithub_private_key_file: /etc/autosre/app.pem\n"+
 		"issue_allowed_repos:\n  github: [IUCLabs/autosre]\n  wiki: [sre/incidents]\nissue_private_repos:\n  github: [IUCLabs/puppet-prod]\n"+
-		"issue_api_labels: [bug, enhancement]\nissue_interval: 1m\n")
+		"issue_api_labels: [bug, enhancement]\nissue_interval: 1m\nissue_max_attempts: 5\n")
 	cfg, err = Load(p, env(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(cfg.AllowedTargets(), []provider.Target{{Provider: "github", Path: "IUCLabs/autosre"}, {Provider: "wiki", Path: "sre/incidents"}}) ||
 		!reflect.DeepEqual(cfg.PrivateTargets(), []provider.Target{{Provider: "github", Path: "IUCLabs/puppet-prod"}}) ||
-		!reflect.DeepEqual(cfg.IssueAPILabels, []string{"bug", "enhancement"}) {
+		!reflect.DeepEqual(cfg.IssueAPILabels, []string{"bug", "enhancement"}) || cfg.IssueMaxAttempts != 5 {
 		t.Fatalf("file targets: %v %v %v", cfg.AllowedTargets(), cfg.PrivateTargets(), cfg.IssueAPILabels)
 	}
 	cfg, err = Load(p, env(map[string]string{
@@ -292,6 +298,7 @@ func TestIssueSettings(t *testing.T) {
 		"AUTOSRE_API_TOKEN":           " 0123456789abcdef-api\n",
 		"AUTOSRE_ISSUE_LABEL":         "alert",
 		"AUTOSRE_GITHUB_TIMEOUT":      "20s",
+		"AUTOSRE_ISSUE_MAX_ATTEMPTS":  " 7 ",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -301,7 +308,7 @@ func TestIssueSettings(t *testing.T) {
 	}
 	if !reflect.DeepEqual(cfg.IssueAllowedRepos, map[string][]string{"github": {"IUCLabs/argocd-apps", "IUCLabs/vmalerts"}, "wiki": {"sre/x"}}) ||
 		!reflect.DeepEqual(cfg.IssuePrivateRepos, map[string][]string{"wiki": {"sre/x"}}) || !reflect.DeepEqual(cfg.IssueAPILabels, []string{"bug", "priority/high"}) ||
-		cfg.IssueLabel != "alert" || cfg.APIToken != "0123456789abcdef-api" {
+		cfg.IssueLabel != "alert" || cfg.APIToken != "0123456789abcdef-api" || cfg.IssueMaxAttempts != 7 {
 		t.Fatalf("env values not applied: %+v", cfg)
 	}
 	cfg, err = Load("", env(map[string]string{"AUTOSRE_GITHUB_APP_ID": "Iv23liAbc", "AUTOSRE_GITHUB_INSTALLATION_ID": "7", "AUTOSRE_GITHUB_PRIVATE_KEY": "\n-----BEGIN RSA PRIVATE KEY-----\n"}))

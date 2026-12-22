@@ -54,10 +54,10 @@ func TestPGStoreFencedWrites(t *testing.T) {
 	if ok, err := s.Created(ctx, 7, "tok", "12"); !ok || err != nil {
 		t.Fatalf("created ok=%v err=%v", ok, err)
 	}
-	if err := s.Failed(ctx, 7, "tok", "create", 90e9); err != nil {
+	if err := s.Failed(ctx, 7, "tok", "create", 90e9, true); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(seen[1], []any{int64(7), "tok", "create", 90.0}) {
+	if !reflect.DeepEqual(seen[1], []any{int64(7), "tok", "create", 90.0, true}) {
 		t.Fatalf("failed args = %v", seen[1])
 	}
 	if ok, err := s.Abandon(ctx, 7, "tok", "create"); !ok || err != nil {

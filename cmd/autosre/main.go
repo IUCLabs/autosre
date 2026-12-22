@@ -188,12 +188,13 @@ func newIssues(cfg config.Config, db issue.Beginner, srv *server.Server, log *sl
 		return nil, err
 	}
 	writer, err := issue.NewWriter(issue.Options{
-		Store:     issue.NewPGStore(db),
-		Providers: reg,
-		Label:     cfg.IssueLabel,
-		Interval:  cfg.IssueInterval,
-		Metrics:   issue.NewMetrics(srv.Registry()),
-		Log:       log,
+		Store:       issue.NewPGStore(db),
+		Providers:   reg,
+		Label:       cfg.IssueLabel,
+		Interval:    cfg.IssueInterval,
+		MaxAttempts: cfg.IssueMaxAttempts,
+		Metrics:     issue.NewMetrics(srv.Registry()),
+		Log:         log,
 	})
 	if err != nil {
 		return nil, err

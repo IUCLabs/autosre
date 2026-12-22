@@ -118,7 +118,7 @@ func (m *memDB) Created(_ context.Context, id int64, token, ext string) (bool, e
 	return true, nil
 }
 
-func (m *memDB) Failed(_ context.Context, id int64, token, _ string, _ time.Duration) error {
+func (m *memDB) Failed(_ context.Context, id int64, token, _ string, _ time.Duration, _ bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if r := m.rows[id-1]; r.token == token {

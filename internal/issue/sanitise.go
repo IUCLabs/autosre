@@ -57,7 +57,7 @@ func Scrub(s string) string {
 		}
 	}
 	for _, loc := range v6RunRE.FindAllStringIndex(t, -1) {
-		if hasV6(t[loc[0]:loc[1]], loc[0] > 0 && isWord(t[loc[0]-1]), loc[1] < len(t) && isWord(t[loc[1]])) {
+		if hasV6(t, loc[0], loc[1]) {
 			return RuleIP
 		}
 	}
@@ -72,11 +72,13 @@ func Scrub(s string) string {
 // maxV6 is the longest IPv6 text with a zone: eight groups or six and an IPv4 tail, plus a short zone.
 const maxV6 = 64
 
-func isWord(b byte) bool { return b == '_' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' }
+// isWord excludes _ because markdown treats it as emphasis, so _dead::beef_ renders as a bare address.
+func isWord(b byte) bool { return b >= 'a' && b <= 'z' || b >= '0' && b <= '9' }
 
-// hasV6 tries every span of run that starts and ends at a separator, so stray colons, dots and zones around an address do not hide it.
-// A span with no digit, such as dead::beef, counts only as a whole word, so std::vector and cafe::bar pass.
-func hasV6(run string, wordBefore, wordAfter bool) bool {
+// hasV6 tries every span of t[start:end] that starts and ends at a separator, so stray colons, dots and zones around an address do not hide it.
+// A span with no digit, such as dead::beef, counts only when no letter or digit touches it, so std::vector and cafe::bar pass.
+func hasV6(t string, start, end int) bool {
+	run := t[start:end]
 	var cuts []int
 	for i := 0; i <= len(run); i++ {
 		if i == 0 || i == len(run) || strings.IndexByte(":.%", run[i]) >= 0 || strings.IndexByte(":.%", run[i-1]) >= 0 {
@@ -92,16 +94,13 @@ func hasV6(run string, wordBefore, wordAfter bool) bool {
 			if strings.Count(ip, ":") < 2 || net.ParseIP(ip) == nil {
 				continue
 			}
-			if strings.ContainsAny(ip, "0123456789") || lettersOnlyV6(ip, i == 0 && wordBefore, j == len(run) && wordAfter) {
+			glued := start+i > 0 && isWord(t[start+i-1]) || start+j < len(t) && isWord(t[start+j])
+			if strings.ContainsAny(ip, "0123456789") || ip != "::" && !glued {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-func lettersOnlyV6(ip string, wordBefore, wordAfter bool) bool {
-	return !wordBefore && !wordAfter && ip[0] != ':' && ip[len(ip)-1] != ':'
 }
 
 // hostLike accepts decimals and versions (1.5, v1.2.3) and abbreviations (e.g, i.e) but nothing ending in a word of two or more letters.

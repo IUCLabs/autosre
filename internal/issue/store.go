@@ -27,7 +27,8 @@ type Store interface {
 	// Claim leases due rows, skipping those whose provider is in exclude because it is rate limited.
 	Claim(ctx context.Context, limit int, lease time.Duration, token string, exclude []string) ([]Job, error)
 	Created(ctx context.Context, id int64, token, externalID string) (bool, error)
-	Failed(ctx context.Context, id int64, token, stage string, retryIn time.Duration) error
+	// Failed schedules a retry; refund hands back the claim's attempt, for a try the provider never weighed, such as a rate limit.
+	Failed(ctx context.Context, id int64, token, stage string, retryIn time.Duration, refund bool) error
 	// Abandon marks a row failed for good, after an error resending cannot fix.
 	Abandon(ctx context.Context, id int64, token, stage string) (bool, error)
 	Pending(ctx context.Context) (int64, error)
@@ -57,7 +58,8 @@ SET state = 'created', external_id = $3, lease_token = NULL, lease_until = NULL,
 WHERE id = $1 AND lease_token = $2 AND state = 'pending'`
 
 const failedSQL = `UPDATE issues
-SET lease_token = NULL, lease_until = NULL, last_error_stage = $3, next_attempt_at = now() + $4::float8 * interval '1 second', updated_at = now()
+SET lease_token = NULL, lease_until = NULL, last_error_stage = $3, next_attempt_at = now() + $4::float8 * interval '1 second',
+    attempts = CASE WHEN $5::bool THEN GREATEST(attempts - 1, 0) ELSE attempts END, updated_at = now()
 WHERE id = $1 AND lease_token = $2 AND state = 'pending'`
 
 const abandonSQL = `UPDATE issues
@@ -115,8 +117,8 @@ func (s *PGStore) Created(ctx context.Context, id int64, token, externalID strin
 	return s.exec(ctx, createdSQL, id, token, externalID)
 }
 
-func (s *PGStore) Failed(ctx context.Context, id int64, token, stage string, retryIn time.Duration) error {
-	_, err := s.exec(ctx, failedSQL, id, token, stage, retryIn.Seconds())
+func (s *PGStore) Failed(ctx context.Context, id int64, token, stage string, retryIn time.Duration, refund bool) error {
+	_, err := s.exec(ctx, failedSQL, id, token, stage, retryIn.Seconds(), refund)
 	return err
 }
 
