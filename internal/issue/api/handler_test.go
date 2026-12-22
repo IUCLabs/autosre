@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -419,6 +420,10 @@ func TestSanitiserFailsClosedOnPublicTargets(t *testing.T) {
 		"jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc",
 		"db[.]internal refused",
 		"<img src=x>",
+		"host:2001:db8::1 refused",
+		"address 2001:db8::1: connection refused",
+		"fixed by owner/repo#12",
+		"see #45",
 	}
 	for _, field := range []string{"title", "problem", "expected", "actual", "reproduce", "acceptance"} {
 		for _, v := range hostile {
@@ -469,6 +474,33 @@ func TestPrivateTargetsTakeEvidenceAndSkipScrub(t *testing.T) {
 				t.Errorf("%s: body lacks %q:\n%s", target, want, body)
 			}
 		}
+	}
+}
+
+func TestRenderedBodyLimit(t *testing.T) {
+	full := func(item string, size int) map[string]any {
+		fill := func(n, size int, r string) []string {
+			out := make([]string, n)
+			for i := range out {
+				out[i] = strings.Repeat(r, size)
+			}
+			return out
+		}
+		return with(bug(), "target", "wiki:sre/incidents", "problem", strings.Repeat("p", MaxText), "expected", strings.Repeat("e", MaxText),
+			"actual", strings.Repeat("a", MaxText), "reproduce", fill(MaxItems, MaxItem, "r"), "acceptance", fill(MaxItems, MaxItem, "c"),
+			"evidence", fill(MaxItems, size, item))
+	}
+	f := newFixture(t)
+	if r := f.post(full("é", MaxEvidence/2)); r.code != http.StatusAccepted {
+		t.Fatalf("multibyte body under the rune limit: %d %s", r.code, r.raw)
+	}
+	if n := utf8.RuneCountInString(f.db.rows[0].Body); n > MaxBody || len(f.db.rows[0].Body) <= MaxBody {
+		t.Fatalf("fixture body is %d runes, %d bytes; want bytes over and runes under %d", n, len(f.db.rows[0].Body), MaxBody)
+	}
+	f = newFixture(t)
+	r := f.post(full("x", MaxEvidence))
+	if r.code != http.StatusBadRequest || !slices.Equal(fieldNames(r), []string{"evidence"}) || len(f.db.rows) != 0 {
+		t.Fatalf("over-long body: %d %v %s", r.code, fieldNames(r), r.raw)
 	}
 }
 

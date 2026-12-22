@@ -372,8 +372,8 @@ func (c *Client) do(ctx context.Context, stage, method, path string, q url.Value
 			wait = backoff
 			backoff *= 2
 		default:
-			// GitHub answers a malformed request the same way every time.
-			permanent := status == http.StatusBadRequest || status == http.StatusUnprocessableEntity
+			// Only a malformed create is answered the same way every time; token and search 4xx, and a spam 422, may clear.
+			permanent := stage == StageCreate && (status == http.StatusBadRequest || errors.Is(err, errValidation))
 			return &APIError{Stage: stage, Status: status, Permanent: permanent, Err: transportErr(status, err)}
 		}
 		if err := c.sleep(ctx, wait); err != nil {
@@ -396,7 +396,22 @@ func (c *Client) dropToken() {
 	c.token = ""
 }
 
-var errStatus = errors.New("unexpected status")
+var (
+	errStatus     = errors.New("unexpected status")
+	errValidation = fmt.Errorf("%w: validation failed", errStatus)
+)
+
+// validationFailed reports whether a 422 body is GitHub's field validation error rather than its spam refusal.
+func validationFailed(body []byte) bool {
+	var v struct {
+		Message string            `json:"message"`
+		Errors  []json.RawMessage `json:"errors"`
+	}
+	if json.Unmarshal(body, &v) != nil || !strings.EqualFold(v.Message, "Validation Failed") || len(v.Errors) == 0 {
+		return false
+	}
+	return !bytes.Contains(bytes.ToLower(body), []byte("spam"))
+}
 
 // once returns the status (0 on transport failure) and, for a rate limit, how long GitHub asks us to wait.
 func (c *Client) once(ctx context.Context, method, target string, payload []byte, bearer string, want int, out any) (int, time.Duration, error) {
@@ -424,6 +439,9 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 	}()
 	if resp.StatusCode != want {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusUnprocessableEntity && validationFailed(snippet) {
+			return resp.StatusCode, 0, errValidation
+		}
 		return resp.StatusCode, c.rateLimitWait(resp, snippet), errStatus
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))

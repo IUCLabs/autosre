@@ -15,6 +15,7 @@ const (
 	RuleHostname = "hostname"
 	RuleToken    = "token"
 	RuleHTML     = "html"
+	RuleIssueRef = "issue_reference"
 )
 
 // lookalikes fold characters that render as a dot or hide inside a word, so obfuscated hosts are still caught.
@@ -38,6 +39,7 @@ var rules = []rule{
 	{RuleToken, regexp.MustCompile(`\bgh[pousr]_[a-z0-9]{16,}|\bgithub_pat_|\beyj[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}\.|\bxox[abprs]-|\bakia[0-9a-z]{16}\b|-----begin [a-z ]*private key|\b[0-9a-f]{32,}\b|[a-z0-9+/_-]{40,}`)},
 	{RuleIP, regexp.MustCompile(`\b\d{1,3}(\.\d{1,3}){3}\b`)},
 	{RuleHTML, regexp.MustCompile(`<[a-z!/?]`)},
+	{RuleIssueRef, regexp.MustCompile(`#\d|\bgh-\d`)},
 }
 
 var (
@@ -55,8 +57,7 @@ func Scrub(s string) string {
 		}
 	}
 	for _, run := range v6RunRE.FindAllString(t, -1) {
-		ip := strings.Trim(strings.SplitN(run, "%", 2)[0], ".")
-		if strings.ContainsAny(ip, "0123456789") && net.ParseIP(ip) != nil {
+		if hasV6(run) {
 			return RuleIP
 		}
 	}
@@ -66,6 +67,31 @@ func Scrub(s string) string {
 		}
 	}
 	return ""
+}
+
+// maxV6 is the longest IPv6 text with a zone: eight groups or six and an IPv4 tail, plus a short zone.
+const maxV6 = 64
+
+// hasV6 tries every span of run that starts and ends at a separator, so stray colons, dots and zones around an address do not hide it.
+func hasV6(run string) bool {
+	var cuts []int
+	for i := 0; i <= len(run); i++ {
+		if i == 0 || i == len(run) || strings.IndexByte(":.%", run[i]) >= 0 || strings.IndexByte(":.%", run[i-1]) >= 0 {
+			cuts = append(cuts, i)
+		}
+	}
+	for a, i := range cuts {
+		for _, j := range cuts[a+1:] {
+			if j-i > maxV6 {
+				break
+			}
+			ip, _, _ := strings.Cut(run[i:j], "%")
+			if strings.Count(ip, ":") >= 2 && strings.ContainsAny(ip, "0123456789") && net.ParseIP(ip) != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // hostLike accepts decimals and versions (1.5, v1.2.3) and abbreviations (e.g, i.e) but nothing ending in a word of two or more letters.

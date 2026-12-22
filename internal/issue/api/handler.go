@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -232,6 +233,14 @@ func (h *Handler) submit(w http.ResponseWriter, r *http.Request, req Request) {
 		return
 	}
 	title, body := req.render(ref)
+	if utf8.RuneCountInString(body) > MaxBody {
+		field := "body"
+		if len(req.Evidence) > 0 {
+			field = "evidence"
+		}
+		h.reject(w, http.StatusBadRequest, OutcomeInvalid, "invalid request", []FieldError{{Field: field, Message: fmt.Sprintf("makes the rendered issue body longer than %d characters", MaxBody)}})
+		return
+	}
 	st, out, err := h.o.Store.Submit(r.Context(), Submission{
 		Key: req.IdempotencyKey, Hash: hex.EncodeToString(sum[:]), Ref: ref, Target: req.Target.Target,
 		Title: title, Body: body, Labels: req.Labels, IncidentRef: req.IncidentRef,

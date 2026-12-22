@@ -59,6 +59,18 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 
 Durations need a unit (`30s`); bare numbers and sub-second values are rejected.
 
+### Upgrading from the alert issue writer
+
+Issues are now filed only through the [Issue API](#issue-api), and these keys were removed. Because unknown keys are an error, a config file that still sets one stops autosre at startup; delete them (their `AUTOSRE_*` env vars are ignored).
+
+| Removed key | Replacement |
+| --- | --- |
+| `issue_default_repo` | none; every API request names its `target`, and there is no fallback. List that repo in `issue_allowed_repos`. |
+| `issue_repo_annotation` | the request's `target` field |
+| `issue_summary_annotation` | the request's `title`, `problem`/`need` and other typed fields |
+| `issue_opened_resolved` | none; alerts no longer open issues, so a caller decides per incident |
+| `issue_allowed_repos` as a list (`[IUCLabs/argocd-apps]`) | a map keyed by provider: `{github: [IUCLabs/argocd-apps]}`. The env form is unchanged apart from accepting `provider:path`. |
+
 The database comes from the environment only, via [golib `pg.DSNFromEnv`](https://github.com/IUCLabs/golib#pg) with prefix `AUTOSRE_`: `AUTOSRE_DATABASE_URL`, else `AUTOSRE_DBHOST`, `AUTOSRE_DBPORT`, `AUTOSRE_DBUSER`, `AUTOSRE_DBPASS`, `AUTOSRE_DBNAME`, `AUTOSRE_DBSSL`, falling back to the libpq `PG*` variables.
 
 ## Alert inbox
@@ -124,7 +136,9 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 | `incident_ref` | optional | `inc-<16 hex>` or `iss-<16 hex>` of an existing incident or issue |
 | `evidence` | optional, private targets only | 1 to 20 items of up to 2000 characters, multi-line; each is rendered in its own fenced block so markup and mentions stay inert |
 
-No field may hold control or invisible format characters, an HTML comment (`<!--`, `-->`) or the marker prefix, so a caller cannot forge another issue's marker. A target is private when it is listed in `issue_private_repos` or its provider is private as a whole. For other targets, the title and every `problem`, `expected`, `actual`, `need`, `reproduce`, `proposal` and `acceptance` value must pass the scrub, which fails closed on URLs (including `www.` and `hxxp`), email addresses, `@` mentions, IPv4 and IPv6 addresses, dotted names ending in a word (hostnames and FQDNs, and so file names such as `main.go` too; decimals, versions and `e.g.` pass), token-like strings (`ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`, `github_pat_`, JWTs, AWS and Slack keys, PEM private keys, 32+ hex or 40+ base64 characters) and HTML tags. It folds zero-width characters, full-width `@ : / .` and defanged dots (`[.]`, `(dot)`) first.
+The rendered body may be at most 65536 characters, GitHub's issue body limit. A request whose fields fit but whose body does not is a 400 naming `evidence` (or `body` when there is none).
+
+No field may hold control or invisible format characters, an HTML comment (`<!--`, `-->`) or the marker prefix, so a caller cannot forge another issue's marker. A target is private when it is listed in `issue_private_repos` or its provider is private as a whole. For other targets, the title and every `problem`, `expected`, `actual`, `need`, `reproduce`, `proposal` and `acceptance` value must pass the scrub, which fails closed on URLs (including `www.` and `hxxp`), email addresses, `@` mentions, IPv4 and IPv6 addresses (also with a stray `:` or zone beside them, as in `host:2001:db8::1`), issue and pull request references that GitHub would autolink (`#45`, `owner/repo#12`, `GH-7`), dotted names ending in a word (hostnames and FQDNs, and so file names such as `main.go` too; decimals, versions and `e.g.` pass), token-like strings (`ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`, `github_pat_`, JWTs, AWS and Slack keys, PEM private keys, 32+ hex or 40+ base64 characters) and HTML tags. It folds zero-width characters, full-width `@ : / .` and defanged dots (`[.]`, `(dot)`) first.
 
 | Response | When |
 | --- | --- |
@@ -170,7 +184,7 @@ With at least one provider configured (today: `github_app_id`), every replica ru
 
 - **One writer path.** A writer claims one row at a time with `FOR UPDATE SKIP LOCKED` and a 5 minute lease (its provider calls are bounded to 2 minutes), and every later write is fenced by the lease token, so two replicas never work on one row. Each row carries its `provider`, `target` and, once written, `external_id`.
 - **Crash recovery.** Every attempt after the first asks the provider for an issue created since the first attempt whose body holds the row's hidden marker `<!-- sre-incident:<ref> -->`, and adopts it instead of creating another. This covers a process dying between the create and the database write, and a create answered with a 5xx or a timeout, which is never retried blindly. GitHub lists the repo's issues newest first (all states, at most 10 pages, failing closed past that) because the search index lags new issues.
-- **Retries.** A failed row backs off from 30s, doubling up to 1h. An error the provider marks permanent (GitHub: 400 or 422, or an invalid repo) ends the row in `failed`. A row whose provider is no longer configured is retried, so restoring the provider recovers it. A rate limit (GitHub: 429, or 403 with `Retry-After`, `x-ratelimit-remaining: 0` or a secondary-limit message) waits as the provider asks: inline up to 30s, otherwise as the row's next attempt. Until it lifts the provider sends nothing, and the writer claims none of that provider's rows while other providers carry on. GitHub creates go out at least 1s apart; token and list calls retry 5xx inline. Response bodies are never logged.
+- **Retries.** A failed row backs off from 30s, doubling up to 1h. An error the provider marks permanent ends the row in `failed`. For GitHub that is an invalid repo, or a create answered 400, or 422 with a field validation body (`Validation Failed` with an `errors` list); a create 422 that may be its spam refusal, and every token or list 4xx, back off and retry. A row whose provider is no longer configured is retried, so restoring the provider recovers it. A rate limit (GitHub: 429, or 403 with `Retry-After`, `x-ratelimit-remaining: 0` or a secondary-limit message) waits as the provider asks: inline up to 30s, otherwise as the row's next attempt. Until it lifts the provider sends nothing, and the writer claims none of that provider's rows while other providers carry on. GitHub creates go out at least 1s apart; token and list calls retry 5xx inline. Response bodies are never logged.
 - **Labels.** Providers with labels get `issue_label` plus the request's labels.
 - Storm limits (2.5) and leader election (2.6) are not here yet; every replica runs the writer, which the lease makes safe.
 
@@ -182,7 +196,7 @@ With at least one provider configured (today: `github_app_id`), every replica ru
 | `autosre_issues_errors_total` | `stage` (`claim`, `token`, `search`, `create`, `record`, `provider`) |
 | `autosre_issues_pending` | - (gauge, read from the database after each pass) |
 
-Migration `0005` converted the `issues` table from one row per incident to this shape. Rows already created keep their GitHub number as `external_id`, alert rows still pending are marked `failed` with stage `retired`, and each incident gets its existing `inc-` ref. The old `repo`, `number`, `fired` and `skip_reason` columns remain as history and are no longer written.
+Migration `0005` converted the `issues` table from one row per incident to this shape. Rows already created keep their GitHub number as `external_id`, alert rows still pending are marked `failed` with stage `retired`, each incident gets its existing `inc-` ref, incidents that never had an issue get a fresh `inc-<16 hex>`, and `incidents.ref` becomes `NOT NULL`. Every statement is guarded, so re-running `0005` is a no-op. The old `repo`, `number`, `fired` and `skip_reason` columns remain as history and are no longer written.
 
 ### Adding a provider
 

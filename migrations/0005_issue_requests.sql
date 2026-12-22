@@ -1,7 +1,17 @@
 -- Issues become provider-neutral and API-only: each row has its own id, a provider-qualified target and an external id.
 ALTER TABLE issues ADD COLUMN IF NOT EXISTS id BIGINT GENERATED ALWAYS AS IDENTITY;
-ALTER TABLE issues DROP CONSTRAINT IF EXISTS issues_pkey;
-ALTER TABLE issues ADD CONSTRAINT issues_pkey PRIMARY KEY (id);
+-- Guarded so a re-run, when issue_requests already references issues_pkey, leaves the key alone.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint c
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+        WHERE c.conrelid = 'issues'::regclass AND c.conname = 'issues_pkey' AND a.attname = 'incident_id'
+    ) THEN
+        ALTER TABLE issues DROP CONSTRAINT issues_pkey;
+        ALTER TABLE issues ADD CONSTRAINT issues_pkey PRIMARY KEY (id);
+    END IF;
+END $$;
 ALTER TABLE issues ALTER COLUMN incident_id DROP NOT NULL;
 ALTER TABLE issues ALTER COLUMN fired DROP NOT NULL;
 ALTER TABLE issues ADD COLUMN IF NOT EXISTS provider TEXT;
@@ -41,3 +51,6 @@ CREATE TABLE IF NOT EXISTS issue_requests (
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS ref TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS incidents_ref_idx ON incidents (ref);
 UPDATE incidents i SET ref = s.ref FROM issues s WHERE s.incident_id = i.id AND i.ref IS NULL;
+-- Incidents that never had an issue get a fresh ref in the inc-<16 hex> form the incident store mints.
+UPDATE incidents SET ref = 'inc-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 16) WHERE ref IS NULL;
+ALTER TABLE incidents ALTER COLUMN ref SET NOT NULL;

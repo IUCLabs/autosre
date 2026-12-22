@@ -92,9 +92,23 @@ func TestStoreSQLIsFencedAndMatchesMigration(t *testing.T) {
 	for _, want := range []string{"ADD COLUMN IF NOT EXISTS id BIGINT GENERATED ALWAYS AS IDENTITY", "PRIMARY KEY (id)", "ADD COLUMN IF NOT EXISTS provider TEXT",
 		"ADD COLUMN IF NOT EXISTS target TEXT", "ADD COLUMN IF NOT EXISTS external_id TEXT", "ALTER COLUMN fired DROP NOT NULL",
 		"'pending', 'created', 'skipped', 'failed'", "idempotency_key TEXT PRIMARY KEY", "issue_id        BIGINT NOT NULL UNIQUE REFERENCES issues (id)",
-		"SET provider = 'github', target = repo", "SET external_id = number::text"} {
+		"SET provider = 'github', target = repo", "SET external_id = number::text",
+		"c.conname = 'issues_pkey' AND a.attname = 'incident_id'", "ALTER TABLE issues DROP CONSTRAINT issues_pkey;",
+		"SET ref = 'inc-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 16) WHERE ref IS NULL", "ALTER TABLE incidents ALTER COLUMN ref SET NOT NULL"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("0005 lacks %q", want)
+		}
+	}
+	if strings.Contains(body, "DROP CONSTRAINT IF EXISTS issues_pkey") {
+		t.Error("0005 drops issues_pkey unguarded; a re-run fails once issue_requests references it")
+	}
+	if strings.Index(body, "gen_random_uuid") < strings.Index(body, "FROM issues s WHERE s.incident_id = i.id") ||
+		strings.Index(body, "ALTER COLUMN ref SET NOT NULL") < strings.Index(body, "gen_random_uuid") {
+		t.Error("0005 must keep issue refs, then mint the rest, then set NOT NULL")
+	}
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "ALTER TABLE") && strings.Contains(line, " ADD COLUMN ") && !strings.Contains(line, "IF NOT EXISTS") {
+			t.Errorf("0005: %q is not re-runnable", line)
 		}
 	}
 }

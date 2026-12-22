@@ -19,13 +19,15 @@ import (
 
 // Limits on request fields.
 const (
-	MaxTitle       = 120
-	MaxText        = 4000
-	MaxItems       = 20
-	MaxItem        = 500
-	MaxEvidence    = 2000
-	MaxLabels      = 5
-	MaxKey         = 128
+	MaxTitle    = 120
+	MaxText     = 4000
+	MaxItems    = 20
+	MaxItem     = 500
+	MaxEvidence = 2000
+	MaxLabels   = 5
+	MaxKey      = 128
+	// MaxBody is GitHub's issue body cap; a longer body would be refused after the request was accepted.
+	MaxBody        = 65536
 	KindBug        = "bug"
 	KindFeat       = "feat"
 	maxRequestBody = 256 << 10
@@ -299,7 +301,12 @@ func (r *Request) scrubbed() []FieldError {
 	var e errs
 	check := func(field, v string) {
 		if rule := issue.Scrub(v); rule != "" {
-			e.add(field, "looks like it contains a %s; public targets take no hosts, addresses, links, mentions or secrets", strings.ReplaceAll(rule, "_", " "))
+			name := strings.ReplaceAll(rule, "_", " ")
+			article := "a"
+			if strings.ContainsRune("aeiou", rune(name[0])) {
+				article = "an"
+			}
+			e.add(field, "looks like it contains %s %s; public targets take no hosts, addresses, links, mentions, issue references or secrets", article, name)
 		}
 	}
 	check("title", r.Title)

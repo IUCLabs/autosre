@@ -391,13 +391,43 @@ func TestClientIsAProvider(t *testing.T) {
 }
 
 func TestClientMarksMalformedRequestsPermanent(t *testing.T) {
-	for status, permanent := range map[int]bool{422: true, 400: true, 404: false, 403: false} {
+	const validation = `{"message":"Validation Failed","errors":[{"resource":"Issue","code":"invalid","field":"labels"}]}`
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		permanent bool
+	}{
+		{"bad request", 400, "{}", true},
+		{"validation", 422, validation, true},
+		{"spam", 422, `{"message":"Validation Failed","errors":[{"code":"custom","message":"endpoint has been spammed"}]}`, false},
+		{"bare 422", 422, "{}", false},
+		{"422 no errors", 422, `{"message":"Validation Failed"}`, false},
+		{"truncated 422", 422, validation[:40], false},
+		{"not found", 404, "{}", false},
+		{"forbidden", 403, "{}", false},
+	} {
 		gh := newFakeGitHub(t, newClock())
-		gh.createHook = func(int) *fakeResponse { return &fakeResponse{status: status, body: "{}"} }
+		gh.createHook = func(int) *fakeResponse { return &fakeResponse{status: tc.status, body: tc.body} }
 		_, err := gh.client(t, nil).Create(context.Background(), "o/r", provider.Issue{Title: "t"})
 		var apiErr *APIError
-		if !errors.As(err, &apiErr) || apiErr.Permanent != permanent {
-			t.Errorf("status %d: err=%v", status, err)
+		if !errors.As(err, &apiErr) || apiErr.Permanent != tc.permanent || apiErr.Stage != StageCreate {
+			t.Errorf("%s: err=%v", tc.name, err)
+		}
+	}
+	for _, status := range []int{400, 422} {
+		gh := newFakeGitHub(t, newClock())
+		gh.tokenHook = func(int) *fakeResponse { return &fakeResponse{status: status, body: validation} }
+		_, err := gh.client(t, nil).Create(context.Background(), "o/r", provider.Issue{Title: "t"})
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.Permanent || apiErr.Stage != StageToken {
+			t.Errorf("token %d: err=%v", status, err)
+		}
+		gh = newFakeGitHub(t, newClock())
+		gh.listHook = func(int) *fakeResponse { return &fakeResponse{status: status, body: validation} }
+		_, _, err = gh.client(t, nil).FindByMarker(context.Background(), "o/r", testRef, newClock().Now())
+		if !errors.As(err, &apiErr) || apiErr.Permanent || apiErr.Stage != StageSearch {
+			t.Errorf("search %d: err=%v", status, err)
 		}
 	}
 	_, err := newFakeGitHub(t, newClock()).client(t, nil).Create(context.Background(), "../x", provider.Issue{Title: "t"})
