@@ -44,7 +44,8 @@ type Options struct {
 
 // Writer turns pending issue rows into provider issues; any number of replicas may run one.
 type Writer struct {
-	o Options
+	o           Options
+	workTimeout time.Duration
 }
 
 // NewWriter builds a Writer; it does nothing until Run.
@@ -64,7 +65,7 @@ func NewWriter(o Options) (*Writer, error) {
 	if o.Log == nil {
 		o.Log = slog.Default()
 	}
-	return &Writer{o: o}, nil
+	return &Writer{o: o, workTimeout: workTimeout}, nil
 }
 
 // Run writes immediately and then every interval until ctx is cancelled.
@@ -143,7 +144,7 @@ func leaseToken() (string, error) {
 
 // handle creates one row's issue, adopting an earlier attempt's issue when its marker is found; it reports whether the provider rate limited it.
 func (w *Writer) handle(parent context.Context, j Job, token string) bool {
-	ctx, cancel := context.WithTimeout(parent, workTimeout)
+	ctx, cancel := context.WithTimeout(parent, w.workTimeout)
 	defer cancel()
 	log := w.o.Log.With("issue_id", j.ID, "ref", j.Ref, "provider", j.Target.Provider)
 
@@ -161,7 +162,10 @@ func (w *Writer) handle(parent context.Context, j Job, token string) bool {
 	if j.Attempts > 1 {
 		id, found, err := p.FindByMarker(ctx, j.Target.Path, j.Ref, j.FirstAttemptAt.Add(-searchSkew))
 		if err != nil {
-			if w.exhausted(j) && retryAfter(err) == 0 {
+			// A search cut short by shutdown or the work timeout never ran, so it must not cost the row its last chance.
+			if w.exhausted(j) && retryAfter(err) == 0 && parent.Err() == nil && ctx.Err() == nil {
+				w.o.Metrics.errors.WithLabelValues(provider.StageSearch).Inc()
+				log.Debug("issue search error", "err", err)
 				w.abandon(parent, log, j, token, StageAttempts)
 				return false
 			}
@@ -262,6 +266,10 @@ func (w *Writer) fail(parent context.Context, log *slog.Logger, j Job, token, st
 		}
 	}
 	retryIn := max(Backoff(j.Attempts), wait)
+	if stage == provider.StageProvider {
+		// The refund keeps attempts flat, so Backoff would stay at retryBase; a missing provider only returns on a redeploy.
+		retryIn = retryMax
+	}
 	w.o.Metrics.errors.WithLabelValues(stage).Inc()
 	log.Warn("issue write failed; will retry", "stage", stage, "attempt", j.Attempts, "retry_in", retryIn.String())
 	log.Debug("issue write error", "err", err)

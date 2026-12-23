@@ -434,6 +434,28 @@ func TestWriterRetriesUnconfiguredProvider(t *testing.T) {
 	}
 }
 
+func TestWriterBacksOffUnconfiguredProvider(t *testing.T) {
+	h := newHarness()
+	w, m := h.writer(t, nil)
+	h.store.add(provider.Target{Provider: "gitlab", Path: "o/r"}, "A")
+	for i := range 3 {
+		if n := w.RunOnce(context.Background()); n != 1 {
+			t.Fatalf("pass %d handled %d rows", i, n)
+		}
+		if r := h.store.row(1); r.next.Sub(h.clock.Now()) != retryMax || r.Attempts != 0 {
+			t.Fatalf("pass %d: retry in %s attempts=%d, want %s", i, r.next.Sub(h.clock.Now()), r.Attempts, retryMax)
+		}
+		h.clock.Advance(retryMax / 2)
+		if n := w.RunOnce(context.Background()); n != 0 {
+			t.Fatalf("pass %d: row retried before retryMax", i)
+		}
+		h.clock.Advance(retryMax / 2)
+	}
+	if testutil.ToFloat64(m.errors.WithLabelValues(provider.StageProvider)) != 3 {
+		t.Fatal("provider errors not counted once per retry")
+	}
+}
+
 func TestWriterFailsRowPastMaxAttempts(t *testing.T) {
 	h := newHarness()
 	h.gh.OnCreate(func(int) *providertest.Result {
@@ -477,13 +499,58 @@ func TestWriterFailsRowPastMaxAttemptsWhenSearchFails(t *testing.T) {
 	h.gh.OnSearch(func(int) *providertest.Result {
 		return &providertest.Result{Err: &provider.Error{Stage: provider.StageSearch, Status: 500}}
 	})
-	w, _ := h.writer(t, func(o *Options) { o.MaxAttempts = 1 })
+	w, m := h.writer(t, func(o *Options) { o.MaxAttempts = 1 })
 	h.store.add(ghTarget, "A")
 	w.RunOnce(context.Background())
 	h.clock.Advance(retryMax)
 	w.RunOnce(context.Background())
 	if r := h.store.row(1); r.state != "failed" || r.stage != StageAttempts {
 		t.Fatalf("row = %+v", r)
+	}
+	if testutil.ToFloat64(m.errors.WithLabelValues(provider.StageSearch)) != 1 {
+		t.Fatal("search error not counted")
+	}
+}
+
+// A capped claim whose search is cut short never really searched, so the row is retried rather than failed.
+func TestWriterKeepsCappedRowWhenSearchInterrupted(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err     error
+		timeout time.Duration
+		cancel  bool
+	}{
+		"cancelled": {err: context.Canceled, timeout: workTimeout, cancel: true},
+		"timed out": {err: context.DeadlineExceeded, timeout: time.Nanosecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness()
+			h.gh.OnCreate(func(int) *providertest.Result {
+				return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 502}}
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			h.gh.OnSearch(func(int) *providertest.Result {
+				if tc.cancel {
+					cancel()
+				}
+				return &providertest.Result{Err: tc.err}
+			})
+			w, m := h.writer(t, func(o *Options) { o.MaxAttempts = 1 })
+			h.store.add(ghTarget, "A")
+			w.RunOnce(ctx)
+			h.clock.Advance(retryMax)
+			w.workTimeout = tc.timeout
+			w.RunOnce(ctx)
+			if h.gh.Searches() != 1 {
+				t.Fatalf("searches = %d, want 1", h.gh.Searches())
+			}
+			if r := h.store.row(1); r.state != "pending" || r.stage != provider.StageSearch || r.token != "" {
+				t.Fatalf("row = %+v", r)
+			}
+			if testutil.ToFloat64(m.failed.WithLabelValues("github")) != 0 {
+				t.Fatal("an interrupted search failed the row")
+			}
+		})
 	}
 }
 
