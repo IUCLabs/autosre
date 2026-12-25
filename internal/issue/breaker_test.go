@@ -144,3 +144,32 @@ func TestNewWriterBreakerDefaults(t *testing.T) {
 		t.Fatal("circuit state not exported for every provider")
 	}
 }
+
+// A host whose search works but whose create fails must still trip: a found-nothing search is not a row's success.
+func TestWriterCircuitTripsWhenOnlyCreateFails(t *testing.T) {
+	h := newHarness()
+	var down atomic.Bool
+	down.Store(true)
+	h.gh.OnCreate(failWhile(&down))
+	w, m := h.writer(t, func(o *Options) { o.BreakerFailures = 3; o.BreakerCooldown = 5 * time.Minute })
+	for range 6 {
+		r := h.store.add(ghTarget, "t")
+		r.Attempts, r.FirstAttemptAt = 1, h.clock.Now()
+	}
+	state := func() float64 { return testutil.ToFloat64(m.breakerState.WithLabelValues("github")) }
+	trips := func() float64 { return testutil.ToFloat64(m.breakerTrips.WithLabelValues("github")) }
+
+	w.RunOnce(context.Background())
+	if h.gh.Searches() != 3 || h.gh.Creates() != 3 || state() != circuitOpen || trips() != 1 {
+		t.Fatalf("searches %d creates %d state %v trips %v; want the circuit open after 3 failed creates", h.gh.Searches(), h.gh.Creates(), state(), trips())
+	}
+
+	h.clock.Advance(5 * time.Minute)
+	w.RunOnce(context.Background())
+	if h.gh.Searches() != 4 || h.gh.Creates() != 4 {
+		t.Fatalf("searches %d creates %d; want one half-open probe", h.gh.Searches(), h.gh.Creates())
+	}
+	if state() != circuitOpen || trips() != 2 {
+		t.Fatalf("probe with search ok and create failing: state %v trips %v, want reopened", state(), trips())
+	}
+}

@@ -79,7 +79,7 @@ type stormStore interface {
 	tryLock(ctx context.Context) (bool, error)
 	endExpired(ctx context.Context, now time.Time) ([]string, error)
 	active(ctx context.Context, rule string) ([]storm, error)
-	// countCreated counts incidents created in the window before now; Postgres uses its own clock, which stamped created_at.
+	// countCreated counts incidents created in the window before now, on the same replica clock the holds use.
 	countCreated(ctx context.Context, rule string, now time.Time, window time.Duration) (global, perRule int, err error)
 	open(ctx context.Context, scope, rule string, now, hold, calm time.Time) (int64, bool, error)
 	extend(ctx context.Context, id int64, hold, calm time.Time) error
@@ -177,14 +177,15 @@ const endStormsSQL = `UPDATE storms SET ended_at = calm_until WHERE ended_at IS 
 const activeStormsSQL = `SELECT id, scope, hold_until FROM storms
 WHERE ended_at IS NULL AND ((scope = 'global' AND rule = '') OR (scope = 'rule' AND rule = $1))`
 
-// countCreatedSQL compares created_at with the same clock that set it; now() is the transaction start, so this batch's
-// own inserts always count and one batch cannot overshoot a limit.
+// countCreatedSQL measures the window from the replica's now, the clock holds and calm windows use; created_at is
+// Postgres's transaction start, so this batch's own inserts count unless the clocks differ by a whole window.
 const countCreatedSQL = `SELECT count(*), count(*) FILTER (WHERE coalesce(labels ->> 'alertname', '') = $2)
-FROM incidents WHERE created_at > now() - make_interval(secs => $1)`
+FROM incidents WHERE created_at > $3::timestamptz - make_interval(secs => $1)`
 
-// openStormSQL makes the storm the notice only when no other storm is active.
+// openStormSQL makes the storm the notice only when no other storm is holding; one in its calm window does not count.
 const openStormSQL = `INSERT INTO storms (scope, rule, notice, started_at, hold_until, calm_until)
-SELECT $1::text, $2::text, NOT EXISTS (SELECT 1 FROM storms WHERE ended_at IS NULL), $3::timestamptz, $4::timestamptz, $5::timestamptz
+SELECT $1::text, $2::text, NOT EXISTS (SELECT 1 FROM storms WHERE ended_at IS NULL AND hold_until > $3::timestamptz),
+    $3::timestamptz, $4::timestamptz, $5::timestamptz
 RETURNING id, notice`
 
 const extendStormSQL = `UPDATE storms SET hold_until = $2, calm_until = $3, trips = trips + 1 WHERE id = $1 AND ended_at IS NULL`
@@ -241,9 +242,9 @@ func (s pgStorms) active(ctx context.Context, rule string) ([]storm, error) {
 	return out, rows.Err()
 }
 
-func (s pgStorms) countCreated(ctx context.Context, rule string, _ time.Time, window time.Duration) (int, int, error) {
+func (s pgStorms) countCreated(ctx context.Context, rule string, now time.Time, window time.Duration) (int, int, error) {
 	var g, r int
-	err := s.tx.QueryRow(ctx, countCreatedSQL, window.Seconds(), rule).Scan(&g, &r)
+	err := s.tx.QueryRow(ctx, countCreatedSQL, window.Seconds(), rule, now.UTC()).Scan(&g, &r)
 	return g, r, err
 }
 

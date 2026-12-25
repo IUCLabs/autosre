@@ -3,6 +3,7 @@ package incident
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,12 +38,8 @@ func TestIntegrationStormLimits(t *testing.T) {
 		}
 		clock := start.Add(time.Minute)
 		p, m := stormProcessor(t, db, &clock)
-		step := 11 * time.Minute
-		// Windows are counted on the database clock and holds on the processor's, so both move on together.
-		advance := func() {
-			clock = clock.Add(step)
-			exec(t, db, `UPDATE incidents SET created_at = created_at - make_interval(secs => $1)`, step.Seconds())
-		}
+		// Windows and holds both run on the processor's clock, so moving it on is enough.
+		advance := func() { clock = clock.Add(11 * time.Minute) }
 
 		var perPass []int
 		for range 4 {
@@ -103,6 +100,53 @@ func TestIntegrationStormLimits(t *testing.T) {
 		p.refreshStorms(ctx)
 		if testutil.ToFloat64(m.storm.holding.WithLabelValues(ScopeRule)) != 1 || testutil.ToFloat64(m.storm.held) != 3 {
 			t.Fatal("storm gauges not read from the tables")
+		}
+	})
+
+	t.Run("two replicas racing over fifty alerts stay within the limit with one notice", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		start := time.Now().UTC().Truncate(time.Second)
+		for i := range 50 {
+			exec(t, db, inboxInsertSQL, fmt.Sprintf("fp%02d", i), start, fmt.Sprintf("R%d", i%25))
+		}
+		clock := start.Add(time.Minute)
+		var replicas []*Processor
+		for range 2 {
+			p, _ := stormProcessor(t, db, &clock)
+			p.batch = 25
+			replicas = append(replicas, p)
+		}
+		check := func() {
+			t.Helper()
+			incidents := scalar[int](t, db, `SELECT count(*) FROM incidents`)
+			pending := scalar[int](t, db, `SELECT count(*) FROM inbox WHERE processed_at IS NULL`)
+			if incidents > 20 || incidents+pending != 50 {
+				t.Fatalf("incidents %d (limit 20) + pending %d != 50", incidents, pending)
+			}
+		}
+		var wg sync.WaitGroup
+		errs := make([]error, len(replicas))
+		for i, p := range replicas {
+			wg.Go(func() { _, errs[i] = p.ProcessOnce(ctx) })
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		check()
+		// Rows left by a busy storm lock are taken by the next passes, still inside the window.
+		for range 2 {
+			for _, p := range replicas {
+				if _, err := p.ProcessOnce(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		check()
+		if n := scalar[int](t, db, `SELECT count(*) FROM storms WHERE notice`); n != 1 {
+			t.Fatalf("notice storms = %d, want 1", n)
 		}
 	})
 

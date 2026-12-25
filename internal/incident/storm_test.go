@@ -94,7 +94,7 @@ func (m *memStorms) countCreated(_ context.Context, rule string, now time.Time, 
 func (m *memStorms) open(_ context.Context, scope, rule string, now, hold, calm time.Time) (int64, bool, error) {
 	notice := true
 	for _, s := range m.storms {
-		if !s.ended {
+		if !s.ended && s.HoldUntil.After(now) {
 			notice = false
 		}
 		if !s.ended && s.Scope == scope && s.rule == rule {
@@ -247,6 +247,30 @@ func TestStormGateGlobalAndRuleGiveOneNotice(t *testing.T) {
 	// Any rule is now held by the global storm.
 	if a, _ := testLimits.admit(context.Background(), s, "Z", t0, tally); !a.held || a.stormID != 1 {
 		t.Fatalf("Z = %+v", a)
+	}
+}
+
+// A storm in its calm window is not holding anything, so a global trip still gives a notice.
+func TestStormGateNoticesPastACalmStorm(t *testing.T) {
+	ctx := context.Background()
+	s := &memStorms{}
+	tally := &stormTally{}
+	for range 5 {
+		s.created = append(s.created, created{rule: "A", at: t0})
+	}
+	if a, _ := testLimits.admit(ctx, s, "A", t0, tally); !a.held || !s.storms[0].notice {
+		t.Fatalf("rule storm: %+v %+v", a, s.storms)
+	}
+	clock := t0.Add(testLimits.Window + time.Minute)
+	for i := range 20 {
+		s.created = append(s.created, created{rule: fmt.Sprintf("R%d", i), at: clock})
+	}
+	a, err := testLimits.admit(ctx, s, "Z", clock, tally)
+	if err != nil || !a.held || len(s.storms) != 2 || s.storms[0].ended {
+		t.Fatalf("global trip: %+v %v %+v", a, err, s.storms)
+	}
+	if s.storms[1].Scope != ScopeGlobal || !s.storms[1].notice || s.notices() != 2 {
+		t.Fatalf("global storm during another's calm window gave no notice: %+v", s.storms[1])
 	}
 }
 
@@ -413,6 +437,7 @@ func TestProcessOnceStormBusyLeavesRowsPending(t *testing.T) {
 func TestProcessOnceStormHoldsAndReportsAfterCommit(t *testing.T) {
 	var deferArgs []any
 	var claimArgs []any
+	var countArgs []any
 	db := &pgfake.DB{Handler: func(sql string, args []any) ([][]any, error) {
 		switch sql {
 		case claimSQL:
@@ -421,6 +446,7 @@ func TestProcessOnceStormHoldsAndReportsAfterCommit(t *testing.T) {
 		case stormLockSQL:
 			return [][]any{{true}}, nil
 		case countCreatedSQL:
+			countArgs = args
 			return [][]any{{20, 1}}, nil
 		case openStormSQL:
 			return [][]any{{int64(3), true}}, nil
@@ -438,6 +464,9 @@ func TestProcessOnceStormHoldsAndReportsAfterCommit(t *testing.T) {
 	}
 	if !reflect.DeepEqual(claimArgs, []any{10, now}) {
 		t.Fatalf("claim args = %v", claimArgs)
+	}
+	if len(countArgs) != 3 || countArgs[2] != now.UTC() {
+		t.Fatalf("count args = %v; want the window measured from the replica's now", countArgs)
 	}
 	want := []string{"begin", claimSQL, "savepoint", lockSQL, latestSQL, stormLockSQL, endStormsSQL, activeStormsSQL, countCreatedSQL, openStormSQL, deferSQL, "release", "commit"}
 	if got := db.Log(); !reflect.DeepEqual(got, want) {

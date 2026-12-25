@@ -177,8 +177,8 @@ func (w *Writer) handle(parent context.Context, j Job, token string) bool {
 	// Any earlier attempt may have created the issue and died before recording it.
 	if j.Attempts > 1 {
 		id, found, err := p.FindByMarker(ctx, j.Target.Path, j.Ref, j.FirstAttemptAt.Add(-searchSkew))
-		w.observe(parent, p.Name(), err)
 		if err != nil {
+			w.observe(parent, p.Name(), err)
 			// A search cut short by shutdown or the work timeout never ran, so it must not cost the row its last chance.
 			if w.exhausted(j) && retryAfter(err) == 0 && parent.Err() == nil && ctx.Err() == nil {
 				w.o.Metrics.errors.WithLabelValues(provider.StageSearch).Inc()
@@ -189,6 +189,7 @@ func (w *Writer) handle(parent context.Context, j Job, token string) bool {
 			return w.fail(parent, log, j, token, provider.StageSearch, err)
 		}
 		if found {
+			w.observe(parent, p.Name(), nil)
 			if w.record(parent, log, j, token, id) {
 				w.o.Metrics.recovered.WithLabelValues(p.Name()).Inc()
 				log.Info("issue recovered by marker", "external_id", id)
