@@ -16,8 +16,8 @@ const MarkerPrefix = provider.MarkerPrefix
 var (
 	// RefRE matches an issue reference.
 	RefRE = regexp.MustCompile(`^iss-[0-9a-f]{16}$`)
-	// LinkRefRE matches what an issue may link to: an incident or another issue.
-	LinkRefRE = regexp.MustCompile(`^(inc|iss)-[0-9a-f]{16}$`)
+	// IncidentRefRE matches the opaque incident reference an issue belongs to.
+	IncidentRefRE = regexp.MustCompile(`^inc-[0-9a-f]{16}$`)
 )
 
 // Marker is the hidden HTML comment that ties an issue to its reference.

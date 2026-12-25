@@ -26,7 +26,11 @@ import (
 	"github.com/IUCLabs/autosre/internal/issue/provider/providertest"
 )
 
-const testToken = "0123456789abcdef-api"
+const (
+	testToken         = "0123456789abcdef-api"
+	acceptedIncident  = "inc-00000000000000aa"
+	undecidedIncident = "inc-00000000000000cc"
+)
 
 func testTokens(t *testing.T) *auth.Tokens {
 	t.Helper()
@@ -39,11 +43,12 @@ func testTokens(t *testing.T) *auth.Tokens {
 
 // memDB stores requests and issue rows together, serving both the API and the writer, as the two tables do.
 type memDB struct {
-	mu        sync.Mutex
-	now       func() time.Time
-	rows      []*memIssue
-	byKey     map[string]*memIssue
-	incidents map[string]bool
+	mu    sync.Mutex
+	now   func() time.Time
+	rows  []*memIssue
+	byKey map[string]*memIssue
+	// incidents maps an incident ref to its triage state.
+	incidents map[string]string
 }
 
 type memIssue struct {
@@ -54,7 +59,9 @@ type memIssue struct {
 }
 
 func newMemDB(now func() time.Time) *memDB {
-	return &memDB{now: now, byKey: map[string]*memIssue{}, incidents: map[string]bool{"inc-00000000000000aa": true}}
+	return &memDB{now: now, byKey: map[string]*memIssue{}, incidents: map[string]string{
+		acceptedIncident: "will_fix", undecidedIncident: "investigating",
+	}}
 }
 
 func (m *memDB) Submit(_ context.Context, s Submission) (Status, Outcome, error) {
@@ -66,11 +73,18 @@ func (m *memDB) Submit(_ context.Context, s Submission) (Status, Outcome, error)
 		}
 		return r.status(), Duplicate, nil
 	}
-	if s.IncidentRef != "" && !m.incidents[s.IncidentRef] && m.find(s.IncidentRef) == nil {
-		return Status{}, 0, ErrUnknownIncidentRef
+	state := StatePending
+	if s.IncidentRef != "" {
+		triage, ok := m.incidents[s.IncidentRef]
+		if !ok {
+			return Status{}, 0, ErrUnknownIncidentRef
+		}
+		if triage != "will_fix" {
+			state = StateHeld
+		}
 	}
 	r := &memIssue{Job: issue.Job{ID: int64(len(m.rows) + 1), Ref: s.Ref, Target: s.Target, Title: s.Title, Body: s.Body, Labels: s.Labels},
-		key: s.Key, hash: s.Hash, state: "pending", incidentRef: s.IncidentRef}
+		key: s.Key, hash: s.Hash, state: state, incidentRef: s.IncidentRef}
 	m.rows = append(m.rows, r)
 	m.byKey[s.Key] = r
 	return r.status(), Accepted, nil
@@ -249,6 +263,7 @@ func bug() map[string]any {
 		"target":          "github:IUCLabs/autosre",
 		"title":           "Writer retries a permanent error forever",
 		"idempotency_key": "inc-1:bug:1",
+		"incident_ref":    acceptedIncident,
 		"problem":         "A request GitHub rejects as malformed is retried every hour.",
 		"expected":        "The row is marked failed.",
 		"actual":          "The row stays pending.",
@@ -374,6 +389,10 @@ func TestValidation(t *testing.T) {
 		{"repeated label", with(bug(), "labels", []string{"bug", "BUG"}), []string{"labels[1]"}},
 		{"labels on wiki", with(bug(), "target", "wiki:sre/incidents", "labels", []string{"bug"}), []string{"labels"}},
 		{"bad incident ref", with(bug(), "incident_ref", "INC-1"), []string{"incident_ref"}},
+		{"bug without incident", with(bug(), "incident_ref", nil), []string{"incident_ref"}},
+		{"bug with blank incident", with(bug(), "incident_ref", "  "), []string{"incident_ref"}},
+		{"issue ref as incident", with(bug(), "incident_ref", "iss-00000000000000aa"), []string{"incident_ref"}},
+		{"feat with bad incident ref", with(feat(), "incident_ref", "iss-00000000000000aa"), []string{"incident_ref"}},
 		{"unknown incident ref", with(bug(), "incident_ref", "inc-00000000000000bb"), []string{"incident_ref"}},
 		{"evidence on public", with(bug(), "evidence", []string{"log"}), []string{"evidence"}},
 		{"empty evidence", with(bug(), "target", "github:IUCLabs/puppet-prod", "evidence", []string{}), []string{"evidence"}},
@@ -635,6 +654,41 @@ func TestSharedWriterPath(t *testing.T) {
 	again := f.post(with(bug(), "labels", []string{"Enhancement"}))
 	if again.code != http.StatusOK || again.status.State != "created" || again.status.Number != 1 {
 		t.Fatalf("replay after create: %d %+v", again.code, again.status)
+	}
+}
+
+// The will_fix gate: an issue for an incident nobody accepted is held and never reaches the writer; a feat may stand alone or join an incident.
+func TestWillFixGate(t *testing.T) {
+	f := newFixture(t)
+	held := f.post(with(bug(), "incident_ref", undecidedIncident, "idempotency_key", "held-bug"))
+	heldFeat := f.post(with(feat(), "incident_ref", undecidedIncident, "idempotency_key", "held-feat"))
+	queued := f.post(with(bug(), "idempotency_key", "queued-bug"))
+	alone := f.post(feat())
+	for name, c := range map[string]struct {
+		r     reply
+		state string
+	}{"held bug": {held, StateHeld}, "held feat": {heldFeat, StateHeld}, "will_fix bug": {queued, StatePending}, "standalone feat": {alone, StatePending}} {
+		if c.r.code != http.StatusAccepted || c.r.status.State != c.state {
+			t.Errorf("%s: %d %+v, want 202 %s", name, c.r.code, c.r.status, c.state)
+		}
+	}
+	if r := f.post(with(bug(), "incident_ref", undecidedIncident, "idempotency_key", "held-bug")); r.code != http.StatusOK || r.status.State != StateHeld || r.status.Ref != held.status.Ref {
+		t.Fatalf("replayed held request: %d %+v", r.code, r.status)
+	}
+	if r := f.do(http.MethodGet, "/api/v1/issues/"+held.status.Ref, testToken, "", nil); r.code != http.StatusOK || r.status.State != StateHeld {
+		t.Fatalf("held GET: %d %+v", r.code, r.status)
+	}
+	w, err := issue.NewWriter(issue.Options{Store: f.db, Providers: f.reg, Label: "sre", Interval: time.Hour, Metrics: issue.NewMetrics(prometheus.NewRegistry()), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := w.RunOnce(context.Background()); n != 2 || f.gh.Total() != 2 {
+		t.Fatalf("writer handled %d rows and created %d issues, want only the two not held", n, f.gh.Total())
+	}
+	for _, ref := range []string{held.status.Ref, heldFeat.status.Ref} {
+		if r := f.do(http.MethodGet, "/api/v1/issues/"+ref, testToken, "", nil); r.status.State != StateHeld {
+			t.Fatalf("%s after the writer ran: %+v", ref, r.status)
+		}
 	}
 }
 

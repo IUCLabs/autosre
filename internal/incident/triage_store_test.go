@@ -29,6 +29,14 @@ type triageDB struct {
 	locks   [][]any
 	newer   bool
 	asked   [][]any
+	held    int
+	settled []settled
+	settErr error
+}
+
+type settled struct {
+	sql  string
+	args []any
 }
 
 func (d *triageDB) handler(sql string, args []any) ([][]any, error) {
@@ -60,7 +68,13 @@ func (d *triageDB) handler(sql string, args []any) ([][]any, error) {
 		return [][]any{{now}}, nil
 	case eventSQL:
 		d.events = append(d.events, args)
-		return [][]any{{}}, nil
+		return [][]any{{int64(90 + len(d.events))}}, nil
+	case releaseSQL, cancelSQL:
+		if d.settErr != nil {
+			return nil, d.settErr
+		}
+		d.settled = append(d.settled, settled{sql, args})
+		return make([][]any, d.held), nil
 	}
 	return nil, errors.New("unexpected statement")
 }
@@ -103,6 +117,74 @@ func TestTriageStoreRecordsTransitionAndEvent(t *testing.T) {
 	}
 }
 
+// Held issues follow the decision in the same transaction as the transition, citing its event; other moves leave them held.
+func TestTriageStoreSettlesHeldIssues(t *testing.T) {
+	cases := []struct {
+		name      string
+		from      string
+		tr        Transition
+		sql       string
+		released  int64
+		cancelled int64
+	}{
+		{"will_fix releases", TriageInvestigating, Transition{Ref: testRef, To: TriageWillFix, Actor: approver}, releaseSQL, 3, 0},
+		{"wont_fix cancels", TriageNew, Transition{Ref: testRef, To: TriageWontFix, Reason: "noise", Actor: approver}, cancelSQL, 0, 3},
+		{"duplicate cancels", TriageInvestigating, Transition{Ref: testRef, To: TriageDuplicate, Reason: "same as another", Actor: llm}, cancelSQL, 0, 3},
+		{"investigating keeps them held", TriageNew, Transition{Ref: testRef, To: TriageInvestigating, Actor: llm}, "", 0, 0},
+		{"needs_info keeps them held", TriageInvestigating, Transition{Ref: testRef, To: TriageNeedsInfo, Reason: "which host?", Actor: llm}, "", 0, 0},
+		{"leaving will_fix for fixed keeps them held", TriageWillFix, Transition{Ref: testRef, To: TriageFixed, Actor: sys}, "", 0, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := &triageDB{row: viewRow(StateOpen, c.from, nil), held: 3}
+			s, db := newTriageStore(d)
+			v, changed, err := s.Triage(context.Background(), c.tr)
+			if err != nil || !changed {
+				t.Fatalf("changed=%v err=%v", changed, err)
+			}
+			if v.IssuesReleased != c.released || v.IssuesCancelled != c.cancelled {
+				t.Fatalf("released=%d cancelled=%d, want %d %d", v.IssuesReleased, v.IssuesCancelled, c.released, c.cancelled)
+			}
+			if c.sql == "" {
+				if len(d.settled) != 0 {
+					t.Fatalf("%s touched held issues: %v", c.tr.To, d.settled)
+				}
+				return
+			}
+			if !reflect.DeepEqual(d.settled, []settled{{c.sql, []any{int64(7), int64(91)}}}) {
+				t.Fatalf("settled = %v, want %s for incident 7 citing event 91", d.settled, c.sql)
+			}
+			log := db.Log()
+			if log[len(log)-1] != "commit" || log[len(log)-2] != c.sql || log[len(log)-3] != eventSQL {
+				t.Fatalf("held issues not settled after the event in the transition's transaction: %q", log)
+			}
+		})
+	}
+}
+
+// A failed release rolls back the transition too, so the incident never reads will_fix with its issues still held.
+func TestTriageStoreSettleFailureRollsBack(t *testing.T) {
+	d := &triageDB{row: viewRow(StateOpen, TriageInvestigating, nil), settErr: errors.New("boom")}
+	s, db := newTriageStore(d)
+	if _, _, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageWillFix, Actor: approver}); err == nil {
+		t.Fatal("release error swallowed")
+	}
+	if got := db.Log(); got[len(got)-1] != "rollback" {
+		t.Fatalf("not rolled back: %q", got)
+	}
+}
+
+func TestSettleSQLTouchesOnlyHeld(t *testing.T) {
+	for name, sql := range map[string]string{"release": releaseSQL, "cancel": cancelSQL} {
+		if !strings.Contains(sql, "WHERE incident_id = $1 AND state = 'held'") || !strings.Contains(sql, "triage_event_id = $2") {
+			t.Errorf("%s must move only the incident's held issues and cite the event: %s", name, sql)
+		}
+	}
+	if !strings.Contains(releaseSQL, "state = 'pending'") || !strings.Contains(cancelSQL, "state = 'cancelled'") || !strings.Contains(eventSQL, "RETURNING id") {
+		t.Error("release must queue, cancel must cancel, and the event must return its id")
+	}
+}
+
 func TestTriageStoreRefusals(t *testing.T) {
 	cases := []struct {
 		name string
@@ -126,8 +208,8 @@ func TestTriageStoreRefusals(t *testing.T) {
 			if _, _, err := s.Triage(context.Background(), c.tr); !errors.Is(err, c.want) {
 				t.Fatalf("err = %v, want %v", err, c.want)
 			}
-			if len(d.updates)+len(d.events)+len(d.healed) != 0 {
-				t.Fatalf("refused transition wrote: %v %v %v", d.updates, d.events, d.healed)
+			if len(d.updates)+len(d.events)+len(d.healed)+len(d.settled) != 0 {
+				t.Fatalf("refused transition wrote: %v %v %v %v", d.updates, d.events, d.healed, d.settled)
 			}
 			if got := db.Log(); got[len(got)-1] != "rollback" {
 				t.Fatalf("refusal not rolled back: %q", got)
@@ -146,8 +228,8 @@ func TestTriageStoreSameStateIsNoop(t *testing.T) {
 	if v.TriageState != TriageWillFix || v.TriageReason != "go" || v.AlertStatus != "resolved" {
 		t.Fatalf("view = %+v", v)
 	}
-	if len(d.updates)+len(d.events) != 0 {
-		t.Fatal("no-op wrote a transition")
+	if len(d.updates)+len(d.events)+len(d.settled) != 0 {
+		t.Fatal("no-op wrote a transition or touched issues")
 	}
 }
 

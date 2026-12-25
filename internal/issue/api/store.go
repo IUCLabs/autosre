@@ -20,8 +20,14 @@ const (
 	Conflict
 )
 
-// ErrUnknownIncidentRef means incident_ref names no incident or issue.
+// ErrUnknownIncidentRef means incident_ref names no incident.
 var ErrUnknownIncidentRef = errors.New("incident_ref does not exist")
+
+// Issue states the API sets on a new row: queued for the writer, or held until its incident is will_fix.
+const (
+	StatePending = "pending"
+	StateHeld    = "held"
+)
 
 // Submission is a validated, rendered request ready to queue.
 type Submission struct {
@@ -71,9 +77,11 @@ const byKeySQL = `SELECT r.request_hash, i.ref, i.state, i.provider, i.target, i
 FROM issue_requests r JOIN issues i ON i.id = r.issue_id
 WHERE r.idempotency_key = $1`
 
-const refExistsSQL = `SELECT EXISTS (SELECT 1 FROM incidents WHERE ref = $1) OR EXISTS (SELECT 1 FROM issues WHERE ref = $1)`
+// incidentGateSQL key-share locks the incident so a concurrent triage, which takes the row FOR UPDATE, either sees this
+// issue when it releases or cancels held ones, or has already committed the state this reads.
+const incidentGateSQL = `SELECT id, triage_state = 'will_fix' FROM incidents WHERE ref = $1 FOR KEY SHARE`
 
-const insertIssueSQL = `INSERT INTO issues (ref, provider, target) VALUES ($1, $2, $3) RETURNING id`
+const insertIssueSQL = `INSERT INTO issues (ref, provider, target, incident_id, state) VALUES ($1, $2, $3, $4, $5) RETURNING id`
 
 // insertRequestSQL inserts nothing when a concurrent request took the key first; the caller then rolls back its issue row.
 const insertRequestSQL = `INSERT INTO issue_requests (idempotency_key, request_hash, issue_id, title, body, labels, incident_ref)
@@ -92,7 +100,8 @@ type PGStore struct{ db issue.Beginner }
 // NewPGStore wraps a pool.
 func NewPGStore(db issue.Beginner) *PGStore { return &PGStore{db: db} }
 
-// Submit returns the existing issue for a replayed key, or queues a new one; a key race is retried once and then finds the winner.
+// Submit returns the existing issue for a replayed key, or stores a new one, held unless it names no incident or one in
+// will_fix; a key race is retried once and then finds the winner.
 func (s *PGStore) Submit(ctx context.Context, sub Submission) (Status, Outcome, error) {
 	for range 2 {
 		st, out, err := s.submit(ctx, sub)
@@ -120,17 +129,25 @@ func (s *PGStore) submit(ctx context.Context, sub Submission) (Status, Outcome, 
 		case !errors.Is(err, pgx.ErrNoRows):
 			return err
 		}
+		var incidentID *int64
+		state = StatePending
 		if sub.IncidentRef != "" {
-			var exists bool
-			if err := tx.QueryRow(ctx, refExistsSQL, sub.IncidentRef).Scan(&exists); err != nil {
+			var id int64
+			var willFix bool
+			err := tx.QueryRow(ctx, incidentGateSQL, sub.IncidentRef).Scan(&id, &willFix)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrUnknownIncidentRef
+			}
+			if err != nil {
 				return err
 			}
-			if !exists {
-				return ErrUnknownIncidentRef
+			incidentID = &id
+			if !willFix {
+				state = StateHeld
 			}
 		}
 		var id int64
-		if err := tx.QueryRow(ctx, insertIssueSQL, sub.Ref, sub.Target.Provider, sub.Target.Path).Scan(&id); err != nil {
+		if err := tx.QueryRow(ctx, insertIssueSQL, sub.Ref, sub.Target.Provider, sub.Target.Path, incidentID, state).Scan(&id); err != nil {
 			return err
 		}
 		labels := sub.Labels
@@ -149,7 +166,7 @@ func (s *PGStore) submit(ctx context.Context, sub Submission) (Status, Outcome, 
 			return errRaced
 		}
 		t := sub.Target
-		st, out = Status{Ref: sub.Ref, State: "pending", Target: t.String(), Provider: t.Provider, Repo: t.Path}, Accepted
+		st, out = Status{Ref: sub.Ref, State: state, Target: t.String(), Provider: t.Provider, Repo: t.Path}, Accepted
 		return nil
 	})
 	return st, out, err
