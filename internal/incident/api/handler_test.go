@@ -27,6 +27,7 @@ const (
 	humanTok    = "0123456789abcdef-sam"
 	llmTok      = "0123456789abcdef-llm"
 	ref         = "inc-00000000000000aa"
+	otherRef    = "inc-00000000000000bb"
 )
 
 var clock = time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
@@ -87,6 +88,9 @@ func (m *memStore) Triage(_ context.Context, t incident.Transition) (incident.Vi
 	}
 	m.events = append(m.events, event{v.TriageState, t.To, t.Actor.Name, string(t.Actor.Class), t.Reason})
 	v.TriageState, v.TriageReason, v.TriageActor, v.TriageActorClass, v.TriageAt = t.To, t.Reason, t.Actor.Name, string(t.Actor.Class), clock
+	if t.To == incident.TriageDuplicate {
+		v.Links = []incident.Link{{Kind: incident.LinkDuplicateOf, Direction: incident.LinkOutbound, Ref: t.DuplicateOf, Actor: t.Actor.Name, ActorClass: string(t.Actor.Class), CreatedAt: clock}}
+	}
 	out := *v
 	switch t.To {
 	case incident.TriageWillFix:
@@ -244,8 +248,12 @@ func TestTriageResponses(t *testing.T) {
 		field string
 	}{
 		{name: "llm investigates", state: incident.TriageNew, token: llmTok, body: TriageRequest{State: "investigating"}, want: http.StatusOK},
-		{name: "llm marks duplicate with reason", state: incident.TriageNew, token: llmTok, body: TriageRequest{State: "duplicate", Reason: "same as inc-1"}, want: http.StatusOK},
-		{name: "duplicate without reason", state: incident.TriageNew, token: llmTok, body: TriageRequest{State: "duplicate"}, want: http.StatusBadRequest, field: "reason"},
+		{name: "llm marks duplicate with reason", state: incident.TriageNew, token: llmTok, body: TriageRequest{State: "duplicate", Reason: "same as inc-1", DuplicateOf: otherRef}, want: http.StatusOK},
+		{name: "duplicate without reason", state: incident.TriageNew, token: llmTok, body: TriageRequest{State: "duplicate", DuplicateOf: otherRef}, want: http.StatusBadRequest, field: "reason"},
+		{name: "duplicate without target", state: incident.TriageNew, token: llmTok, body: TriageRequest{State: "duplicate", Reason: "same"}, want: http.StatusBadRequest, field: "duplicate_of"},
+		{name: "duplicate of itself", state: incident.TriageNew, token: llmTok, body: TriageRequest{State: "duplicate", Reason: "same", DuplicateOf: ref}, want: http.StatusBadRequest, field: "duplicate_of"},
+		{name: "duplicate of a malformed ref", state: incident.TriageNew, token: llmTok, body: TriageRequest{State: "duplicate", Reason: "same", DuplicateOf: "42"}, want: http.StatusBadRequest, field: "duplicate_of"},
+		{name: "target on another state", state: incident.TriageNew, token: llmTok, body: TriageRequest{State: "investigating", DuplicateOf: otherRef}, want: http.StatusBadRequest, field: "duplicate_of"},
 		{name: "wont_fix without reason", state: incident.TriageNew, token: approverTok, body: TriageRequest{State: "wont_fix", Reason: "  "}, want: http.StatusBadRequest, field: "reason"},
 		{name: "llm reopens wont_fix", state: incident.TriageWontFix, token: llmTok, body: TriageRequest{State: "investigating"}, want: http.StatusForbidden, field: "state"},
 		{name: "plain human reopens wont_fix", state: incident.TriageWontFix, token: humanTok, body: TriageRequest{State: "investigating"}, want: http.StatusForbidden, field: "state"},
@@ -309,8 +317,11 @@ func TestTriageResponses(t *testing.T) {
 
 func TestTriageStoreFailures(t *testing.T) {
 	for err, want := range map[error]int{
-		incident.ErrConflict:  http.StatusConflict,
-		errors.New("db down"): http.StatusServiceUnavailable,
+		incident.ErrConflict:       http.StatusConflict,
+		incident.ErrTargetNotFound: http.StatusBadRequest,
+		incident.ErrTargetCycle:    http.StatusConflict,
+		incident.ErrTargetChanged:  http.StatusConflict,
+		errors.New("db down"):      http.StatusServiceUnavailable,
 	} {
 		f := newFixture(t, incident.TriageClosed)
 		f.store.err = err
@@ -324,6 +335,23 @@ func TestTriageStoreFailures(t *testing.T) {
 }
 
 func (r reply) string() string { return string(r.body) }
+
+// The duplicate_of target reaches the store, and the incident's links come back on the triage response and the list.
+func TestDuplicateLinkShown(t *testing.T) {
+	f := newFixture(t, incident.TriageInvestigating)
+	r, tr := f.triage(t, llmTok, TriageRequest{State: incident.TriageDuplicate, Reason: "same disk", DuplicateOf: " " + otherRef + " "})
+	if r.code != http.StatusOK || !tr.Changed {
+		t.Fatalf("duplicate: %d %s", r.code, r.body)
+	}
+	want := incident.Link{Kind: "duplicate_of", Direction: "outbound", Ref: otherRef, Actor: "investigator", ActorClass: "llm", CreatedAt: clock}
+	if len(tr.Incident.Links) != 1 || tr.Incident.Links[0] != want {
+		t.Fatalf("links = %+v", tr.Incident.Links)
+	}
+	l := f.do(t, http.MethodGet, ListPath, humanTok, nil)
+	if !strings.Contains(l.string(), `"links":[{"kind":"duplicate_of","direction":"outbound","ref":"`+otherRef+`"`) {
+		t.Fatalf("list lacks the link: %s", l.body)
+	}
+}
 
 func TestList(t *testing.T) {
 	f := newFixture(t, incident.TriageWontFix)

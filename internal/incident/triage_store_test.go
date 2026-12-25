@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,9 +12,13 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/IUCLabs/autosre/internal/pgfake"
+	"github.com/IUCLabs/autosre/migrations"
 )
 
-const testRef = "inc-00000000000000aa"
+const (
+	testRef   = "inc-00000000000000aa"
+	targetRef = "inc-00000000000000bb"
+)
 
 func viewRow(state, triage string, reason any) []any {
 	return []any{int64(7), testRef, state, map[string]string{"alertname": "X"}, map[string]string{}, t0, t0, nil, 0, 2,
@@ -32,6 +37,14 @@ type triageDB struct {
 	held    int
 	settled []settled
 	settErr error
+	// links are linksSQL rows; targets maps refs to ids for idByRefSQL; cycle answers cycleSQL.
+	links   [][]any
+	targets map[string]int64
+	cycle   bool
+	linked  [][]any
+	missing [][]any
+	retired [][]any
+	cycles  [][]any
 }
 
 type settled struct {
@@ -69,6 +82,25 @@ func (d *triageDB) handler(sql string, args []any) ([][]any, error) {
 	case eventSQL:
 		d.events = append(d.events, args)
 		return [][]any{{int64(90 + len(d.events))}}, nil
+	case linksSQL:
+		return d.links, nil
+	case idByRefSQL:
+		if id, ok := d.targets[args[0].(string)]; ok {
+			return [][]any{{id}}, nil
+		}
+		return nil, nil
+	case cycleSQL:
+		d.cycles = append(d.cycles, args)
+		return [][]any{{d.cycle}}, nil
+	case duplicateLinkSQL:
+		d.linked = append(d.linked, args)
+		return [][]any{{}}, nil
+	case missingDuplicateLinkSQL:
+		d.missing = append(d.missing, args)
+		return [][]any{{}}, nil
+	case retireDuplicateSQL:
+		d.retired = append(d.retired, args)
+		return make([][]any, len(d.links)), nil
 	case releaseSQL, cancelSQL:
 		if d.settErr != nil {
 			return nil, d.settErr
@@ -129,14 +161,14 @@ func TestTriageStoreSettlesHeldIssues(t *testing.T) {
 	}{
 		{"will_fix releases", TriageInvestigating, Transition{Ref: testRef, To: TriageWillFix, Actor: approver}, releaseSQL, 3, 0},
 		{"wont_fix cancels", TriageNew, Transition{Ref: testRef, To: TriageWontFix, Reason: "noise", Actor: approver}, cancelSQL, 0, 3},
-		{"duplicate cancels", TriageInvestigating, Transition{Ref: testRef, To: TriageDuplicate, Reason: "same as another", Actor: llm}, cancelSQL, 0, 3},
+		{"duplicate cancels", TriageInvestigating, Transition{Ref: testRef, To: TriageDuplicate, Reason: "same as another", DuplicateOf: targetRef, Actor: llm}, cancelSQL, 0, 3},
 		{"investigating keeps them held", TriageNew, Transition{Ref: testRef, To: TriageInvestigating, Actor: llm}, "", 0, 0},
 		{"needs_info keeps them held", TriageInvestigating, Transition{Ref: testRef, To: TriageNeedsInfo, Reason: "which host?", Actor: llm}, "", 0, 0},
 		{"leaving will_fix for fixed keeps them held", TriageWillFix, Transition{Ref: testRef, To: TriageFixed, Actor: sys}, "", 0, 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			d := &triageDB{row: viewRow(StateOpen, c.from, nil), held: 3}
+			d := &triageDB{row: viewRow(StateOpen, c.from, nil), held: 3, targets: map[string]int64{targetRef: 8}}
 			s, db := newTriageStore(d)
 			v, changed, err := s.Triage(context.Background(), c.tr)
 			if err != nil || !changed {
@@ -155,7 +187,7 @@ func TestTriageStoreSettlesHeldIssues(t *testing.T) {
 				t.Fatalf("settled = %v, want %s for incident 7 citing event 91", d.settled, c.sql)
 			}
 			log := db.Log()
-			if log[len(log)-1] != "commit" || log[len(log)-2] != c.sql || log[len(log)-3] != eventSQL {
+			if log[len(log)-1] != "commit" || log[len(log)-2] != linksSQL || log[len(log)-3] != c.sql || !slices.Contains(log[len(log)-5:len(log)-3], eventSQL) {
 				t.Fatalf("held issues not settled after the event in the transition's transaction: %q", log)
 			}
 		})
@@ -278,9 +310,16 @@ func TestTriageStoreReopenOnlyNewest(t *testing.T) {
 }
 
 func TestTriageStoreList(t *testing.T) {
-	var args []any
+	var args, linkArgs []any
 	db := &pgfake.DB{Handler: func(sql string, a []any) ([][]any, error) {
-		if sql == cursorSQL {
+		if sql == linksSQL {
+			linkArgs = a
+			return [][]any{
+				{int64(8), int64(7), LinkRecurrenceOf, targetRef, testRef, "autosre", "system", t0},
+				{int64(7), int64(99), LinkDuplicateOf, testRef, "inc-00000000000000cc", "ben", "human", now},
+			}, nil
+		}
+		if sql == idByRefSQL {
 			if a[0] != testRef {
 				return nil, nil
 			}
@@ -290,7 +329,9 @@ func TestTriageStoreList(t *testing.T) {
 			return nil, errors.New("unexpected statement")
 		}
 		args = a
-		return [][]any{viewRow(StateOpen, TriageWontFix, "noise"), viewRow(StateResolved, TriageNew, nil)}, nil
+		second := viewRow(StateResolved, TriageNew, nil)
+		second[0], second[1] = int64(8), targetRef
+		return [][]any{viewRow(StateOpen, TriageWontFix, "noise"), second}, nil
 	}}
 	open := true
 	views, err := NewTriageStore(db).List(context.Background(), Filter{
@@ -301,6 +342,21 @@ func TestTriageStoreList(t *testing.T) {
 	}
 	if len(views) != 2 || views[0].TriageReason != "noise" || views[0].AlertStatus != "firing" || views[1].AlertStatus != "resolved" {
 		t.Fatalf("views = %+v", views)
+	}
+	if !reflect.DeepEqual(linkArgs, []any{[]int64{7, 8}}) {
+		t.Fatalf("links asked for %v, want both listed incidents in one query", linkArgs)
+	}
+	wantLinks := [][]Link{
+		{
+			{Kind: LinkRecurrenceOf, Direction: LinkInbound, Ref: targetRef, Actor: "autosre", ActorClass: "system", CreatedAt: t0},
+			{Kind: LinkDuplicateOf, Direction: LinkOutbound, Ref: "inc-00000000000000cc", Actor: "ben", ActorClass: "human", CreatedAt: now},
+		},
+		{{Kind: LinkRecurrenceOf, Direction: LinkOutbound, Ref: testRef, Actor: "autosre", ActorClass: "system", CreatedAt: t0}},
+	}
+	for i, v := range views {
+		if !reflect.DeepEqual(v.Links, wantLinks[i]) {
+			t.Fatalf("view %d links = %+v\nwant %+v", i, v.Links, wantLinks[i])
+		}
 	}
 	want := []any{[]string{TriageWontFix}, true, StateOpen, true, now.Add(-WontFixReview), WontFixReview.Seconds(), int64(7), 50}
 	if !reflect.DeepEqual(args, want) {
@@ -334,7 +390,191 @@ func TestStaleWontFixQuery(t *testing.T) {
 			t.Errorf("listSQL lacks %q", want)
 		}
 	}
-	if !strings.Contains(byRefSQL, "FOR UPDATE") {
-		t.Error("triage must lock the incident row")
+	if !strings.Contains(byRefSQL, "FOR NO KEY UPDATE") {
+		t.Error("triage must lock the incident row without blocking a link's foreign key share lock")
+	}
+}
+
+// A move to duplicate writes its duplicate_of link after the event, citing it, once the link lock is held and the target
+// is known not to duplicate this incident already.
+func TestTriageStoreDuplicateWritesLink(t *testing.T) {
+	d := &triageDB{row: viewRow(StateOpen, TriageInvestigating, nil), targets: map[string]int64{targetRef: 8},
+		links: [][]any{{int64(7), int64(8), LinkDuplicateOf, testRef, targetRef, "claude", "llm", now}}}
+	s, db := newTriageStore(d)
+	v, changed, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageDuplicate, Reason: "same disk", DuplicateOf: targetRef, Actor: llm})
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	if !reflect.DeepEqual(d.cycles, [][]any{{int64(8), int64(7)}}) {
+		t.Fatalf("cycle check args = %v", d.cycles)
+	}
+	if !reflect.DeepEqual(d.locks, [][]any{{lockClass, lockKey("fp-x")}, {linkLockClass, linkLockKey}}) {
+		t.Fatalf("locks = %v, want the fingerprint lock then the link lock", d.locks)
+	}
+	if !reflect.DeepEqual(d.linked, [][]any{{int64(7), int64(8), "investigator", "llm", int64(91), now}}) {
+		t.Fatalf("link args = %v", d.linked)
+	}
+	log := db.Log()
+	if !reflect.DeepEqual(log[1:5], []string{fingerprintSQL, lockSQL, lockSQL, byRefSQL}) {
+		t.Fatalf("link lock not taken between the fingerprint lock and the row lock: %q", log)
+	}
+	ev, ln := slices.Index(log, eventSQL), slices.Index(log, duplicateLinkSQL)
+	if ev < 0 || ln != ev+1 || slices.Index(log, cycleSQL) > ev || log[len(log)-1] != "commit" {
+		t.Fatalf("link not written after a checked event in one transaction: %q", log)
+	}
+	if duplicateTarget(v) != targetRef || len(d.retired) != 0 {
+		t.Fatalf("view links = %+v retired = %v", v.Links, d.retired)
+	}
+}
+
+func TestTriageStoreDuplicateRefusals(t *testing.T) {
+	dup := func(target string) Transition {
+		return Transition{Ref: testRef, To: TriageDuplicate, Reason: "same", DuplicateOf: target, Actor: llm}
+	}
+	cases := []struct {
+		name  string
+		tr    Transition
+		cycle bool
+		begun bool
+		want  error
+	}{
+		{"no target", dup(""), false, false, ErrTargetRequired},
+		{"target on another state", Transition{Ref: testRef, To: TriageInvestigating, DuplicateOf: targetRef, Actor: llm}, false, false, ErrTargetUnexpected},
+		{"itself", dup(testRef), false, false, ErrTargetSelf},
+		{"unknown target", dup("inc-00000000000000ff"), false, true, ErrTargetNotFound},
+		{"cycle", dup(targetRef), true, true, ErrTargetCycle},
+		{"system may not set duplicate", Transition{Ref: testRef, To: TriageDuplicate, Reason: "same", DuplicateOf: targetRef, Actor: sys}, false, true, ErrForbidden},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := &triageDB{row: viewRow(StateOpen, TriageInvestigating, nil), targets: map[string]int64{targetRef: 8}, cycle: c.cycle}
+			s, db := newTriageStore(d)
+			if _, _, err := s.Triage(context.Background(), c.tr); !errors.Is(err, c.want) {
+				t.Fatalf("err = %v, want %v", err, c.want)
+			}
+			if len(d.updates)+len(d.events)+len(d.linked)+len(d.settled) != 0 {
+				t.Fatalf("refused duplicate wrote: %v %v %v %v", d.updates, d.events, d.linked, d.settled)
+			}
+			log := db.Log()
+			if !c.begun {
+				if len(log) != 0 {
+					t.Fatalf("malformed target reached the database: %q", log)
+				}
+				return
+			}
+			if log[len(log)-1] != "rollback" {
+				t.Fatalf("not rolled back: %q", log)
+			}
+		})
+	}
+}
+
+// A reopen from duplicate, or from a duplicate autosre closed, retires the duplicate_of link citing the reopen event;
+// closing a duplicate keeps it.
+func TestTriageStoreReopenRetiresDuplicateLink(t *testing.T) {
+	for _, from := range []string{TriageDuplicate, TriageClosed} {
+		t.Run(from, func(t *testing.T) {
+			d := &triageDB{row: viewRow(StateResolved, from, "same")}
+			s, _ := newTriageStore(d)
+			if _, changed, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageInvestigating, Actor: human}); err != nil || !changed {
+				t.Fatalf("changed=%v err=%v", changed, err)
+			}
+			if !reflect.DeepEqual(d.retired, [][]any{{int64(7), int64(91), now}}) {
+				t.Fatalf("retire args = %v", d.retired)
+			}
+		})
+	}
+	d := &triageDB{row: viewRow(StateResolved, TriageDuplicate, "same")}
+	s, _ := newTriageStore(d)
+	if _, changed, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageClosed, Actor: human}); err != nil || !changed {
+		t.Fatalf("close: changed=%v err=%v", changed, err)
+	}
+	d2 := &triageDB{row: viewRow(StateOpen, TriageNew, nil)}
+	s2, _ := newTriageStore(d2)
+	if _, _, err := s2.Triage(context.Background(), Transition{Ref: testRef, To: TriageInvestigating, Actor: llm}); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.retired)+len(d2.retired) != 0 {
+		t.Fatalf("retired a link on a move that is not a reopen: %v %v", d.retired, d2.retired)
+	}
+}
+
+// Repeating duplicate with the same target changes nothing; naming a different one is refused rather than silently ignored.
+func TestTriageStoreDuplicateSameState(t *testing.T) {
+	link := [][]any{{int64(7), int64(8), LinkDuplicateOf, testRef, targetRef, "claude", "llm", now}}
+	d := &triageDB{row: viewRow(StateOpen, TriageDuplicate, "same"), links: link}
+	s, _ := newTriageStore(d)
+	v, changed, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageDuplicate, Reason: "again", DuplicateOf: targetRef, Actor: llm})
+	if err != nil || changed || duplicateTarget(v) != targetRef {
+		t.Fatalf("changed=%v err=%v links=%+v", changed, err, v.Links)
+	}
+	if _, _, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageDuplicate, Reason: "again", DuplicateOf: "inc-00000000000000cc", Actor: llm}); !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("err = %v, want target changed", err)
+	}
+	if len(d.updates)+len(d.events)+len(d.linked) != 0 {
+		t.Fatal("same-state duplicate wrote")
+	}
+}
+
+// A duplicate recorded before links existed has no duplicate_of link; repeating duplicate checks the named target and writes it.
+func TestTriageStoreDuplicateSameStateWritesMissingLink(t *testing.T) {
+	d := &triageDB{row: viewRow(StateOpen, TriageDuplicate, "same"), targets: map[string]int64{targetRef: 8}}
+	s, db := newTriageStore(d)
+	_, changed, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageDuplicate, Reason: "again", DuplicateOf: targetRef, Actor: llm})
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	if !reflect.DeepEqual(d.cycles, [][]any{{int64(8), int64(7)}}) || !reflect.DeepEqual(d.missing, [][]any{{int64(7), int64(8), "investigator", "llm"}}) {
+		t.Fatalf("cycles = %v missing links = %v", d.cycles, d.missing)
+	}
+	if len(d.updates)+len(d.events)+len(d.linked)+len(d.settled) != 0 || db.Log()[len(db.Log())-1] != "commit" {
+		t.Fatalf("missing link wrote more than the link: %v %v %v %v %q", d.updates, d.events, d.linked, d.settled, db.Log())
+	}
+	for _, c := range []struct {
+		target string
+		cycle  bool
+		want   error
+	}{{"inc-00000000000000ff", false, ErrTargetNotFound}, {targetRef, true, ErrTargetCycle}} {
+		d := &triageDB{row: viewRow(StateOpen, TriageDuplicate, "same"), targets: map[string]int64{targetRef: 8}, cycle: c.cycle}
+		s, db := newTriageStore(d)
+		if _, _, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageDuplicate, Reason: "again", DuplicateOf: c.target, Actor: llm}); !errors.Is(err, c.want) {
+			t.Fatalf("%s: err = %v, want %v", c.target, err, c.want)
+		}
+		if len(d.missing) != 0 || db.Log()[len(db.Log())-1] != "rollback" {
+			t.Fatalf("%s: refused target wrote %v: %q", c.target, d.missing, db.Log())
+		}
+	}
+}
+
+func TestLinkSQLShape(t *testing.T) {
+	if !strings.Contains(linksSQL, "retired_at IS NULL") || !strings.Contains(cycleSQL, "kind = 'duplicate_of' AND l.retired_at IS NULL") {
+		t.Error("links and the cycle check must see only active links")
+	}
+	if !strings.Contains(cycleSQL, "UNION\n") || strings.Contains(cycleSQL, "UNION ALL") {
+		t.Error("cycle walk must use UNION so a cycle already stored cannot loop forever")
+	}
+	if !strings.Contains(recurrenceSQL, "'recurrence_of'") || !strings.Contains(recurrenceSQL, "from_state IS NULL") {
+		t.Error("recurrence link must cite the new incident's creation event")
+	}
+}
+
+func TestLinksMigrationShape(t *testing.T) {
+	b, err := migrations.FS.ReadFile("0008_incident_links.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(b)
+	for _, want := range []string{
+		"CHECK (kind IN ('duplicate_of', 'recurrence_of', 'related'))",
+		"CHECK (from_incident_id <> to_incident_id)",
+		"event_id         BIGINT REFERENCES incident_events (id)",
+		"ON incident_links (from_incident_id)\n    WHERE kind = 'duplicate_of' AND retired_at IS NULL",
+		"ON incident_links (from_incident_id)\n    WHERE kind = 'recurrence_of';",
+		") p ON p.triage_state = 'closed'",
+		"WHERE NOT EXISTS (SELECT 1 FROM incident_links l WHERE l.from_incident_id = n.id AND l.kind = 'recurrence_of')",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("0008 lacks %q", want)
+		}
 	}
 }
