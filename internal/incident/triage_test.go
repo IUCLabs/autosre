@@ -29,7 +29,7 @@ var allowed = map[auth.Actor]map[string][]string{
 		TriageDuplicate:     {TriageNew, TriageInvestigating, TriageNeedsInfo},
 	},
 	human: {
-		TriageInvestigating: {TriageNew, TriageNeedsInfo, TriageFixed, TriageWontFix, TriageDuplicate, TriageClosed},
+		TriageInvestigating: {TriageNew, TriageNeedsInfo, TriageFixed, TriageDuplicate, TriageClosed},
 		TriageNeedsInfo:     {TriageInvestigating},
 		TriageDuplicate:     {TriageNew, TriageInvestigating, TriageNeedsInfo},
 		TriageFixed:         {TriageWillFix},
@@ -106,6 +106,9 @@ func TestCheckTransitionErrors(t *testing.T) {
 		{"permitted target, wrong source", TriageNew, TriageFixed, human, "", ErrInvalidTransition},
 		{"will_fix cannot follow wont_fix", TriageWontFix, TriageWillFix, approver, "", ErrInvalidTransition},
 		{"llm may not reopen", TriageWontFix, TriageInvestigating, llm, "", ErrForbidden},
+		{"plain human may not undo wont_fix", TriageWontFix, TriageInvestigating, human, "", ErrForbidden},
+		{"approver may undo wont_fix", TriageWontFix, TriageInvestigating, approver, "", nil},
+		{"plain human may reopen closed", TriageClosed, TriageInvestigating, human, "", nil},
 		{"wont_fix needs a reason", TriageNew, TriageWontFix, approver, "", ErrReasonRequired},
 		{"duplicate needs a reason", TriageNew, TriageDuplicate, llm, "", ErrReasonRequired},
 		{"needs_info needs a reason", TriageInvestigating, TriageNeedsInfo, llm, "", ErrReasonRequired},

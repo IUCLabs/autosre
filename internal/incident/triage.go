@@ -43,12 +43,13 @@ var (
 	mechanics = []auth.Class{auth.ClassSystem, auth.ClassHuman}
 )
 
-// transitions is the state table: the LLM only makes moves with no outward effect, and will_fix and wont_fix need a human approver.
+// transitions is the state table: the LLM only makes moves with no outward effect, and will_fix and wont_fix, in and out, need a human approver.
 var transitions = map[string][]rule{
 	TriageInvestigating: {
 		{from: []string{TriageNew, TriageNeedsInfo}, who: anyone},
 		{from: []string{TriageFixed}, who: mechanics},
-		{from: []string{TriageWontFix, TriageDuplicate, TriageClosed}, who: people},
+		{from: []string{TriageDuplicate, TriageClosed}, who: people},
+		{from: []string{TriageWontFix}, who: people, approver: true},
 	},
 	TriageNeedsInfo: {{from: []string{TriageInvestigating}, who: agents}},
 	TriageWillFix:   {{from: undecided, who: people, approver: true}},

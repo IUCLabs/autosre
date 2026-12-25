@@ -3,6 +3,7 @@ package incident
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -17,8 +18,15 @@ import (
 	"github.com/IUCLabs/autosre/migrations"
 )
 
-// newTestDB starts a throwaway Postgres; it skips under -short and when Docker is unavailable.
-func newTestDB(t *testing.T) *pgxpool.Pool {
+// pgServer is one throwaway Postgres; each test takes its own database on it, so tests share no rows.
+type pgServer struct {
+	admin *pgxpool.Pool
+	cfg   *pgxpool.Config
+	n     int
+}
+
+// newPGServer starts Postgres; it skips under -short and fails when the container cannot start, so CI never passes without running.
+func newPGServer(t *testing.T) *pgServer {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping container-backed test in -short mode")
@@ -33,20 +41,43 @@ func newTestDB(t *testing.T) *pgxpool.Pool {
 				WithOccurrence(2).WithStartupTimeout(60*time.Second)),
 	)
 	if err != nil {
-		t.Skipf("skipping: cannot start postgres container (Docker unavailable?): %v", err)
+		t.Fatalf("cannot start postgres container: %v", err)
 	}
 	t.Cleanup(func() { _ = pg.Terminate(ctx) })
 	dsn, err := pg.ConnectionString(ctx, "sslmode=disable")
 	if err != nil {
 		t.Fatalf("connection string: %v", err)
 	}
-	pool, err := pgxpool.New(ctx, dsn)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("parse dsn: %v", err)
+	}
+	admin, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
+	t.Cleanup(admin.Close)
+	return &pgServer{admin: admin, cfg: cfg}
+}
+
+// db creates an empty database and applies the named migrations to it.
+func (s *pgServer) db(t *testing.T, migs ...string) *pgxpool.Pool {
+	t.Helper()
+	s.n++
+	name := fmt.Sprintf("t%d", s.n)
+	exec(t, s.admin, "CREATE DATABASE "+name)
+	cfg := s.cfg.Copy()
+	cfg.ConnConfig.Database = name
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("connect %s: %v", name, err)
+	}
 	t.Cleanup(pool.Close)
+	applyMigrations(t, pool, migs...)
 	return pool
 }
+
+var allMigrations = []string{"0001_meta.sql", "0002_inbox.sql", "0003_incidents.sql", "0004_issues.sql", "0005_issue_requests.sql", "0006_triage.sql"}
 
 func applyMigrations(t *testing.T, db *pgxpool.Pool, names ...string) {
 	t.Helper()
@@ -107,42 +138,48 @@ FROM incidents i ORDER BY i.id`)
 	return out
 }
 
-func TestIntegrationTriageSchema(t *testing.T) {
-	db := newTestDB(t)
+func TestIntegrationTriage(t *testing.T) {
+	srv := newPGServer(t)
 	ctx := context.Background()
-	applyMigrations(t, db, "0001_meta.sql", "0002_inbox.sql", "0003_incidents.sql", "0004_issues.sql", "0005_issue_requests.sql")
-
-	base := time.Now().UTC().Add(-90 * 24 * time.Hour).Truncate(time.Second)
-	oldID := seed(t, db, "fp1", StateResolved, base, ptr(base.Add(time.Hour)), "inc-0000000000000001")
-	latestID := seed(t, db, "fp1", StateOpen, base.Add(24*time.Hour), nil, "inc-0000000000000002")
-
-	applyMigrations(t, db, "0006_triage.sql")
-	snap := snapshot(t, db)
-	if len(snap) != 2 || snap[0].ID != oldID || snap[0].State != TriageClosed || snap[0].Events != 2 || snap[1].ID != latestID || snap[1].State != TriageNew || snap[1].Events != 1 {
-		t.Fatalf("after 0006: %+v", snap)
-	}
-	for _, id := range []int64{oldID, latestID} {
-		if n := scalar[int](t, db, `SELECT count(*) FROM incident_events WHERE incident_id = $1 AND from_state IS NULL AND to_state = 'new'`, id); n != 1 {
-			t.Fatalf("incident %d has %d creation events", id, n)
-		}
-	}
-	if n := scalar[int](t, db, `SELECT count(*) FROM incident_events WHERE incident_id = $1 AND from_state = 'new' AND to_state = 'closed' AND actor_class = 'system'`, oldID); n != 1 {
-		t.Fatalf("superseded incident has %d close events", n)
-	}
-	if !scalar[time.Time](t, db, `SELECT triage_at FROM incidents WHERE id = $1`, latestID).Equal(base.Add(24 * time.Hour)) {
-		t.Fatal("existing incident's triage_at is not its created_at")
-	}
-
-	applyMigrations(t, db, "0006_triage.sql")
-	if again := snapshot(t, db); !reflect.DeepEqual(again, snap) {
-		t.Fatalf("rerunning 0006 changed rows: %+v -> %+v", snap, again)
-	}
-
-	s := NewTriageStore(db)
 	human := auth.Actor{Name: "sam", Class: auth.ClassHuman}
+	llm := auth.Actor{Name: "investigator", Class: auth.ClassLLM}
+
+	t.Run("0006 backfills events and closes superseded incidents", func(t *testing.T) {
+		db := srv.db(t, allMigrations[:5]...)
+		base := time.Now().UTC().Add(-90 * 24 * time.Hour).Truncate(time.Second)
+		oldID := seed(t, db, "fp1", StateResolved, base, ptr(base.Add(time.Hour)), "inc-0000000000000001")
+		latestID := seed(t, db, "fp1", StateOpen, base.Add(24*time.Hour), nil, "inc-0000000000000002")
+
+		applyMigrations(t, db, "0006_triage.sql")
+		snap := snapshot(t, db)
+		if len(snap) != 2 || snap[0].ID != oldID || snap[0].State != TriageClosed || snap[0].Events != 2 || snap[1].ID != latestID || snap[1].State != TriageNew || snap[1].Events != 1 {
+			t.Fatalf("after 0006: %+v", snap)
+		}
+		for _, id := range []int64{oldID, latestID} {
+			if n := scalar[int](t, db, `SELECT count(*) FROM incident_events WHERE incident_id = $1 AND from_state IS NULL AND to_state = 'new'`, id); n != 1 {
+				t.Fatalf("incident %d has %d creation events", id, n)
+			}
+		}
+		if n := scalar[int](t, db, `SELECT count(*) FROM incident_events WHERE incident_id = $1 AND from_state = 'new' AND to_state = 'closed' AND actor_class = 'system'`, oldID); n != 1 {
+			t.Fatalf("superseded incident has %d close events", n)
+		}
+		if !scalar[time.Time](t, db, `SELECT triage_at FROM incidents WHERE id = $1`, latestID).Equal(base.Add(24 * time.Hour)) {
+			t.Fatal("existing incident's triage_at is not its created_at")
+		}
+
+		applyMigrations(t, db, "0006_triage.sql")
+		if again := snapshot(t, db); !reflect.DeepEqual(again, snap) {
+			t.Fatalf("rerunning 0006 changed rows: %+v -> %+v", snap, again)
+		}
+	})
 
 	t.Run("reopen while another is active conflicts", func(t *testing.T) {
-		_, _, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000001", To: TriageInvestigating, Actor: human})
+		db := srv.db(t, allMigrations...)
+		start := time.Now().UTC().Add(-48 * time.Hour)
+		oldID := seed(t, db, "fp-conflict", StateResolved, start, ptr(start.Add(time.Hour)), "inc-0000000000000011")
+		seed(t, db, "fp-conflict", StateOpen, start.Add(24*time.Hour), nil, "inc-0000000000000012")
+		exec(t, db, `UPDATE incidents SET triage_state = 'closed' WHERE id = $1`, oldID)
+		_, _, err := NewTriageStore(db).Triage(ctx, Transition{Ref: "inc-0000000000000011", To: TriageInvestigating, Actor: human})
 		if !errors.Is(err, ErrConflict) {
 			t.Fatalf("err = %v, want conflict", err)
 		}
@@ -152,6 +189,8 @@ func TestIntegrationTriageSchema(t *testing.T) {
 	})
 
 	t.Run("stale wont_fix and pagination", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		s := NewTriageStore(db)
 		now := time.Now().UTC()
 		stale := seed(t, db, "fp-stale", StateOpen, now.Add(-60*24*time.Hour), nil, "inc-0000000000000003")
 		recent := seed(t, db, "fp-recent", StateOpen, now.Add(-20*24*time.Hour), nil, "inc-0000000000000004")
@@ -186,8 +225,9 @@ func TestIntegrationTriageSchema(t *testing.T) {
 	})
 
 	t.Run("triage heals a missing creation event", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
 		id := seed(t, db, "fp-old-replica", StateOpen, time.Now().UTC(), nil, "inc-0000000000000007")
-		if _, _, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000007", To: TriageInvestigating, Actor: human}); err != nil {
+		if _, _, err := NewTriageStore(db).Triage(ctx, Transition{Ref: "inc-0000000000000007", To: TriageInvestigating, Actor: human}); err != nil {
 			t.Fatal(err)
 		}
 		if got := scalar[string](t, db, `SELECT string_agg(coalesce(from_state, '-') || '>' || to_state, ',' ORDER BY id) FROM incident_events WHERE incident_id = $1`, id); got != "->new,new>investigating" {
@@ -195,32 +235,79 @@ func TestIntegrationTriageSchema(t *testing.T) {
 		}
 	})
 
-	t.Run("refire on a duplicate closes it and opens a new incident", func(t *testing.T) {
-		llm := auth.Actor{Name: "investigator", Class: auth.ClassLLM}
-		if _, _, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000002", To: TriageDuplicate, Reason: "same as inc-0000000000000004", Actor: llm}); err != nil {
+	t.Run("refire on a firing duplicate resolves and closes it and opens a new incident", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		dupID := seed(t, db, "fp-dup", StateOpen, time.Now().UTC().Add(-time.Hour), nil, "inc-0000000000000021")
+		if _, _, err := NewTriageStore(db).Triage(ctx, Transition{Ref: "inc-0000000000000021", To: TriageDuplicate, Reason: "same as inc-0000000000000004", Actor: llm}); err != nil {
 			t.Fatal(err)
 		}
-		ev := Event{Fingerprint: "fp1", Status: statusFiring, StartsAt: time.Now().UTC().Truncate(time.Millisecond), Labels: map[string]string{"alertname": "X"}, Annotations: map[string]string{}}
-		err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
-			counts, err := processGroup(ctx, pgState{tx: tx}, []Event{ev}, time.Now())
-			if err == nil && counts[Opened] != 1 {
-				t.Errorf("outcomes = %v", counts)
-			}
-			return err
-		})
-		if err != nil {
-			t.Fatal(err)
+		ev := Event{Fingerprint: "fp-dup", Status: statusFiring, StartsAt: time.Now().UTC().Truncate(time.Millisecond), Labels: map[string]string{"alertname": "X"}, Annotations: map[string]string{}}
+		if counts := runGroup(t, db, ev); counts[Opened] != 1 {
+			t.Fatalf("outcomes = %v", counts)
 		}
-		if got := scalar[string](t, db, `SELECT triage_state FROM incidents WHERE id = $1`, latestID); got != TriageClosed {
+		if got := scalar[string](t, db, `SELECT triage_state || ':' || state FROM incidents WHERE id = $1`, dupID); got != TriageClosed+":"+StateResolved {
 			t.Fatalf("duplicate left %s", got)
 		}
-		if got := scalar[string](t, db, `SELECT string_agg(to_state || ':' || actor_class || ':' || coalesce(reason, ''), ',' ORDER BY id) FROM incident_events WHERE incident_id = $1 AND from_state IS NOT NULL`, latestID); got != "duplicate:llm:same as inc-0000000000000004,closed:system:"+DuplicateRefireReason {
+		if got := scalar[time.Time](t, db, `SELECT resolved_at FROM incidents WHERE id = $1`, dupID); !got.Equal(ev.StartsAt) {
+			t.Fatalf("duplicate resolved_at = %v, want the new episode's start %v", got, ev.StartsAt)
+		}
+		if got := scalar[string](t, db, `SELECT string_agg(to_state || ':' || actor_class || ':' || coalesce(reason, ''), ',' ORDER BY id) FROM incident_events WHERE incident_id = $1 AND from_state IS NOT NULL`, dupID); got != "duplicate:llm:same as inc-0000000000000004,closed:system:"+DuplicateRefireReason {
 			t.Fatalf("events = %s", got)
 		}
-		if n := scalar[int](t, db, `SELECT count(*) FROM incidents WHERE fingerprint = 'fp1' AND triage_state = 'new'`); n != 1 {
-			t.Fatalf("new incidents for fp1 = %d", n)
+		if got := scalar[string](t, db, `SELECT string_agg(triage_state || ':' || state, ',') FROM incidents WHERE fingerprint = 'fp-dup' AND id <> $1`, dupID); got != TriageNew+":"+StateOpen {
+			t.Fatalf("new incidents for fp-dup = %s", got)
 		}
 	})
+
+	t.Run("refire on wont_fix counts a refire, not a reopen", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		start := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Millisecond)
+		id := seed(t, db, "fp-wf", StateResolved, start, ptr(start.Add(time.Minute)), "inc-0000000000000031")
+		exec(t, db, `UPDATE incidents SET triage_state = 'wont_fix', triage_reason = 'noise' WHERE id = $1`, id)
+		ev := Event{Fingerprint: "fp-wf", Status: statusFiring, StartsAt: start.Add(time.Hour), Labels: map[string]string{"alertname": "X"}, Annotations: map[string]string{}}
+		if counts := runGroup(t, db, ev); counts[RefiredWontFix] != 1 || len(counts) != 1 {
+			t.Fatalf("outcomes = %v", counts)
+		}
+		if got := scalar[string](t, db, `SELECT format('%s:%s:%s:%s', triage_state, state, wont_fix_refires, reopen_count) FROM incidents WHERE id = $1`, id); got != "wont_fix:open:1:1" {
+			t.Fatalf("incident = %s", got)
+		}
+		if n := scalar[int](t, db, `SELECT count(*) FROM incidents WHERE fingerprint = 'fp-wf'`); n != 1 {
+			t.Fatalf("incidents for fp-wf = %d", n)
+		}
+	})
+
+	t.Run("refire goes to a reopened older incident over a newer closed one", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		start := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Millisecond)
+		older := seed(t, db, "fp-reopen", StateResolved, start, ptr(start.Add(time.Hour)), "inc-0000000000000041")
+		newer := seed(t, db, "fp-reopen", StateResolved, start.Add(24*time.Hour), ptr(start.Add(25*time.Hour)), "inc-0000000000000042")
+		exec(t, db, `UPDATE incidents SET triage_state = 'closed' WHERE fingerprint = 'fp-reopen'`)
+		if _, _, err := NewTriageStore(db).Triage(ctx, Transition{Ref: "inc-0000000000000041", To: TriageInvestigating, Actor: human}); err != nil {
+			t.Fatal(err)
+		}
+		ev := Event{Fingerprint: "fp-reopen", Status: statusFiring, StartsAt: start.Add(30 * time.Hour), Labels: map[string]string{"alertname": "X"}, Annotations: map[string]string{}}
+		if counts := runGroup(t, db, ev); counts[Reopened] != 1 || len(counts) != 1 {
+			t.Fatalf("outcomes = %v", counts)
+		}
+		if got := scalar[string](t, db, `SELECT string_agg(id || ':' || triage_state || ':' || state, ',' ORDER BY id) FROM incidents WHERE fingerprint = 'fp-reopen'`); got != fmt.Sprintf("%d:investigating:open,%d:closed:resolved", older, newer) {
+			t.Fatalf("incidents = %s", got)
+		}
+	})
+}
+
+// runGroup folds events for one fingerprint in a committed transaction, as ProcessOnce does.
+func runGroup(t *testing.T, db *pgxpool.Pool, events ...Event) map[Outcome]int {
+	t.Helper()
+	var counts map[Outcome]int
+	err := pgx.BeginFunc(context.Background(), db, func(tx pgx.Tx) error {
+		var err error
+		counts, err = processGroup(context.Background(), pgState{tx: tx}, events, time.Now())
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return counts
 }
 
 func refs(vs []View) string {

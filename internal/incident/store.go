@@ -48,10 +48,12 @@ SELECT i.id, NULL, 'new', $2, $3, i.created_at
 FROM incidents i
 WHERE i.id = $1 AND NOT EXISTS (SELECT 1 FROM incident_events e WHERE e.incident_id = i.id AND e.from_state IS NULL)`
 
-// closeDuplicateSQL closes a duplicate incident and records the event in one statement.
+// closeDuplicateSQL closes a duplicate incident and records the event in one statement; a duplicate whose resolve never
+// arrived is resolved at the new episode's start, since nothing will ever resolve a closed incident's older episode.
 const closeDuplicateSQL = `WITH closed AS (
     UPDATE incidents
-    SET triage_state = 'closed', triage_reason = $2, triage_actor = $3, triage_actor_class = $4, triage_at = now(), updated_at = now()
+    SET triage_state = 'closed', triage_reason = $2, triage_actor = $3, triage_actor_class = $4, triage_at = now(), updated_at = now(),
+        state = 'resolved', resolved_at = CASE WHEN state = 'open' THEN $5::timestamptz ELSE resolved_at END
     WHERE id = $1 AND triage_state = 'duplicate'
     RETURNING id, triage_at
 )
@@ -67,7 +69,8 @@ WHERE id = $1`
 
 const markSQL = `UPDATE inbox SET processed_at = now(), incident_id = $2 WHERE id = $1`
 
-const openCountSQL = `SELECT count(*) FROM incidents WHERE triage_state <> 'closed'`
+// countSQL counts incidents per triage state and, of those, the ones whose alert is firing.
+const countSQL = `SELECT triage_state, count(*), count(*) FILTER (WHERE state = 'open') FROM incidents GROUP BY triage_state`
 
 // lockClass keeps fingerprint locks in the two-key advisory space, apart from golib's single-key migration lock.
 const lockClass int32 = 0x61737265
@@ -84,7 +87,7 @@ type stateTx interface {
 	insert(ctx context.Context, inc *Incident) (int64, error)
 	update(ctx context.Context, inc *Incident) error
 	healCreated(ctx context.Context, id int64) error
-	closeDuplicate(ctx context.Context, id int64, reason string) error
+	closeDuplicate(ctx context.Context, id int64, reason string, at time.Time) error
 	markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error
 }
 
@@ -175,8 +178,8 @@ func (s pgState) healCreated(ctx context.Context, id int64) error {
 	return err
 }
 
-func (s pgState) closeDuplicate(ctx context.Context, id int64, reason string) error {
-	tag, err := s.tx.Exec(ctx, closeDuplicateSQL, id, reason, auth.System.Name, string(auth.System.Class))
+func (s pgState) closeDuplicate(ctx context.Context, id int64, reason string, at time.Time) error {
+	tag, err := s.tx.Exec(ctx, closeDuplicateSQL, id, reason, auth.System.Name, string(auth.System.Class), at.UTC())
 	if err != nil {
 		return err
 	}
@@ -238,11 +241,15 @@ func processGroup(ctx context.Context, st stateTx, events []Event, now time.Time
 			if err := CheckTransition(cur.TriageState, TriageClosed, auth.System, DuplicateRefireReason); err != nil {
 				return nil, err
 			}
-			if err := st.closeDuplicate(ctx, cur.ID, DuplicateRefireReason); err != nil {
+			if err := st.closeDuplicate(ctx, cur.ID, DuplicateRefireReason, ev.StartsAt); err != nil {
 				return nil, err
 			}
 			cur = cur.clone()
 			cur.TriageState = TriageClosed
+			if cur.State == StateOpen {
+				at := ev.StartsAt
+				cur.State, cur.ResolvedAt = StateResolved, &at
+			}
 		}
 		next, out := Apply(cur, ev, now)
 		if next != cur {

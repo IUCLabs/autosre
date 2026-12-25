@@ -84,7 +84,7 @@ Every API token belongs to an actor with a name and a class, which the triage ru
 api_actors:
   - name: ben
     class: human
-    approver: true      # may set will_fix and wont_fix
+    approver: true      # may set will_fix and wont_fix, and reopen wont_fix
   - name: investigator
     class: llm
 ```
@@ -123,7 +123,7 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 - Firing with no incident opens one; firing while firing attaches. A resolve sets the alert status to `resolved` with the alert's `endsAt` as `resolved_at`; it never changes the triage state.
 - A refire on an incident that is not `closed` attaches to it however long ago it resolved, and bumps `reopen_count`. Once the incident is `closed`, a new episode opens a new incident.
 - A refire on a `wont_fix` incident also bumps `wont_fix_refires` and raises nothing; it is recorded as outcome `refired_wont_fix` (or `refired_wont_fix_resolved`), not as a reopen.
-- A `duplicate` incident keeps its own episode's events but takes no new episode: the next one makes `autosre` close it (with an `incident_events` row, reason `new alert episode after duplicate`) and opens a new incident.
+- A `duplicate` incident keeps its own episode's events but takes no new episode: the next one makes `autosre` close it (with an `incident_events` row, reason `new alert episode after duplicate`) and opens a new incident. If the duplicate's alert was still `firing` (its resolve never arrived), it is also set `resolved` with the new episode's start as `resolved_at`, since nothing else would resolve it.
 - A resolve with no incident (its firing was missed or has not been processed yet) records an incident that is already resolved.
 - An event older than the latest incident's first alert, ignored because it belongs to an earlier incident, is marked processed with no `incident_id`.
 - Fingerprints are locked in advisory-lock-key order (then fingerprint), so two replicas never take two colliding keys in opposite orders.
@@ -131,10 +131,11 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 
 | Metric | Labels |
 | --- | --- |
-| `autosre_incidents_open` | - (gauge: incidents not `closed`, read from the database after each pass) |
+| `autosre_incidents_firing` | - (gauge: incidents whose alert is firing, read from the database after each pass) |
+| `autosre_incidents_active` | `triage_state` (gauge: incidents not `closed`, by triage state, read from the database after each pass) |
 | `autosre_incidents_opened_total` | - (includes incidents recorded already resolved) |
 | `autosre_incidents_reopened_total` | - (refires on `wont_fix` incidents are not counted) |
-| `autosre_incidents_resolved_total` | - (per replica and reset on restart, so use the gauge for the open count) |
+| `autosre_incidents_resolved_total` | - (per replica and reset on restart, so use the gauges for current counts) |
 | `autosre_incidents_processing_errors_total` | `stage` (`batch`: nothing committed; `fingerprint`: one fingerprint's rows left pending) |
 | `autosre_incidents_inbox_rows_processed_total` | `outcome` (`ignored`, `attached`, `opened`, `reopened`, `resolved`, `opened_resolved`, `reopened_resolved`, `refired_wont_fix`, `refired_wont_fix_resolved`) |
 
@@ -145,7 +146,7 @@ Both endpoints take any API token (`Authorization: Bearer <token>`); the token's
 | State | Meaning | Reached from | Who may set it |
 | --- | --- | --- | --- |
 | `new` | Raised, nobody has looked | (creation) | autosre |
-| `investigating` | Being looked at | `new`, `needs_info`; `fixed`; reopen from `wont_fix`, `duplicate`, `closed` | `llm` and `human` from `new`/`needs_info`; `human` from `fixed` and on reopen |
+| `investigating` | Being looked at | `new`, `needs_info`; `fixed`; reopen from `wont_fix`, `duplicate`, `closed` | `llm` and `human` from `new`/`needs_info`; `human` from `fixed` and on reopen from `duplicate`/`closed`; `human` approver only on reopen from `wont_fix` |
 | `needs_info` | Blocked on a question | `investigating` | `llm`, `human` |
 | `will_fix` | Accepted; issues will be raised | `new`, `investigating`, `needs_info` | `human` approver only |
 | `wont_fix` | Declined | `new`, `investigating`, `needs_info` | `human` approver only |
@@ -173,7 +174,7 @@ Both endpoints take any API token (`Authorization: Bearer <token>`); the token's
 | `409` | the move is not allowed from the current state, `expected_state` did not match, or reopening would give the alert a second open incident |
 | `503` | the store failed |
 
-Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_actor_class` and `triage_at` on the incident and inserts an `incident_events` row with the old and new state, actor, class, reason and time, in one transaction.
+Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_actor_class` and `triage_at` on the incident and inserts an `incident_events` row with the old and new state, actor, class, reason and time, in one transaction. The move takes the alert's fingerprint lock before the incident's row lock, the same order as the incident processor, so a triage call and a processing pass on the same alert run one after the other.
 
 `GET /api/v1/incidents` lists incidents newest first. Query parameters, all optional; unknown or repeated ones are refused:
 

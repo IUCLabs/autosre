@@ -26,10 +26,19 @@ type triageDB struct {
 	events  [][]any
 	healed  [][]any
 	updErr  error
+	locks   [][]any
 }
 
 func (d *triageDB) handler(sql string, args []any) ([][]any, error) {
 	switch sql {
+	case fingerprintSQL:
+		if args[0] != testRef || d.row == nil {
+			return nil, nil
+		}
+		return [][]any{{"fp-x"}}, nil
+	case lockSQL:
+		d.locks = append(d.locks, args)
+		return [][]any{{}}, nil
 	case byRefSQL:
 		if args[0] != testRef || d.row == nil {
 			return nil, nil
@@ -80,6 +89,12 @@ func TestTriageStoreRecordsTransitionAndEvent(t *testing.T) {
 	}
 	if got := db.Log(); got[0] != "begin" || got[len(got)-1] != "commit" {
 		t.Fatalf("not one committed transaction: %q", got)
+	}
+	if got := db.Log()[1:4]; !reflect.DeepEqual(got, []string{fingerprintSQL, lockSQL, byRefSQL}) {
+		t.Fatalf("fingerprint lock not taken before the row lock: %q", got)
+	}
+	if !reflect.DeepEqual(d.locks, [][]any{{lockClass, lockKey("fp-x")}}) {
+		t.Fatalf("lock args = %v, want the processor's fingerprint lock", d.locks)
 	}
 }
 

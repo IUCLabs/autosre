@@ -311,20 +311,31 @@ func TestNewRefIsRandom(t *testing.T) {
 	}
 }
 
-func TestRefreshOpenReadsTable(t *testing.T) {
+func TestRefreshCountsReadsTable(t *testing.T) {
+	rows := [][]any{{TriageNew, int64(3), int64(2)}, {TriageWontFix, int64(4), int64(1)}, {TriageClosed, int64(9), int64(1)}}
 	db := &pgfake.DB{Handler: func(sql string, _ []any) ([][]any, error) {
-		if sql == openCountSQL {
-			return [][]any{{int64(3)}}, nil
+		if sql == countSQL {
+			return rows, nil
 		}
 		return nil, nil
 	}}
 	p, m := newTestProcessor(t, db, 10)
-	p.RefreshOpen(context.Background())
-	if got := testutil.ToFloat64(m.open); got != 3 {
-		t.Fatalf("open gauge = %v, want 3", got)
+	m.active.WithLabelValues(TriageInvestigating).Set(5)
+	p.RefreshCounts(context.Background())
+	if got := testutil.ToFloat64(m.firing); got != 4 {
+		t.Fatalf("firing gauge = %v, want 4", got)
 	}
-	if !strings.Contains(openCountSQL, "triage_state <> 'closed'") {
-		t.Fatal("open count must read not-closed incidents")
+	want := map[string]float64{TriageNew: 3, TriageWontFix: 4, TriageInvestigating: 0}
+	for s, n := range want {
+		if got := testutil.ToFloat64(m.active.WithLabelValues(s)); got != n {
+			t.Fatalf("active{%s} = %v, want %v", s, got, n)
+		}
+	}
+	if n := testutil.CollectAndCount(m.active); n != len(TriageStates)-1 {
+		t.Fatalf("active has %d series, want every state but closed", n)
+	}
+	if !strings.Contains(countSQL, "FILTER (WHERE state = 'open')") {
+		t.Fatal("firing must count incidents whose alert is open")
 	}
 }
 

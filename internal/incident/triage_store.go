@@ -93,6 +93,9 @@ LIMIT $8`
 
 const cursorSQL = `SELECT id FROM incidents WHERE ref = $1`
 
+// fingerprintSQL finds the alert to lock; a ref's fingerprint never changes, so it needs no row lock.
+const fingerprintSQL = `SELECT fingerprint FROM incidents WHERE ref = $1`
+
 const byRefSQL = `SELECT ` + viewCols + `
 FROM incidents
 WHERE ref = $1
@@ -188,11 +191,23 @@ func (s *TriageStore) List(ctx context.Context, f Filter) ([]View, error) {
 	return out, err
 }
 
-// Triage applies t under the incident's row lock and records the event; a move to the current state changes nothing and returns false.
+// Triage applies t under the alert's fingerprint lock and the incident's row lock, taken in the processor's order so its
+// latest-incident pick never waits on a row this changes; it records the event, and a move to the current state changes nothing and returns false.
 func (s *TriageStore) Triage(ctx context.Context, t Transition) (View, bool, error) {
 	var v View
 	changed := false
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var fp string
+		err := tx.QueryRow(ctx, fingerprintSQL, t.Ref).Scan(&fp)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if err := (pgState{tx: tx}).lock(ctx, fp); err != nil {
+			return err
+		}
 		cur, err := scanView(tx.QueryRow(ctx, byRefSQL, t.Ref))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound

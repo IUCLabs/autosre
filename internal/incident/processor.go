@@ -82,7 +82,7 @@ func (p *Processor) Run(ctx context.Context) {
 		if err == nil && st.Claimed == p.batch && st.FailedGroups == 0 {
 			continue
 		}
-		p.RefreshOpen(ctx)
+		p.RefreshCounts(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -127,21 +127,39 @@ func (p *Processor) ProcessOnce(ctx context.Context) (Stats, error) {
 	return st, nil
 }
 
-// RefreshOpen sets the open-incidents gauge (not closed) from the table, since counters cannot tell an open incident from a closed one.
-func (p *Processor) RefreshOpen(ctx context.Context) {
+// RefreshCounts sets the firing and active-by-triage-state gauges from the table, since counters cannot tell what is still open.
+func (p *Processor) RefreshCounts(ctx context.Context) {
 	tctx, cancel := context.WithTimeout(ctx, processTimeout)
 	defer cancel()
-	var n int64
+	active := map[string]int64{}
+	var firing int64
 	err := pgx.BeginFunc(tctx, p.db, func(tx pgx.Tx) error {
-		return tx.QueryRow(tctx, openCountSQL).Scan(&n)
+		rows, err := tx.Query(tctx, countSQL)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var state string
+			var n, f int64
+			if err := rows.Scan(&state, &n, &f); err != nil {
+				return err
+			}
+			active[state] = n
+			firing += f
+		}
+		return rows.Err()
 	})
 	if err != nil {
 		if ctx.Err() == nil {
-			p.log.Debug("open incident count failed", "err", err)
+			p.log.Debug("incident count failed", "err", err)
 		}
 		return
 	}
-	p.metrics.open.Set(float64(n))
+	p.metrics.firing.Set(float64(firing))
+	for _, s := range activeStates() {
+		p.metrics.active.WithLabelValues(s).Set(float64(active[s]))
+	}
 }
 
 func (p *Processor) processSavepoint(ctx context.Context, tx pgx.Tx, events []Event, now time.Time, st *Stats) error {

@@ -225,7 +225,7 @@ func (m *memState) healCreated(_ context.Context, id int64) error {
 	return m.fail("heal")
 }
 
-func (m *memState) closeDuplicate(_ context.Context, id int64, reason string) error {
+func (m *memState) closeDuplicate(_ context.Context, id int64, reason string, at time.Time) error {
 	if err := m.fail("close"); err != nil {
 		return err
 	}
@@ -234,6 +234,9 @@ func (m *memState) closeDuplicate(_ context.Context, id int64, reason string) er
 		return errors.New("closed an incident that is not a duplicate")
 	}
 	inc.TriageState = TriageClosed
+	if inc.State == StateOpen {
+		inc.State, inc.ResolvedAt = StateResolved, &at
+	}
 	m.closures = append(m.closures, fmt.Sprintf("%d %s->%s %s", id, TriageDuplicate, TriageClosed, reason))
 	return nil
 }
@@ -439,9 +442,19 @@ func TestProcessGroupRefireOnDuplicateOpensNew(t *testing.T) {
 		t.Fatal("refire rows not linked to the new incident")
 	}
 
+	if r := m.incidents[0].ResolvedAt; r == nil || !r.Equal(end) {
+		t.Fatalf("resolved duplicate's resolved_at changed: %v", r)
+	}
+
 	m.incidents[1].TriageState = TriageDuplicate
+	if m.incidents[1].State != StateOpen {
+		t.Fatal("want the second incident still firing")
+	}
 	if got := m.run(t, []Event{withID(resolvedEv(at(3*time.Hour), ptr(at(4*time.Hour))), 6)}); got[OpenedResolved] != 1 || len(m.incidents) != 3 || m.incidents[1].TriageState != TriageClosed {
 		t.Fatalf("unseen resolved episode on duplicate: %v %+v", got, m.incidents)
+	}
+	if inc := m.incidents[1]; inc.State != StateResolved || inc.ResolvedAt == nil || !inc.ResolvedAt.Equal(at(3*time.Hour)) {
+		t.Fatalf("firing duplicate closed on a new episode was not resolved at its start: %+v", inc)
 	}
 }
 
