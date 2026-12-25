@@ -243,12 +243,48 @@ func TestIncidentSettings(t *testing.T) {
 	}
 }
 
-// incident_cooldown is unused but configs from earlier releases still set it, so it must load with any value.
-func TestIncidentCooldownIsAcceptedAndIgnored(t *testing.T) {
-	for _, v := range []string{"30m", "0s", "500ms", "300h"} {
-		if _, err := Load(writeFile(t, "incident_cooldown: "+v+"\n"), env(map[string]string{"AUTOSRE_INCIDENT_COOLDOWN": "soon"})); err != nil {
-			t.Fatalf("incident_cooldown %s rejected: %v", v, err)
+// incident_cooldown is how long a fixed incident's alert must stay resolved before it is closed.
+func TestIncidentCooldown(t *testing.T) {
+	if d := Default().IncidentCooldown; d != time.Hour {
+		t.Fatalf("default incident_cooldown = %s", d)
+	}
+	for v, want := range map[string]time.Duration{"30m": 30 * time.Minute, "0s": 0, "168h": 7 * 24 * time.Hour} {
+		cfg, err := Load(writeFile(t, "incident_cooldown: "+v+"\n"), env(nil))
+		if err != nil || cfg.IncidentCooldown != want {
+			t.Fatalf("incident_cooldown %s: %s, %v", v, cfg.IncidentCooldown, err)
 		}
+	}
+	cfg, err := Load(writeFile(t, "incident_cooldown: 30m\n"), env(map[string]string{"AUTOSRE_INCIDENT_COOLDOWN": "2h"}))
+	if err != nil || cfg.IncidentCooldown != 2*time.Hour {
+		t.Fatalf("env override: %s, %v", cfg.IncidentCooldown, err)
+	}
+	for _, bad := range []map[string]string{
+		{"AUTOSRE_INCIDENT_COOLDOWN": "soon"},
+		{"AUTOSRE_INCIDENT_COOLDOWN": "500ms"},
+		{"AUTOSRE_INCIDENT_COOLDOWN": "300h"},
+		{"AUTOSRE_INCIDENT_COOLDOWN": "-1m"},
+	} {
+		if _, err := Load("", env(bad)); err == nil || !strings.Contains(err.Error(), "INCIDENT_COOLDOWN") && !strings.Contains(err.Error(), "incident_cooldown") {
+			t.Errorf("%v: err = %v", bad, err)
+		}
+	}
+}
+
+func TestIssuePollInterval(t *testing.T) {
+	if d := Default().IssuePollInterval; d != 5*time.Minute {
+		t.Fatalf("default issue_poll_interval = %s", d)
+	}
+	cfg, err := Load(writeFile(t, "issue_poll_interval: 3m\n"), env(map[string]string{"AUTOSRE_ISSUE_POLL_INTERVAL": "150s"}))
+	if err != nil || cfg.IssuePollInterval != 150*time.Second {
+		t.Fatalf("issue_poll_interval = %s, %v", cfg.IssuePollInterval, err)
+	}
+	for _, d := range []string{"100ms", "1s", "1m", "119s"} {
+		if _, err := Load(writeFile(t, "issue_poll_interval: "+d+"\n"), env(nil)); err == nil || !strings.Contains(err.Error(), "at least 2m0s") {
+			t.Fatalf("poll interval %s: %v", d, err)
+		}
+	}
+	if cfg, err := Load(writeFile(t, "issue_poll_interval: 2m\n"), env(nil)); err != nil || cfg.IssuePollInterval != 2*time.Minute {
+		t.Fatalf("two minute poll interval: %s, %v", cfg.IssuePollInterval, err)
 	}
 }
 

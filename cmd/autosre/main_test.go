@@ -18,6 +18,7 @@ import (
 
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/config"
+	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/pgfake"
 	"github.com/IUCLabs/autosre/internal/server"
 )
@@ -124,8 +125,8 @@ func TestNewIssues(t *testing.T) {
 	cfg := config.Default()
 	cfg.APIToken = "0123456789abcdef-api"
 	srv := newSrv()
-	if w, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w != nil || err != nil {
-		t.Fatalf("disabled writer built: %v %v", w, err)
+	if w, reg, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w != nil || reg != nil || err != nil {
+		t.Fatalf("disabled writer built: %v %v %v", w, reg, err)
 	}
 	if code := apiStatus(srv); code != http.StatusNotFound {
 		t.Fatalf("api mounted with no provider: %d", code)
@@ -137,15 +138,19 @@ func TestNewIssues(t *testing.T) {
 	cfg.GitHubAppID, cfg.GitHubInstallationID = "123", 9
 	cfg.GitHubPrivateKey = string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}))
 	srv = newSrv()
-	if w, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w == nil || err != nil {
+	if w, reg, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w == nil || reg == nil || err != nil {
 		t.Fatalf("env key: %v", err)
+	} else if p, ok := reg.Get("github"); !ok {
+		t.Fatal("github provider not registered")
+	} else if _, ok := p.(provider.StatusReader); !ok {
+		t.Fatal("github provider cannot be polled")
 	}
 	if code := apiStatus(srv); code != http.StatusUnauthorized {
 		t.Fatalf("api not mounted with a token: %d", code)
 	}
 	cfg.APIToken = ""
 	srv = newSrv()
-	if w, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w == nil || err != nil {
+	if w, _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w == nil || err != nil {
 		t.Fatalf("writer without api token: %v", err)
 	}
 	if code := apiStatus(srv); code != http.StatusNotFound {
@@ -153,13 +158,13 @@ func TestNewIssues(t *testing.T) {
 	}
 	cfg.APIToken = "0123456789abcdef-api"
 	cfg.IssueAllowedRepos = map[string][]string{"github": {"not-a-repo"}}
-	if _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil {
+	if _, _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil {
 		t.Fatal("invalid github target accepted")
 	}
 	cfg.IssueAllowedRepos = nil
 	cfg.GitHubPrivateKey = ""
 	cfg.GitHubPrivateKeyFile = filepath.Join(t.TempDir(), "absent.pem")
-	if _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil {
+	if _, _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil {
 		t.Fatal("missing key file accepted")
 	}
 	p := filepath.Join(t.TempDir(), "bad.pem")
@@ -167,7 +172,7 @@ func TestNewIssues(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.GitHubPrivateKeyFile = p
-	if _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil || strings.Contains(err.Error(), "MIIsecret") {
+	if _, _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil || strings.Contains(err.Error(), "MIIsecret") {
 		t.Fatalf("bad key: %v", err)
 	}
 }

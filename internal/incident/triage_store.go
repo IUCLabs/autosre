@@ -20,6 +20,8 @@ var (
 	ErrStale = errors.New("incident is not in the expected state")
 	// ErrConflict means reopening would give the alert a second open incident, or the incident is not the alert's newest.
 	ErrConflict = errors.New("another incident for this alert is open or newer")
+	// ErrNotReady means a system move's precondition no longer held once the incident was locked, so nothing changed.
+	ErrNotReady = errors.New("incident is no longer ready for this move")
 	// ErrUnknownCursor means the list's before ref names no incident.
 	ErrUnknownCursor = errors.New("before names no incident")
 	// ErrTargetRequired means a move to duplicate named no incident it duplicates.
@@ -118,6 +120,9 @@ type Transition struct {
 	// DuplicateOf is the ref of the incident a move to duplicate names; it is required for that move and refused for any other.
 	DuplicateOf string
 	Actor       auth.Actor
+	// ready, when set, is a query on the locked incident's id (then readyArgs) that must return true, else ErrNotReady.
+	ready     string
+	readyArgs []any
 }
 
 const viewCols = `id, ref, state, labels, annotations, first_starts_at, episode_starts_at, resolved_at, reopen_count, wont_fix_refires,
@@ -457,6 +462,15 @@ func (s *TriageStore) Triage(ctx context.Context, t Transition) (View, bool, err
 			}
 			v = views[0]
 			return nil
+		}
+		if t.ready != "" {
+			var ok bool
+			if err := tx.QueryRow(ctx, t.ready, append([]any{cur.ID}, t.readyArgs...)...).Scan(&ok); err != nil {
+				return err
+			}
+			if !ok {
+				return ErrNotReady
+			}
 		}
 		if err := CheckTransition(cur.TriageState, t.To, t.Actor, t.Reason); err != nil {
 			return err

@@ -35,14 +35,17 @@ type Fake struct {
 	issues       map[string][]Issue
 	creates      int
 	searches     int
+	polls        int
+	statuses     map[string]provider.Status
 	blockedUntil time.Time
 	createHook   func(n int) *Result
 	searchHook   func(n int) *Result
+	pollHook     func(n int) *Result
 }
 
 // New builds a Fake named name.
 func New(name string, now func() time.Time) *Fake {
-	return &Fake{ProviderName: name, Now: now, issues: map[string][]Issue{}}
+	return &Fake{ProviderName: name, Now: now, issues: map[string][]Issue{}, statuses: map[string]provider.Status{}}
 }
 
 func (f *Fake) Name() string { return f.ProviderName }
@@ -68,6 +71,47 @@ func (f *Fake) OnSearch(h func(n int) *Result) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.searchHook = h
+}
+
+// OnPoll sets a hook called with the 1-based status read count.
+func (f *Fake) OnPoll(h func(n int) *Result) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pollHook = h
+}
+
+// SetStatus sets what IssueStatus reports for the issue at path with id; issues default to open.
+func (f *Fake) SetStatus(path, id string, st provider.Status) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.statuses[path+"#"+id] = st
+}
+
+// IssueStatus makes the Fake a provider.StatusReader.
+func (f *Fake) IssueStatus(_ context.Context, path, id string) (provider.Status, error) {
+	if err := f.blocked(provider.StagePoll); err != nil {
+		return provider.Status{}, err
+	}
+	f.mu.Lock()
+	f.polls++
+	n, hook := f.polls, f.pollHook
+	f.mu.Unlock()
+	if hook != nil {
+		if res := hook(n); res != nil {
+			f.rateLimited(res.Err)
+			return provider.Status{}, res.Err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.statuses[path+"#"+id], nil
+}
+
+// Polls counts status reads, including failed ones.
+func (f *Fake) Polls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.polls
 }
 
 // Block makes the provider refuse calls for d, as after a rate limit.
