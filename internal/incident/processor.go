@@ -40,6 +40,8 @@ type Stats struct {
 	Claimed      int
 	FailedGroups int
 	Outcomes     map[Outcome]int
+	// ClosedResolved counts closed incidents still firing that a new episode resolved.
+	ClosedResolved int
 }
 
 // NewProcessor builds a Processor; it does nothing until Run.
@@ -119,7 +121,7 @@ func (p *Processor) ProcessOnce(ctx context.Context) (Stats, error) {
 		}
 		return Stats{}, err
 	}
-	p.metrics.record(st.Outcomes)
+	p.metrics.record(st.Outcomes, st.ClosedResolved)
 	p.metrics.errors.WithLabelValues(stageFingerprint).Add(float64(st.FailedGroups))
 	if st.Claimed > 0 {
 		p.log.Debug("incident batch committed", "claimed", st.Claimed, "failed_fingerprints", st.FailedGroups)
@@ -167,7 +169,7 @@ func (p *Processor) processSavepoint(ctx context.Context, tx pgx.Tx, events []Ev
 	if err != nil {
 		return err
 	}
-	counts, err := processGroup(ctx, pgState{tx: sp}, events, now)
+	counts, closedResolved, err := processGroup(ctx, pgState{tx: sp}, events, now)
 	if err != nil {
 		if rbErr := sp.Rollback(ctx); rbErr != nil {
 			return errors.Join(err, rbErr)
@@ -183,5 +185,6 @@ func (p *Processor) processSavepoint(ctx context.Context, tx pgx.Tx, events []Ev
 	for o, n := range counts {
 		st.Outcomes[o] += n
 	}
+	st.ClosedResolved += closedResolved
 	return nil
 }

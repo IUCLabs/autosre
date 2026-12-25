@@ -342,12 +342,16 @@ func TestRefreshCountsReadsTable(t *testing.T) {
 // Refires on a wont_fix incident are counted per outcome but are not reopens.
 func TestMetricsWontFixRefiresAreNotReopens(t *testing.T) {
 	m := NewMetrics(prometheus.NewRegistry())
-	m.record(map[Outcome]int{Reopened: 1, ReopenedResolved: 1, RefiredWontFix: 2, RefiredWontFixResolved: 3})
+	m.record(map[Outcome]int{Reopened: 1, ReopenedResolved: 1, RefiredWontFix: 2, RefiredWontFixResolved: 3}, 0)
 	if got := testutil.ToFloat64(m.reopened); got != 2 {
 		t.Fatalf("reopened = %v, want 2", got)
 	}
 	if got := testutil.ToFloat64(m.resolved); got != 4 {
 		t.Fatalf("resolved = %v, want 4", got)
+	}
+	m.record(map[Outcome]int{}, 2)
+	if got := testutil.ToFloat64(m.resolved); got != 6 {
+		t.Fatalf("resolved = %v after two closed firing incidents resolved, want 6", got)
 	}
 	if testutil.ToFloat64(m.processed.WithLabelValues("refired_wont_fix")) != 2 || testutil.ToFloat64(m.processed.WithLabelValues("refired_wont_fix_resolved")) != 3 {
 		t.Fatal("wont_fix refires not counted by outcome")

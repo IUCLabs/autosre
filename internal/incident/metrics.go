@@ -39,7 +39,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}),
 		resolved: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "autosre_incidents_resolved_total",
-			Help: "Incidents whose alert resolved.",
+			Help: "Incidents whose alert resolved, including closed ones still firing that the next episode resolved.",
 		}),
 		errors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "autosre_incidents_processing_errors_total",
@@ -63,7 +63,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	return m
 }
 
-func (m *Metrics) record(outcomes map[Outcome]int) {
+func (m *Metrics) record(outcomes map[Outcome]int, closedResolved int) {
+	m.resolved.Add(float64(closedResolved))
 	for o, n := range outcomes {
 		f := float64(n)
 		m.processed.WithLabelValues(o.String()).Add(f)

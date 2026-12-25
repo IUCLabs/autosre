@@ -18,8 +18,8 @@ var (
 	ErrNotFound = errors.New("incident not found")
 	// ErrStale means the caller expected a different current state, so it acted on an old view.
 	ErrStale = errors.New("incident is not in the expected state")
-	// ErrConflict means reopening would give the alert a second open incident.
-	ErrConflict = errors.New("another open incident exists for this alert")
+	// ErrConflict means reopening would give the alert a second open incident, or the incident is not the alert's newest.
+	ErrConflict = errors.New("another incident for this alert is open or newer")
 	// ErrUnknownCursor means the list's before ref names no incident.
 	ErrUnknownCursor = errors.New("before names no incident")
 )
@@ -95,6 +95,9 @@ const cursorSQL = `SELECT id FROM incidents WHERE ref = $1`
 
 // fingerprintSQL finds the alert to lock; a ref's fingerprint never changes, so it needs no row lock.
 const fingerprintSQL = `SELECT fingerprint FROM incidents WHERE ref = $1`
+
+// newerSQL tells whether the alert has an incident newer than the one being reopened; the processor only ever follows the newest.
+const newerSQL = `SELECT EXISTS (SELECT 1 FROM incidents WHERE fingerprint = $1 AND id > $2)`
 
 const byRefSQL = `SELECT ` + viewCols + `
 FROM incidents
@@ -227,6 +230,15 @@ func (s *TriageStore) Triage(ctx context.Context, t Transition) (View, bool, err
 		}
 		if err := CheckTransition(cur.TriageState, t.To, t.Actor, t.Reason); err != nil {
 			return err
+		}
+		if cur.TriageState == TriageClosed {
+			var newer bool
+			if err := tx.QueryRow(ctx, newerSQL, fp, cur.ID).Scan(&newer); err != nil {
+				return err
+			}
+			if newer {
+				return ErrConflict
+			}
 		}
 		if _, err := tx.Exec(ctx, healCreatedSQL, cur.ID, auth.System.Name, string(auth.System.Class)); err != nil {
 			return err

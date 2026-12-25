@@ -25,7 +25,7 @@ FOR UPDATE SKIP LOCKED`
 // lockSQL serialises one fingerprint across replicas even before it has an incident row to lock.
 const lockSQL = `SELECT pg_advisory_xact_lock($1::int4, $2::int4)`
 
-// latestSQL prefers the open incident, so one reopened by a person still takes refires when a newer closed one exists.
+// latestSQL prefers the open incident; Triage reopens only the newest, so this guards rows that predate that rule.
 const latestSQL = `SELECT id, state, labels, annotations, first_starts_at, episode_starts_at, resolved_at, reopen_count, triage_state, wont_fix_refires
 FROM incidents
 WHERE fingerprint = $1
@@ -215,32 +215,34 @@ func nullTime(t *time.Time) any {
 	return t.UTC()
 }
 
-// processGroup applies one fingerprint's events in alert-time order under its lock.
-func processGroup(ctx context.Context, st stateTx, events []Event, now time.Time) (map[Outcome]int, error) {
+// processGroup applies one fingerprint's events in alert-time order under its lock; it also returns how many closed,
+// still firing incidents it resolved, which no event's outcome counts.
+func processGroup(ctx context.Context, st stateTx, events []Event, now time.Time) (map[Outcome]int, int, error) {
 	if len(events) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	fp := events[0].Fingerprint
 	if err := st.lock(ctx, fp); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	cur, err := st.latest(ctx, fp)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if cur != nil {
 		if err := st.healCreated(ctx, cur.ID); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	counts := map[Outcome]int{}
+	closedResolved := 0
 	for _, ev := range events {
 		if cur != nil && cur.SupersededBy(ev) {
 			if err := CheckTransition(cur.TriageState, TriageClosed, auth.System, DuplicateRefireReason); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			if err := st.closeDuplicate(ctx, cur.ID, DuplicateRefireReason); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			cur = cur.clone()
 			cur.TriageState = TriageClosed
@@ -248,21 +250,22 @@ func processGroup(ctx context.Context, st stateTx, events []Event, now time.Time
 		if cur != nil && cur.Unresolved(ev) {
 			next := cur.resolvedAt(ev.StartsAt)
 			if err := st.update(ctx, next); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			cur = next
+			closedResolved++
 		}
 		next, out := Apply(cur, ev, now)
 		if next != cur {
 			if next.ID == 0 {
 				id, err := st.insert(ctx, next)
 				if err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 				next.ID = id
 			} else {
 				if err := st.update(ctx, next); err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 			}
 			cur = next
@@ -273,9 +276,9 @@ func processGroup(ctx context.Context, st stateTx, events []Event, now time.Time
 			incID = &cur.ID
 		}
 		if err := st.markProcessed(ctx, ev.InboxID, incID); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		counts[out]++
 	}
-	return counts, nil
+	return counts, closedResolved, nil
 }

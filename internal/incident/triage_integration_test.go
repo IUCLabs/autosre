@@ -285,20 +285,50 @@ func TestIntegrationTriage(t *testing.T) {
 		}
 	})
 
-	t.Run("refire goes to a reopened older incident over a newer closed one", func(t *testing.T) {
+	t.Run("only the newest closed incident can be reopened and refires go to it", func(t *testing.T) {
 		db := srv.db(t, allMigrations...)
 		start := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Millisecond)
 		older := seedTriaged(t, db, "fp-reopen", StateResolved, TriageClosed, start, ptr(start.Add(time.Hour)), "inc-0000000000000041")
 		newer := seedTriaged(t, db, "fp-reopen", StateResolved, TriageClosed, start.Add(24*time.Hour), ptr(start.Add(25*time.Hour)), "inc-0000000000000042")
-		if _, _, err := NewTriageStore(db).Triage(ctx, Transition{Ref: "inc-0000000000000041", To: TriageInvestigating, Actor: human}); err != nil {
+		s := NewTriageStore(db)
+		if _, _, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000041", To: TriageInvestigating, Actor: human}); !errors.Is(err, ErrConflict) {
+			t.Fatalf("reopening the older: err = %v, want conflict", err)
+		}
+		if _, _, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000042", To: TriageInvestigating, Actor: human}); err != nil {
 			t.Fatal(err)
 		}
 		ev := Event{Fingerprint: "fp-reopen", Status: statusFiring, StartsAt: start.Add(30 * time.Hour), Labels: map[string]string{"alertname": "X"}, Annotations: map[string]string{}}
 		if counts := runGroup(t, db, ev); counts[Reopened] != 1 || len(counts) != 1 {
 			t.Fatalf("outcomes = %v", counts)
 		}
-		if got := scalar[string](t, db, `SELECT string_agg(id || ':' || triage_state || ':' || state, ',' ORDER BY id) FROM incidents WHERE fingerprint = 'fp-reopen'`); got != fmt.Sprintf("%d:investigating:open,%d:closed:resolved", older, newer) {
+		if got := scalar[string](t, db, `SELECT string_agg(id || ':' || triage_state || ':' || state, ',' ORDER BY id) FROM incidents WHERE fingerprint = 'fp-reopen'`); got != fmt.Sprintf("%d:closed:resolved,%d:investigating:open", older, newer) {
 			t.Fatalf("incidents = %s", got)
+		}
+	})
+
+	t.Run("reopening an older incident while a newer closed one fires conflicts", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		start := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Millisecond)
+		older := seedTriaged(t, db, "fp-older", StateResolved, TriageClosed, start, ptr(start.Add(time.Hour)), "inc-0000000000000061")
+		newerStart := start.Add(24 * time.Hour)
+		newer := seedTriaged(t, db, "fp-older", StateOpen, TriageClosed, newerStart, nil, "inc-0000000000000062")
+		_, _, err := NewTriageStore(db).Triage(ctx, Transition{Ref: "inc-0000000000000061", To: TriageInvestigating, Actor: human})
+		if !errors.Is(err, ErrConflict) {
+			t.Fatalf("err = %v, want conflict", err)
+		}
+		if n := scalar[int](t, db, `SELECT count(*) FROM incident_events WHERE incident_id = $1`, older); n != 0 {
+			t.Fatalf("refused reopen wrote %d events", n)
+		}
+		end := newerStart.Add(time.Hour)
+		ev := Event{Fingerprint: "fp-older", Status: statusResolved, StartsAt: newerStart, EndsAt: &end, Labels: map[string]string{"alertname": "X"}, Annotations: map[string]string{}}
+		if counts := runGroup(t, db, ev); counts[Resolved] != 1 || len(counts) != 1 {
+			t.Fatalf("outcomes = %v", counts)
+		}
+		if got := scalar[string](t, db, `SELECT string_agg(id || ':' || triage_state || ':' || state || ':' || reopen_count, ',' ORDER BY id) FROM incidents WHERE fingerprint = 'fp-older'`); got != fmt.Sprintf("%d:closed:resolved:0,%d:closed:resolved:0", older, newer) {
+			t.Fatalf("incidents = %s", got)
+		}
+		if got := scalar[time.Time](t, db, `SELECT resolved_at FROM incidents WHERE id = $1`, newer); !got.Equal(end) {
+			t.Fatalf("newer resolved_at = %v, want %v", got, end)
 		}
 	})
 
@@ -354,7 +384,7 @@ func TestIntegrationTriage(t *testing.T) {
 			go func() {
 				<-gate
 				errs <- pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
-					_, err := processGroup(ctx, pgState{tx: tx}, []Event{ev}, time.Now())
+					_, _, err := processGroup(ctx, pgState{tx: tx}, []Event{ev}, time.Now())
 					return err
 				})
 			}()
@@ -390,7 +420,7 @@ func runGroup(t *testing.T, db *pgxpool.Pool, events ...Event) map[Outcome]int {
 	var counts map[Outcome]int
 	err := pgx.BeginFunc(context.Background(), db, func(tx pgx.Tx) error {
 		var err error
-		counts, err = processGroup(context.Background(), pgState{tx: tx}, events, time.Now())
+		counts, _, err = processGroup(context.Background(), pgState{tx: tx}, events, time.Now())
 		return err
 	})
 	if err != nil {
