@@ -301,9 +301,9 @@ Migration `0005` converted the `issues` table from one row per incident to this 
 
 ## Leader election
 
-Webhook intake, the incident processor, the triage and issue APIs, probes and metrics run on every replica. The Alertmanager poller and the issue writer run only on the replica holding a `coordination.k8s.io` Lease (client-go `leaderelection`: 15s lease, 10s renew deadline, 2s retry). A replica that cannot renew within the deadline stops its leader-only tasks and campaigns again; on shutdown the leader stops them and releases the Lease so a standby takes over within a retry period. Client-go releases the Lease before the tasks have fully stopped, so the old and new leader can overlap by a moment; both tasks are idempotent (inbox upserts, fenced writer claims), so this only costs a duplicate poll.
+Webhook intake, the incident processor, the triage and issue APIs, probes and metrics run on every replica. The Alertmanager poller and the issue writer run only on the replica holding a `coordination.k8s.io` Lease (client-go `leaderelection`: 15s lease, 10s renew deadline, 2s retry). The leader cancels its leader-only tasks 10s (the renew deadline) after its last successful renew was sent, even if the API server hangs rather than failing, then waits for them, releases the Lease and campaigns again; a standby cannot take the Lease until 15s after that renew, so tasks have 5s to return once cancelled. On shutdown the leader cancels the tasks and releases the Lease at the same time so a standby takes over within a retry period; the old and new leader can overlap while a task is still stopping, and both tasks are idempotent (inbox upserts, fenced writer claims), so this only costs a duplicate poll.
 
-Leader-only work is registered in `cmd/autosre/main.go` with `elector.Add(name, run)`, where `run` loops until its context is cancelled; it is started on every acquisition and cancelled and awaited on every loss.
+Leader-only work is registered in `cmd/autosre/main.go` with `elector.Add(name, run)`, where `run` loops until its context is cancelled; it is started on every acquisition and cancelled and awaited on every loss, and must return within 5s of cancellation.
 
 The Deployment's service account needs, in its own namespace:
 

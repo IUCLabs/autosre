@@ -28,7 +28,8 @@ const (
 // Modes lists the accepted election modes.
 var Modes = []string{ModeAuto, ModeEnabled, ModeDisabled}
 
-// Lease timings; the leader stops its tasks within RenewDeadline of losing the API server.
+// Lease timings. Tasks are cancelled RenewDeadline after the last successful renew, so they have
+// LeaseDuration - RenewDeadline to return before a standby can take the Lease.
 const (
 	DefaultLeaseDuration = 15 * time.Second
 	DefaultRenewDeadline = 10 * time.Second
@@ -38,7 +39,7 @@ const (
 // ServiceAccountNamespaceFile holds the pod's namespace in-cluster.
 const ServiceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
-// Task is a leader-only loop; it must return once ctx is done.
+// Task is a leader-only loop; it must return promptly once ctx is done.
 type Task func(ctx context.Context)
 
 // Options configure an Elector.
@@ -141,6 +142,10 @@ func (e *Elector) campaign(ctx context.Context) {
 		stopped bool
 		wg      sync.WaitGroup
 	)
+	lock := e.lock()
+	// Ending the round once the tasks are cancelled releases the Lease instead of holding it with nothing running.
+	round, endRound := context.WithCancel(ctx)
+	defer endRound()
 	// OnStartedLeading runs in a goroutine client-go does not wait for, so register it before the round ends or skip it.
 	started := func(lctx context.Context) {
 		mu.Lock()
@@ -151,29 +156,60 @@ func (e *Elector) campaign(ctx context.Context) {
 		wg.Add(1)
 		mu.Unlock()
 		defer wg.Done()
-		e.lead(lctx)
+		// client-go cancels lctx only after its release call, which a hung API server can hold past LeaseDuration.
+		tctx, cancel := context.WithCancel(lctx)
+		defer cancel()
+		go e.watchRenewals(tctx, func() { cancel(); endRound() }, lock)
+		e.lead(tctx)
 	}
-	le, err := e.elector(started, func() {})
+	le, err := e.electorWith(lock, started, func() {})
 	if err != nil {
 		// New already built one from the same settings.
 		e.log.Error("leader election misconfigured", "err", err)
 		<-ctx.Done()
 		return
 	}
-	le.Run(ctx)
+	le.Run(round)
 	mu.Lock()
 	stopped = true
 	mu.Unlock()
 	wg.Wait()
 }
 
+// watchRenewals cancels the tasks once RenewDeadline passes without a successful renew.
+func (e *Elector) watchRenewals(ctx context.Context, cancel context.CancelFunc, lock *renewLock) {
+	for {
+		left := time.Until(lock.lastRenew().Add(e.opts.RenewDeadline))
+		if left <= 0 {
+			e.log.Warn("lease not renewed within the renew deadline; stopping leader-only tasks")
+			cancel()
+			return
+		}
+		t := time.NewTimer(left)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func (e *Elector) lock() *renewLock {
+	return &renewLock{Interface: &resourcelock.LeaseLock{
+		LeaseMeta:  metav1.ObjectMeta{Namespace: e.opts.Namespace, Name: e.opts.Name},
+		Client:     e.opts.Client.CoordinationV1(),
+		LockConfig: resourcelock.ResourceLockConfig{Identity: e.opts.Identity},
+	}}
+}
+
 func (e *Elector) elector(started func(context.Context), stopped func()) (*leaderelection.LeaderElector, error) {
+	return e.electorWith(e.lock(), started, stopped)
+}
+
+func (e *Elector) electorWith(lock resourcelock.Interface, started func(context.Context), stopped func()) (*leaderelection.LeaderElector, error) {
 	return leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
-		Lock: &resourcelock.LeaseLock{
-			LeaseMeta:  metav1.ObjectMeta{Namespace: e.opts.Namespace, Name: e.opts.Name},
-			Client:     e.opts.Client.CoordinationV1(),
-			LockConfig: resourcelock.ResourceLockConfig{Identity: e.opts.Identity},
-		},
+		Lock:            lock,
 		LeaseDuration:   e.opts.LeaseDuration,
 		RenewDeadline:   e.opts.RenewDeadline,
 		RetryPeriod:     e.opts.RetryPeriod,
@@ -206,6 +242,42 @@ func (e *Elector) lead(ctx context.Context) {
 	<-ctx.Done()
 }
 
+// renewLock records when the last successful write of our record was sent; a standby's expiry clock starts no earlier.
+type renewLock struct {
+	resourcelock.Interface
+	mu   sync.Mutex
+	last time.Time
+}
+
+func (l *renewLock) Create(ctx context.Context, r resourcelock.LeaderElectionRecord) error {
+	sent := time.Now()
+	err := l.Interface.Create(ctx, r)
+	l.renewed(sent, err)
+	return err
+}
+
+func (l *renewLock) Update(ctx context.Context, r resourcelock.LeaderElectionRecord) error {
+	sent := time.Now()
+	err := l.Interface.Update(ctx, r)
+	l.renewed(sent, err)
+	return err
+}
+
+func (l *renewLock) renewed(sent time.Time, err error) {
+	if err != nil {
+		return
+	}
+	l.mu.Lock()
+	l.last = sent
+	l.mu.Unlock()
+}
+
+func (l *renewLock) lastRenew() time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.last
+}
+
 func (e *Elector) setLeader(v bool) {
 	e.mu.Lock()
 	e.leader = v
@@ -228,13 +300,16 @@ func Client(mode string, inCluster func() (*rest.Config, error)) (kubernetes.Int
 		return nil, fmt.Errorf("leader: unknown mode %q", mode)
 	}
 	cfg, err := inCluster()
-	if err != nil {
-		if mode == ModeAuto {
-			return nil, nil
-		}
+	switch {
+	case err == nil:
+	case mode == ModeAuto && errors.Is(err, rest.ErrNotInCluster):
+		return nil, nil
+	case errors.Is(err, rest.ErrNotInCluster):
 		return nil, fmt.Errorf("leader election enabled but no in-cluster config: %w", err)
+	default:
+		return nil, fmt.Errorf("leader election: in-cluster config: %w", err)
 	}
-	// Bound each Lease call so a hung API server cannot outlast the renew deadline.
+	// Bound each Lease call so one hung request cannot use a whole renew deadline or stall shutdown's release.
 	cfg.Timeout = DefaultRenewDeadline / 2
 	return kubernetes.NewForConfig(rest.AddUserAgent(cfg, "autosre-leader-election"))
 }

@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -185,6 +186,13 @@ func TestNewElectorModes(t *testing.T) {
 	e, err := newElector(cfg, prometheus.NewRegistry(), log, outside)
 	if err != nil || e.Enabled() {
 		t.Fatalf("auto outside a cluster: enabled=%v err=%v", e != nil && e.Enabled(), err)
+	}
+
+	noToken := func() (*rest.Config, error) {
+		return nil, &fs.PathError{Op: "open", Path: "token", Err: fs.ErrPermission}
+	}
+	if _, err := newElector(cfg, prometheus.NewRegistry(), log, noToken); err == nil {
+		t.Fatal("auto with an unreadable service account token: want error")
 	}
 
 	cfg.LeaderElection = leader.ModeEnabled

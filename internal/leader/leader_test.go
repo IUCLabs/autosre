@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -48,19 +50,50 @@ func newElector(t *testing.T, client kubernetes.Interface, id string) (*Elector,
 	return e, m
 }
 
-// task counts how many copies are running and signals each start.
+// task counts running copies, flags two at once, signals each start and takes stopping to return after cancel.
 type task struct {
-	running atomic.Int32
-	starts  chan struct{}
+	running  atomic.Int32
+	finished atomic.Int32
+	overlap  atomic.Bool
+	stopping time.Duration
+	starts   chan struct{}
 }
 
 func newTask() *task { return &task{starts: make(chan struct{}, 16)} }
 
+func slowTask() *task {
+	k := newTask()
+	k.stopping = 100 * time.Millisecond
+	return k
+}
+
 func (k *task) run(ctx context.Context) {
-	k.running.Add(1)
+	if k.running.Add(1) > 1 {
+		k.overlap.Store(true)
+	}
 	defer k.running.Add(-1)
 	k.starts <- struct{}{}
 	<-ctx.Done()
+	time.Sleep(k.stopping)
+	k.finished.Add(1)
+}
+
+func (k *task) waitStart(t *testing.T) {
+	t.Helper()
+	select {
+	case <-k.starts:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a task to start")
+	}
+}
+
+func waitDone(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Run to return")
+	}
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -103,13 +136,13 @@ func TestDisabledRunsTasksUntilCancelled(t *testing.T) {
 	e.Add("a", a.run)
 	e.Add("b", b.run)
 	cancel, done := start(e)
-	<-a.starts
-	<-b.starts
+	a.waitStart(t)
+	b.waitStart(t)
 	if !e.IsLeader() || testutil.ToFloat64(m.leader) != 1 {
 		t.Fatal("disabled election must report leader")
 	}
 	cancel()
-	<-done
+	waitDone(t, done)
 	if a.running.Load() != 0 || b.running.Load() != 0 {
 		t.Fatal("tasks still running after Run returned")
 	}
@@ -121,10 +154,10 @@ func TestDisabledRunsTasksUntilCancelled(t *testing.T) {
 func TestAcquiresLeaseRunsTasksAndReleasesOnCancel(t *testing.T) {
 	client := fake.NewClientset()
 	e, m := newElector(t, client, "pod-a")
-	k := newTask()
+	k := slowTask()
 	e.Add("k", k.run)
 	cancel, done := start(e)
-	<-k.starts
+	k.waitStart(t)
 	if got := holder(t, client); got != "pod-a" {
 		t.Fatalf("lease holder = %q, want pod-a", got)
 	}
@@ -132,9 +165,9 @@ func TestAcquiresLeaseRunsTasksAndReleasesOnCancel(t *testing.T) {
 		t.Fatal("leader metrics not set")
 	}
 	cancel()
-	<-done
-	if k.running.Load() != 0 {
-		t.Fatal("task still running after Run returned")
+	waitDone(t, done)
+	if k.running.Load() != 0 || k.finished.Load() != 1 {
+		t.Fatal("Run returned before the task finished stopping")
 	}
 	if got := holder(t, client); got != "" {
 		t.Fatalf("lease not released on shutdown, holder %q", got)
@@ -153,7 +186,7 @@ func TestOnlyOneReplicaLeadsAndStandbyTakesOver(t *testing.T) {
 	b.Add("k", k.run)
 
 	cancelA, doneA := start(a)
-	<-k.starts
+	k.waitStart(t)
 	cancelB, doneB := start(b)
 	defer func() { cancelB(); <-doneB }()
 
@@ -164,8 +197,8 @@ func TestOnlyOneReplicaLeadsAndStandbyTakesOver(t *testing.T) {
 	}
 
 	cancelA()
-	<-doneA
-	<-k.starts
+	waitDone(t, doneA)
+	k.waitStart(t)
 	waitFor(t, "pod-b to lead", b.IsLeader)
 	if got := holder(t, client); got != "pod-b" {
 		t.Fatalf("lease holder = %q, want pod-b", got)
@@ -186,11 +219,11 @@ func TestStolenLeaseStopsTasksThenRecampaigns(t *testing.T) {
 		return false, nil, nil
 	})
 	e, m := newElector(t, client, "pod-a")
-	k := newTask()
+	k := slowTask()
 	e.Add("k", k.run)
 	cancel, done := start(e)
 	defer func() { cancel(); <-done }()
-	<-k.starts
+	k.waitStart(t)
 
 	l, err := client.CoordinationV1().Leases(testNS).Get(context.Background(), testLease, metav1.GetOptions{})
 	if err != nil {
@@ -210,11 +243,84 @@ func TestStolenLeaseStopsTasksThenRecampaigns(t *testing.T) {
 	if testutil.ToFloat64(m.lost) != 1 {
 		t.Fatalf("lost = %v, want 1", testutil.ToFloat64(m.lost))
 	}
+	if k.finished.Load() != 1 {
+		t.Fatal("loss counted before the task finished stopping")
+	}
 	// pod-z never renews, so pod-a takes the lease back once it expires.
-	<-k.starts
+	k.waitStart(t)
 	waitFor(t, "re-election", e.IsLeader)
 	if testutil.ToFloat64(m.acquired) != 2 {
 		t.Fatalf("acquired = %v, want 2", testutil.ToFloat64(m.acquired))
+	}
+	if k.overlap.Load() {
+		t.Fatal("new term started before the old task stopped")
+	}
+}
+
+func TestFailingAPIServerStopsTasksBeforeLeaseExpires(t *testing.T) {
+	client := fake.NewClientset()
+	var failing atomic.Bool
+	client.PrependReactor("*", "leases", func(clienttesting.Action) (bool, runtime.Object, error) {
+		if failing.Load() {
+			return true, nil, apierrors.NewServiceUnavailable("down")
+		}
+		return false, nil, nil
+	})
+	e, m := newElector(t, client, "pod-a")
+	k := slowTask()
+	e.Add("k", k.run)
+	cancel, done := start(e)
+	defer func() { cancel(); <-done }()
+	k.waitStart(t)
+
+	failedAt := time.Now()
+	failing.Store(true)
+	waitFor(t, "tasks to stop", func() bool { return k.running.Load() == 0 && !e.IsLeader() })
+	if took := time.Since(failedAt); took >= e.opts.LeaseDuration {
+		t.Fatalf("tasks stopped %v after the last renew, not within the %v lease", took, e.opts.LeaseDuration)
+	}
+	waitFor(t, "loss to be counted", func() bool { return testutil.ToFloat64(m.lost) == 1 })
+
+	failing.Store(false)
+	k.waitStart(t)
+	if k.overlap.Load() {
+		t.Fatal("new term started before the old task stopped")
+	}
+}
+
+func TestHungAPIServerStopsTasksBeforeLeaseExpires(t *testing.T) {
+	client := fake.NewClientset()
+	var hung atomic.Bool
+	unblock := make(chan struct{})
+	var once sync.Once
+	resume := func() { once.Do(func() { hung.Store(false); close(unblock) }) }
+	// The fake ignores contexts and serialises calls, so a blocked reactor hangs every Lease call like an unresponsive server.
+	client.PrependReactor("*", "leases", func(clienttesting.Action) (bool, runtime.Object, error) {
+		if hung.Load() {
+			<-unblock
+		}
+		return false, nil, nil
+	})
+	e, m := newElector(t, client, "pod-a")
+	k := slowTask()
+	e.Add("k", k.run)
+	cancel, done := start(e)
+	defer func() { cancel(); <-done }()
+	defer resume()
+	k.waitStart(t)
+
+	hungAt := time.Now()
+	hung.Store(true)
+	waitFor(t, "tasks to stop", func() bool { return k.running.Load() == 0 && !e.IsLeader() })
+	if took := time.Since(hungAt); took >= e.opts.LeaseDuration {
+		t.Fatalf("tasks stopped %v after the last renew, not within the %v lease", took, e.opts.LeaseDuration)
+	}
+
+	resume()
+	waitFor(t, "loss to be counted", func() bool { return testutil.ToFloat64(m.lost) == 1 })
+	k.waitStart(t)
+	if k.overlap.Load() {
+		t.Fatal("new term started before the old task stopped")
 	}
 }
 
@@ -238,6 +344,9 @@ func TestNewRejectsBadSettings(t *testing.T) {
 func TestClientModes(t *testing.T) {
 	inCluster := func() (*rest.Config, error) { return &rest.Config{Host: "https://10.0.0.1:443"}, nil }
 	outside := func() (*rest.Config, error) { return nil, rest.ErrNotInCluster }
+	noToken := func() (*rest.Config, error) {
+		return nil, &fs.PathError{Op: "open", Path: "token", Err: fs.ErrPermission}
+	}
 
 	if c, err := Client(ModeDisabled, inCluster); err != nil || c != nil {
 		t.Fatalf("disabled: client %v err %v", c, err)
@@ -250,6 +359,12 @@ func TestClientModes(t *testing.T) {
 	}
 	if _, err := Client(ModeEnabled, outside); !errors.Is(err, rest.ErrNotInCluster) {
 		t.Fatalf("enabled outside a cluster: err %v", err)
+	}
+	if _, err := Client(ModeAuto, noToken); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("auto in a cluster with an unreadable token: err %v", err)
+	}
+	if _, err := Client(ModeEnabled, noToken); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("enabled with an unreadable token: err %v", err)
 	}
 	if _, err := Client("sometimes", inCluster); err == nil {
 		t.Fatal("unknown mode: want error")
