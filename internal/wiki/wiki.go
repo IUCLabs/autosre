@@ -281,7 +281,7 @@ func (h *Handler) incident(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, http.StatusNotFound, "Not found", "There is no incident with that reference.", "", 0)
 		return
 	}
-	h.showIncident(w, r, tok, ref, actionView{flash: flash(r.URL.Query())})
+	h.showIncident(w, r, tok, ref, actionView{done: r.URL.Query()})
 }
 
 // showIncident renders the incident with its forms, refilled and with a banner when an action did not happen.
@@ -295,7 +295,7 @@ func (h *Handler) showIncident(w http.ResponseWriter, r *http.Request, tok, ref 
 	state := resp.Incident.TriageState
 	p := incidentPage{
 		Title: resp.Incident.Ref, Nav: "incidents", DetailResponse: resp,
-		Flash: v.flash, Problem: v.problem, CSRF: h.o.CSRF.Token(subject(tok)), Moves: moves(state), Triage: v.triage,
+		Flash: flash(v.done, resp), Problem: v.problem, CSRF: h.o.CSRF.Token(subject(tok)), Moves: moves(state), Triage: v.triage,
 		CanDraft: slices.Contains(draftable, state),
 	}
 	for _, is := range resp.Issues {
@@ -378,7 +378,11 @@ func (h *Handler) apiFailed(w http.ResponseWriter, r *http.Request, page string,
 		h.o.Log.Warn("autosre api timed out", "page", page)
 		h.fail(w, http.StatusGatewayTimeout, "autosre is slow", "autosre did not answer in time. Try again in a moment.", "", 0)
 	case errors.As(err, &ae):
-		h.apiError(w, page, ae)
+		back := ""
+		if r.Method == http.MethodPost {
+			back = "/incidents/" + r.PathValue("ref")
+		}
+		h.apiError(w, page, ae, back)
 	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
 		h.o.Metrics.calls.WithLabelValues(page, "error").Inc()
 		h.o.Log.Debug("wiki request cancelled", "page", page)
@@ -390,25 +394,37 @@ func (h *Handler) apiFailed(w http.ResponseWriter, r *http.Request, page string,
 	}
 }
 
-func (h *Handler) apiError(w http.ResponseWriter, page string, ae *APIError) {
+// apiError answers an API refusal with an error page; after a form post, back names the incident and the page does not
+// retry itself, as a retry would fetch the action's URL.
+func (h *Handler) apiError(w http.ResponseWriter, page string, ae *APIError, back string) {
+	retryIn := func(n int) int {
+		if back != "" {
+			return 0
+		}
+		return n
+	}
 	switch {
 	case ae.Status == http.StatusServiceUnavailable && ae.RetryAfter > 0:
 		h.o.Metrics.calls.WithLabelValues(page, "busy").Inc()
 		h.o.Log.Info("autosre api busy", "page", page, "retry_after", ae.RetryAfter)
 		retry := min(ae.RetryAfter, maxBusyRetry)
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
-		h.fail(w, http.StatusServiceUnavailable, "autosre is busy", "autosre is busy right now; this page retries by itself.", "", retry)
+		msg := "autosre is busy right now; this page retries by itself."
+		if back != "" {
+			msg = "autosre is busy right now, so the wiki could not show the incident. Go back to it in a moment."
+		}
+		h.page(w, http.StatusServiceUnavailable, "autosre is busy", msg, "", retryIn(retry), back)
 	case ae.Status == http.StatusServiceUnavailable && ae.Message == auth.ErrUnavailable.Error():
 		h.o.Metrics.calls.WithLabelValues(page, "idp_unavailable").Inc()
 		h.o.Log.Warn("autosre could not reach the identity provider", "page", page)
 		w.Header().Set("Retry-After", strconv.Itoa(unavailableRetry))
-		h.fail(w, http.StatusServiceUnavailable, "Identity provider unreachable",
-			"autosre could not reach the identity provider to check your sign-in. Try again shortly.", "", unavailableRetry)
+		h.page(w, http.StatusServiceUnavailable, "Identity provider unreachable",
+			"autosre could not reach the identity provider to check your sign-in. Try again shortly.", "", retryIn(unavailableRetry), back)
 	case ae.Status == http.StatusServiceUnavailable:
 		h.o.Metrics.calls.WithLabelValues(page, "error").Inc()
 		h.o.Log.Warn("autosre api unavailable", "page", page)
 		w.Header().Set("Retry-After", strconv.Itoa(unavailableRetry))
-		h.fail(w, http.StatusServiceUnavailable, "autosre unavailable", "autosre could not answer right now. Try again shortly.", ae.Message, unavailableRetry)
+		h.page(w, http.StatusServiceUnavailable, "autosre unavailable", "autosre could not answer right now. Try again shortly.", ae.Message, retryIn(unavailableRetry), back)
 	case ae.Status == http.StatusUnauthorized:
 		// autosre answers 401 alike for an expired or invalid user token and a wrong delegate token.
 		h.o.Metrics.calls.WithLabelValues(page, "unauthorized").Inc()
@@ -434,7 +450,11 @@ func (h *Handler) apiError(w http.ResponseWriter, page string, ae *APIError) {
 }
 
 func (h *Handler) fail(w http.ResponseWriter, status int, heading, msg, detail string, retry int) {
-	h.render(w, "error", status, errorPage{Title: heading, Status: status, Heading: heading, Message: msg, Detail: detail, RetryAfter: retry})
+	h.page(w, status, heading, msg, detail, retry, "")
+}
+
+func (h *Handler) page(w http.ResponseWriter, status int, heading, msg, detail string, retry int, back string) {
+	h.render(w, "error", status, errorPage{Title: heading, Status: status, Heading: heading, Message: msg, Detail: detail, RetryAfter: retry, Back: back})
 }
 
 // render executes into a buffer first, so a template error never leaves half a page behind a 200.

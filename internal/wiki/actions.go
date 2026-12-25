@@ -23,8 +23,9 @@ import (
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 )
 
-// maxForm bounds a submitted form; the largest, an issue draft, stays well under it.
-const maxForm = 128 << 10
+// maxForm bounds a submitted form; an issue draft with every field of both kinds at its API limit in four-byte
+// characters, percent-encoded, stays under it.
+const maxForm = 640 << 10
 
 // maxFlashCount bounds the counts a flash may quote, so a crafted link cannot print anything long.
 const maxFlashCount = 1_000_000
@@ -84,7 +85,7 @@ type problem struct {
 // actionView is what an action hands back to the incident page it re-renders.
 type actionView struct {
 	status  int
-	flash   string
+	done    url.Values
 	problem *problem
 	triage  triageForm
 	draft   *issueForm
@@ -255,7 +256,7 @@ func (h *Handler) issueAction(w http.ResponseWriter, r *http.Request) {
 	}
 	h.o.Metrics.calls.WithLabelValues("issue", "ok").Inc()
 	h.o.Log.Info("wiki issue submitted", "ref", ref, "issue", st.Ref, "state", st.State, "created", created)
-	q := url.Values{"done": {"issue"}, "issue": {st.Ref}, "state": {st.State}}
+	q := url.Values{"done": {"issue"}, "issue": {st.Ref}}
 	if !created {
 		q.Set("again", "1")
 	}
@@ -350,11 +351,11 @@ func (h *Handler) actionAPIError(w http.ResponseWriter, page string, ae *APIErro
 	}
 	switch ae.Status {
 	case http.StatusUnauthorized:
-		h.apiError(w, page, ae)
+		h.apiError(w, page, ae, "")
 		return false
 	case http.StatusNotFound:
 		if page != "issue" {
-			h.apiError(w, page, ae)
+			h.apiError(w, page, ae, "")
 			return false
 		}
 		h.o.Metrics.calls.WithLabelValues(page, "not_found").Inc()
@@ -370,7 +371,7 @@ func (h *Handler) actionAPIError(w http.ResponseWriter, page string, ae *APIErro
 		h.o.Metrics.calls.WithLabelValues(page, "forbidden").Inc()
 		msg := "autosre does not permit your account to submit issues."
 		if page != "issue" {
-			msg = "autosre does not permit your account to make this move. will_fix and wont_fix, and reopening wont_fix, need approver rights."
+			msg = "autosre does not permit your account to make this move. will_fix, wont_fix and fixed, and reopening wont_fix, need approver rights."
 		}
 		v.status, v.problem = http.StatusForbidden, &problem{Heading: "Not permitted", Message: msg, Detail: ae.Message}
 	case http.StatusConflict:
@@ -405,8 +406,9 @@ func (h *Handler) actionAPIError(w http.ResponseWriter, page string, ae *APIErro
 	return true
 }
 
-// flash rebuilds the result of an action from the redirect's query; only checked values reach the page.
-func flash(q url.Values) string {
+// flash rebuilds the result of an action from the redirect's query, but only when the incident as just read bears it
+// out, so a crafted link cannot claim a move or an issue that did not happen.
+func flash(q url.Values, d incidentapi.DetailResponse) string {
 	count := func(k string) int {
 		n, err := strconv.Atoi(q.Get(k))
 		if err != nil || n < 0 || n > maxFlashCount {
@@ -417,7 +419,7 @@ func flash(q url.Values) string {
 	switch q.Get("done") {
 	case "triage":
 		to := q.Get("to")
-		if !incident.ValidState(to) {
+		if !incident.ValidState(to) || to != d.Incident.TriageState {
 			return ""
 		}
 		if q.Get("changed") != "1" {
@@ -432,10 +434,12 @@ func flash(q url.Values) string {
 		}
 		return msg
 	case "issue":
-		ref, state := q.Get("issue"), q.Get("state")
-		if !issue.RefRE.MatchString(ref) || !slices.Contains(issue.States, state) {
+		ref := q.Get("issue")
+		i := slices.IndexFunc(d.Issues, func(is issue.Summary) bool { return is.Ref == ref })
+		if !issue.RefRE.MatchString(ref) || i < 0 {
 			return ""
 		}
+		state := d.Issues[i].State
 		switch {
 		case q.Get("again") == "1":
 			return "Issue " + ref + " was already submitted from this form (" + state + "); nothing new was filed."

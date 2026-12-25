@@ -31,10 +31,12 @@
 {{range .Moves}}<button type="submit" name="state" value="{{.State}}" class="triage-{{.State}}">{{.State}}{{if .ApproverOnly}} <span class="note">approvers</span>{{end}}{{if .NeedsReason}} <span class="note">reason</span>{{end}}</button>
 {{end}}</p>
 </form>
-{{if .Held}}
+{{if .IssuesTruncated}}
+<p>will_fix releases held issues to their providers; wont_fix or duplicate cancels them. Not every issue is listed on this page: see <a href="/issues?incident={{.Incident.Ref}}&amp;state=held">all held issues</a>.</p>
+{{else if .Held}}
 <p>will_fix releases these held issues to their providers; wont_fix or duplicate cancels them:</p>
-<ul class="held">{{range .Held}}<li>{{.Ref}} · {{.Target}} · {{.Title}}</li>{{end}}</ul>
 {{end}}
+{{with .Held}}<ul class="held">{{range .}}<li>{{.Ref}} · {{.Target}} · {{.Title}}</li>{{end}}</ul>{{end}}
 {{end}}
 </section>
 

@@ -222,7 +222,7 @@ func TestIncidentPageOffersPersonMoves(t *testing.T) {
 }
 
 func TestTriageActionPostsAndRedirects(t *testing.T) {
-	f := newFixture(t, time.Second, actionAPI(detail(incident.TriageInvestigating),
+	f := newFixture(t, time.Second, actionAPI(detail(incident.TriageWillFix),
 		jsonReply(http.StatusOK, incidentapi.TriageResponse{Incident: view(ref), Changed: true, IssuesReleased: 2})))
 	w := f.post(t, "/incidents/"+ref+"/triage", userTok, url.Values{
 		"csrf": {f.csrf.Token("alice")}, "state": {"will_fix"}, "expected_state": {"investigating"},
@@ -252,6 +252,11 @@ func TestTriageActionPostsAndRedirects(t *testing.T) {
 	page := f.get(t, loc, userTok)
 	if !strings.Contains(page.Body.String(), `<p class="flash" role="status">Moved to will_fix. Released 2 held issue(s) to the writer.</p>`) {
 		t.Fatalf("no flash:\n%s", page.Body)
+	}
+	for _, forged := range []string{"?done=triage&to=wont_fix&changed=1&cancelled=5", "?done=issue&issue=iss-00000000000000ff&state=pending"} {
+		if body := f.get(t, "/incidents/"+ref+forged, userTok).Body.String(); strings.Contains(body, `class="flash"`) {
+			t.Fatalf("%s: flash for what the incident does not show:\n%s", forged, body)
+		}
 	}
 }
 
@@ -375,7 +380,7 @@ func TestActionErrorsShowOnTheIncidentPage(t *testing.T) {
 		{"triage invalid", "triage", jsonReply(http.StatusBadRequest, map[string]string{"error": "must name another incident", "field": "duplicate_of"}),
 			http.StatusBadRequest, []string{"autosre did not accept the move.", "duplicate_of: must name another incident"}},
 		{"triage forbidden", "triage", jsonReply(http.StatusForbidden, map[string]string{"error": "actor class human may not set will_fix", "field": "state"}),
-			http.StatusForbidden, []string{"need approver rights", "state: actor class human may not set will_fix"}},
+			http.StatusForbidden, []string{"will_fix, wont_fix and fixed, and reopening wont_fix, need approver rights", "state: actor class human may not set will_fix"}},
 		{"triage stale", "triage", jsonReply(http.StatusConflict, map[string]string{"error": "incident is not in expected_state", "field": "expected_state"}),
 			http.StatusConflict, []string{"changed since you loaded it"}},
 		{"triage conflict", "triage", jsonReply(http.StatusConflict, map[string]string{"error": "cannot move to will_fix from the current state", "field": "state"}),
@@ -459,7 +464,9 @@ func TestSlowActionSaysItMayHaveHappened(t *testing.T) {
 }
 
 func TestIssueActionPostsTheKindsFields(t *testing.T) {
-	f := newFixture(t, time.Second, actionAPI(detail(incident.TriageInvestigating),
+	d := detail(incident.TriageInvestigating)
+	d.Issues = append(d.Issues, issue.Summary{Ref: "iss-00000000000000b1", State: "held", Provider: "github", Target: "github:IUCLabs/argocd-apps", Title: "Pods restart"})
+	f := newFixture(t, time.Second, actionAPI(d,
 		jsonReply(http.StatusAccepted, issueapi.Status{Ref: "iss-00000000000000b1", State: "held", Target: "github:IUCLabs/argocd-apps"})))
 	w := f.post(t, "/incidents/"+ref+"/issues", userTok, url.Values{
 		"csrf": {f.csrf.Token("alice")}, "key": {draftKey}, "kind": {"bug"}, "target": {" IUCLabs/argocd-apps "}, "title": {"Pods restart"},
@@ -470,7 +477,7 @@ func TestIssueActionPostsTheKindsFields(t *testing.T) {
 		t.Fatalf("code %d:\n%s", w.Code, w.Body)
 	}
 	loc := w.Header().Get("Location")
-	if loc != "/incidents/"+ref+"?done=issue&issue=iss-00000000000000b1&state=held" {
+	if loc != "/incidents/"+ref+"?done=issue&issue=iss-00000000000000b1" {
 		t.Fatalf("location %q", loc)
 	}
 	r, b := f.api.onlyPost(t)
@@ -550,21 +557,91 @@ func TestIssueConflictGivesAFreshKey(t *testing.T) {
 	}
 }
 
-func TestFlashOnlyQuotesCheckedValues(t *testing.T) {
+func TestFlashOnlyQuotesWhatTheIncidentShows(t *testing.T) {
+	d := detail(incident.TriageWontFix)
+	d.Issues = append(d.Issues, issue.Summary{Ref: "iss-00000000000000b1", State: "pending"})
 	for q, want := range map[string]string{
-		"done=triage&to=investigating":                                         "Already investigating; nothing changed.",
-		"done=triage&to=wont_fix&changed=1&cancelled=3":                        "Moved to wont_fix. Cancelled 3 held issue(s).",
-		"done=triage&to=will_fix&changed=1&released=-1":                        "Moved to will_fix.",
-		"done=triage&to=" + url.QueryEscape(evil):                              "",
-		"done=issue&issue=iss-00000000000000b1&state=pending":                  "Issue iss-00000000000000b1 queued for its provider (pending).",
-		"done=issue&issue=" + url.QueryEscape(evil) + "&state=held":            "",
-		"done=issue&issue=iss-00000000000000b1&state=" + url.QueryEscape(evil): "",
+		"done=triage&to=wont_fix":                                   "Already wont_fix; nothing changed.",
+		"done=triage&to=wont_fix&changed=1&cancelled=3":             "Moved to wont_fix. Cancelled 3 held issue(s).",
+		"done=triage&to=wont_fix&changed=1&released=-1":             "Moved to wont_fix.",
+		"done=triage&to=will_fix&changed=1&released=5":              "",
+		"done=triage&to=" + url.QueryEscape(evil):                   "",
+		"done=issue&issue=iss-00000000000000b1":                     "Issue iss-00000000000000b1 queued for its provider (pending).",
+		"done=issue&issue=iss-00000000000000b1&state=held":          "Issue iss-00000000000000b1 queued for its provider (pending).",
+		"done=issue&issue=iss-00000000000000a2&again=1":             "Issue iss-00000000000000a2 was already submitted from this form (held); nothing new was filed.",
+		"done=issue&issue=iss-00000000000000ff&state=pending":       "",
+		"done=issue&issue=" + url.QueryEscape(evil) + "&state=held": "",
 		"done=other": "",
+		"":           "",
 	} {
 		v, _ := url.ParseQuery(q)
-		if got := flash(v); got != want {
+		if got := flash(v, d); got != want {
 			t.Errorf("%s: %q, want %q", q, got, want)
 		}
+	}
+}
+
+func TestBusyReadAfterAPostLinksBackInsteadOfRefreshing(t *testing.T) {
+	for name, reply := range map[string]func(http.ResponseWriter, *http.Request){
+		"busy": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "5")
+			jsonReply(http.StatusServiceUnavailable, map[string]string{"error": "busy"})(w, nil)
+		},
+		"idp down": jsonReply(http.StatusServiceUnavailable, map[string]string{"error": auth.ErrUnavailable.Error()}),
+		"down":     jsonReply(http.StatusServiceUnavailable, map[string]string{"error": "store failed"}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, time.Second, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					jsonReply(http.StatusConflict, map[string]string{"error": "incident is not in expected_state"})(w, r)
+					return
+				}
+				reply(w, r)
+			})
+			for _, form := range []url.Values{actionForm(f, "triage"), {"csrf": {f.csrf.Token("alice")}}} {
+				path := "/incidents/" + ref + "/triage"
+				if form.Get("state") == "" {
+					path = "/incidents/" + ref + "/issues"
+				}
+				w := f.post(t, path, userTok, form, nil)
+				body := w.Body.String()
+				if w.Code != http.StatusServiceUnavailable || strings.Contains(body, `http-equiv="refresh"`) || strings.Contains(body, "Retry now") ||
+					!strings.Contains(body, `<a href="/incidents/`+ref+`">Back to the incident</a>`) {
+					t.Fatalf("%s: code %d:\n%s", path, w.Code, body)
+				}
+			}
+			if g := f.get(t, "/incidents/"+ref, userTok).Body.String(); !strings.Contains(g, `http-equiv="refresh"`) {
+				t.Fatalf("a read no longer refreshes itself:\n%s", g)
+			}
+		})
+	}
+}
+
+func TestTruncatedIssuesSayTheHeldListIsPartial(t *testing.T) {
+	d := detail(incident.TriageInvestigating)
+	link := `<a href="/issues?incident=` + ref + `&amp;state=held">all held issues</a>`
+	for _, truncated := range []bool{false, true} {
+		d.IssuesTruncated = truncated
+		f := newFixture(t, time.Second, actionAPI(d, nil))
+		body := f.get(t, "/incidents/"+ref, userTok).Body.String()
+		if strings.Contains(body, link) != truncated || strings.Contains(body, "will_fix releases these held issues") == truncated ||
+			!strings.Contains(body, "iss-00000000000000a2 · github:IUCLabs/vmalerts") {
+			t.Fatalf("truncated=%v:\n%s", truncated, body)
+		}
+	}
+}
+
+func TestFullDraftFitsTheFormBound(t *testing.T) {
+	f := newFixture(t, time.Second, actionAPI(detail(incident.TriageNew), jsonReply(http.StatusAccepted, issueapi.Status{Ref: "iss-00000000000000b1", State: "held"})))
+	text := strings.Repeat("😀", issueapi.MaxText)
+	items := strings.TrimSuffix(strings.Repeat(strings.Repeat("😀", issueapi.MaxItem)+"\r\n", issueapi.MaxItems), "\r\n")
+	v := url.Values{"csrf": {f.csrf.Token("alice")}, "key": {draftKey}, "kind": {"bug"}, "target": {"github:IUCLabs/argocd-apps"},
+		"title": {strings.Repeat("😀", issueapi.MaxTitle)}, "severity": {"high"},
+		"problem": {text}, "expected": {text}, "actual": {text}, "need": {text},
+		"reproduce": {items}, "proposal": {items}, "acceptance": {items}}
+	w := f.post(t, "/incidents/"+ref+"/issues", userTok, v, nil)
+	if w.Code != http.StatusSeeOther || len(f.api.posts()) != 1 {
+		t.Fatalf("code %d (form %d bytes):\n%s", w.Code, len(v.Encode()), w.Body)
 	}
 }
 
