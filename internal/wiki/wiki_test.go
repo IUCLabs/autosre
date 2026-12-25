@@ -287,7 +287,7 @@ func TestAPIErrorsMapToPages(t *testing.T) {
 			w.Header().Set("Retry-After", "1")
 			jsonReply(http.StatusServiceUnavailable, map[string]string{"error": "read timed out or too many reads; retry"})(w, nil)
 		}, http.StatusServiceUnavailable, "1", "autosre is busy"},
-		{"identity provider down", jsonReply(http.StatusServiceUnavailable, map[string]string{"error": "identity provider unavailable"}), http.StatusServiceUnavailable, "30", "could not reach the identity provider"},
+		{"identity provider down", jsonReply(http.StatusServiceUnavailable, map[string]string{"error": auth.ErrUnavailable.Error()}), http.StatusServiceUnavailable, "30", "could not reach the identity provider"},
 		{"store failed", jsonReply(http.StatusServiceUnavailable, map[string]string{"error": "store failed"}), http.StatusServiceUnavailable, "30", "autosre unavailable"},
 		{"busy with long hint", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Retry-After", "86400")

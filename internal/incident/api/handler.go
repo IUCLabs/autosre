@@ -233,7 +233,7 @@ func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request, check fun
 		refuse(http.StatusForbidden, OutcomeForbidden, "a verified user token in "+auth.UserTokenHeader+" from a permitted user is required")
 	case errors.Is(err, auth.ErrUnavailable):
 		h.o.Log.Warn(op+" refused: identity provider unavailable", "err", err)
-		refuse(http.StatusServiceUnavailable, OutcomeError, "identity provider unavailable")
+		refuse(http.StatusServiceUnavailable, OutcomeError, auth.ErrUnavailable.Error())
 	default:
 		h.o.Log.Debug(op+" unauthorized", "err", err)
 		w.Header().Set("WWW-Authenticate", `Bearer realm="autosre"`)
