@@ -19,6 +19,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/issue/provider/github"
 )
@@ -45,7 +46,7 @@ type Config struct {
 	PollTimeout         time.Duration `yaml:"poll_timeout"`
 	PollReceiver        string        `yaml:"poll_receiver"`
 
-	// IncidentCooldown is how long after a resolve a refire reopens the same incident; 0 never reopens.
+	// IncidentCooldown is unused; it is still accepted so configs written for earlier releases load.
 	IncidentCooldown time.Duration `yaml:"incident_cooldown"`
 	IncidentInterval time.Duration `yaml:"incident_interval"`
 
@@ -66,8 +67,41 @@ type Config struct {
 	IssuePrivateRepos map[string][]string `yaml:"issue_private_repos"`
 	// IssueAPILabels are the labels API callers may ask for.
 	IssueAPILabels []string `yaml:"issue_api_labels"`
-	// APIToken is the issue API bearer token; env only, empty disables the API.
+	// APIToken is the legacy API bearer token, held by the llm actor "api"; env only.
 	APIToken string `yaml:"-"`
+	// APIActors are the API callers and their actor class; each one's token is AUTOSRE_API_TOKEN_<NAME>, env only.
+	APIActors []APIActor `yaml:"api_actors"`
+	// APIActorTokens maps actor name to token; env only.
+	APIActorTokens map[string]string `yaml:"-"`
+}
+
+// APIActor is one API caller.
+type APIActor struct {
+	Name     string `yaml:"name"`
+	Class    string `yaml:"class"`
+	Approver bool   `yaml:"approver"`
+}
+
+// LegacyAPIActor holds AUTOSRE_API_TOKEN; it is an llm so an unnamed token can never approve.
+const LegacyAPIActor = "api"
+
+// APITokenEnv is the environment variable holding an actor's token.
+func APITokenEnv(name string) string {
+	return EnvPrefix + "API_TOKEN_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+}
+
+// APITokens maps every configured token to its actor.
+func (c Config) APITokens() map[string]auth.Actor {
+	m := map[string]auth.Actor{}
+	if c.APIToken != "" {
+		m[c.APIToken] = auth.Actor{Name: LegacyAPIActor, Class: auth.ClassLLM}
+	}
+	for _, a := range c.APIActors {
+		if tok := c.APIActorTokens[a.Name]; tok != "" {
+			m[tok] = auth.Actor{Name: a.Name, Class: auth.Class(a.Class), Approver: a.Approver}
+		}
+	}
+	return m
 }
 
 // IssuesEnabled reports whether the GitHub issue writer runs.
@@ -93,7 +127,6 @@ func Default() Config {
 		PollInterval:        time.Minute,
 		PollTimeout:         10 * time.Second,
 
-		IncidentCooldown: 30 * time.Minute,
 		IncidentInterval: 10 * time.Second,
 
 		GitHubAPIURL:      "https://api.github.com",
@@ -183,7 +216,6 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		"SHUTDOWN_TIMEOUT":  &cfg.ShutdownTimeout,
 		"POLL_INTERVAL":     &cfg.PollInterval,
 		"POLL_TIMEOUT":      &cfg.PollTimeout,
-		"INCIDENT_COOLDOWN": &cfg.IncidentCooldown,
 		"INCIDENT_INTERVAL": &cfg.IncidentInterval,
 		"GITHUB_TIMEOUT":    &cfg.GitHubTimeout,
 		"ISSUE_INTERVAL":    &cfg.IssueInterval,
@@ -237,6 +269,30 @@ func applyIssueEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	}
 	if v, ok := lookup(EnvPrefix + "API_TOKEN"); ok {
 		cfg.APIToken = strings.TrimSpace(v)
+	}
+	return applyActorEnv(cfg, lookup)
+}
+
+// applyActorEnv reads AUTOSRE_API_ACTORS as name:class[:approver],... and then each actor's token.
+func applyActorEnv(cfg *Config, lookup func(string) (string, bool)) error {
+	if v, ok := lookup(EnvPrefix + "API_ACTORS"); ok && v != "" {
+		cfg.APIActors = nil
+		for _, s := range splitList(v) {
+			parts := strings.Split(s, ":")
+			if len(parts) < 2 || len(parts) > 3 || (len(parts) == 3 && parts[2] != "approver") {
+				return fmt.Errorf("invalid %sAPI_ACTORS entry %q: want name:class or name:human:approver", EnvPrefix, s)
+			}
+			cfg.APIActors = append(cfg.APIActors, APIActor{Name: parts[0], Class: parts[1], Approver: len(parts) == 3})
+		}
+	}
+	cfg.APIActorTokens = nil
+	for _, a := range cfg.APIActors {
+		if v, ok := lookup(APITokenEnv(a.Name)); ok {
+			if cfg.APIActorTokens == nil {
+				cfg.APIActorTokens = map[string]string{}
+			}
+			cfg.APIActorTokens[a.Name] = strings.TrimSpace(v)
+		}
 	}
 	return nil
 }
@@ -383,6 +439,9 @@ func (c Config) validateIssues() error {
 	if c.APIToken != "" && len(c.APIToken) < minWebhookTokenLen {
 		return fmt.Errorf("%sAPI_TOKEN must be at least %d characters", EnvPrefix, minWebhookTokenLen)
 	}
+	if err := c.validateActors(); err != nil {
+		return err
+	}
 	if !validLabel(c.IssueLabel) {
 		return fmt.Errorf("issue_label must be 1 to 50 characters with no newline or surrounding space, got %q", c.IssueLabel)
 	}
@@ -397,13 +456,34 @@ func (c Config) validateIssues() error {
 
 const maxIssueAttempts = 1000
 
-// maxIncidentCooldown catches unit slips such as 30h meant as 30m, which would fold unrelated outages into one incident.
-const maxIncidentCooldown = 7 * 24 * time.Hour
+func (c Config) validateActors() error {
+	names := map[string]bool{}
+	tokens := map[string]bool{c.APIToken: c.APIToken != ""}
+	for i, a := range c.APIActors {
+		class, err := auth.ParseClass(a.Class)
+		if err != nil {
+			return fmt.Errorf("api_actors[%d]: %w", i, err)
+		}
+		if err := (auth.Actor{Name: a.Name, Class: class, Approver: a.Approver}).Validate(); err != nil {
+			return fmt.Errorf("api_actors[%d]: %w", i, err)
+		}
+		if a.Name == LegacyAPIActor || names[a.Name] {
+			return fmt.Errorf("api_actors[%d]: name %q is reserved or repeated", i, a.Name)
+		}
+		names[a.Name] = true
+		tok := c.APIActorTokens[a.Name]
+		if len(tok) < auth.MinTokenLen {
+			return fmt.Errorf("%s must be set to at least %d characters for api actor %s", APITokenEnv(a.Name), auth.MinTokenLen, a.Name)
+		}
+		if tokens[tok] {
+			return fmt.Errorf("%s must differ from every other api token", APITokenEnv(a.Name))
+		}
+		tokens[tok] = true
+	}
+	return nil
+}
 
 func (c Config) validateIncidents() error {
-	if c.IncidentCooldown != 0 && (c.IncidentCooldown < minDuration || c.IncidentCooldown > maxIncidentCooldown) {
-		return fmt.Errorf("incident_cooldown must be 0 or between %s and %s, got %s", minDuration, maxIncidentCooldown, c.IncidentCooldown)
-	}
 	if c.IncidentInterval < minDuration {
 		return fmt.Errorf("incident_interval must be at least %s, got %s", minDuration, c.IncidentInterval)
 	}

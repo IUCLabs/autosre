@@ -3,7 +3,6 @@ package api
 import (
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/issue"
 )
 
@@ -60,7 +60,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 
 // Options configures a Handler.
 type Options struct {
-	Token   string
+	Tokens  *auth.Tokens
 	Targets *issue.Targets
 	// Labels are the labels callers may ask for, in their configured spelling.
 	Labels  []string
@@ -72,15 +72,14 @@ type Options struct {
 
 // Handler serves the issue API.
 type Handler struct {
-	tokenSum [sha256.Size]byte
-	o        Options
-	labels   map[string]string
+	o      Options
+	labels map[string]string
 }
 
-// NewHandler builds the API; the token must be set, as an unset token disables the API instead.
+// NewHandler builds the API; it needs at least one token, as no tokens disables the API instead.
 func NewHandler(o Options) (*Handler, error) {
-	if o.Token == "" {
-		return nil, errors.New("issue api token is empty")
+	if o.Tokens.Len() == 0 {
+		return nil, errors.New("issue api has no tokens")
 	}
 	if o.Targets == nil || o.Store == nil || o.Metrics == nil {
 		return nil, errors.New("issue api needs targets, a store and metrics")
@@ -91,7 +90,7 @@ func NewHandler(o Options) (*Handler, error) {
 	if o.NewRef == nil {
 		o.NewRef = NewRef
 	}
-	h := &Handler{tokenSum: sha256.Sum256([]byte(o.Token)), o: o, labels: map[string]string{}}
+	h := &Handler{o: o, labels: map[string]string{}}
 	for _, l := range o.Labels {
 		h.labels[strings.ToLower(l)] = l
 	}
@@ -119,9 +118,7 @@ type errorBody struct {
 }
 
 func (h *Handler) authorized(w http.ResponseWriter, r *http.Request) bool {
-	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	sum := sha256.Sum256([]byte(strings.TrimSpace(got)))
-	if ok && got != "" && subtle.ConstantTimeCompare(sum[:], h.tokenSum[:]) == 1 {
+	if _, ok := h.o.Tokens.FromRequest(r); ok {
 		return true
 	}
 	h.o.Metrics.requests.WithLabelValues(OutcomeUnauthorized).Inc()

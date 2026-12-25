@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 )
 
@@ -123,10 +124,6 @@ func TestLoadErrors(t *testing.T) {
 		"timeout > poll":          {file: "poll_interval: 5s\npoll_timeout: 10s\n", want: "poll_timeout"},
 		"bad poll env":            {env: map[string]string{"AUTOSRE_POLL_TIMEOUT": "soon"}, want: "AUTOSRE_POLL_TIMEOUT"},
 		"bad receiver":            {file: "poll_receiver: \"(\"\n", want: "poll_receiver"},
-		"sub-second cooldown":     {file: "incident_cooldown: 500ms\n", want: "incident_cooldown"},
-		"negative cooldown":       {file: "incident_cooldown: -1m\n", want: "incident_cooldown"},
-		"huge cooldown":           {env: map[string]string{"AUTOSRE_INCIDENT_COOLDOWN": "300h"}, want: "incident_cooldown"},
-		"bad cooldown env":        {env: map[string]string{"AUTOSRE_INCIDENT_COOLDOWN": "soon"}, want: "AUTOSRE_INCIDENT_COOLDOWN"},
 		"sub-second interval":     {file: "incident_interval: 100ms\n", want: "incident_interval"},
 		"bare int interval":       {file: "incident_interval: 10\n", want: "parse config"},
 		"padded short token":      {env: map[string]string{"AUTOSRE_WEBHOOK_TOKEN": "  short-token  \n"}, want: "AUTOSRE_WEBHOOK_TOKEN"},
@@ -237,19 +234,21 @@ func TestShortTokenErrorDoesNotEchoToken(t *testing.T) {
 }
 
 func TestIncidentSettings(t *testing.T) {
-	cfg, err := Load(writeFile(t, "incident_cooldown: 1h\nincident_interval: 30s\n"), env(map[string]string{"AUTOSRE_INCIDENT_INTERVAL": "5s"}))
+	cfg, err := Load(writeFile(t, "incident_interval: 30s\n"), env(map[string]string{"AUTOSRE_INCIDENT_INTERVAL": "5s"}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.IncidentCooldown != time.Hour || cfg.IncidentInterval != 5*time.Second {
-		t.Fatalf("incident durations = %s/%s", cfg.IncidentCooldown, cfg.IncidentInterval)
+	if cfg.IncidentInterval != 5*time.Second {
+		t.Fatalf("incident_interval = %s", cfg.IncidentInterval)
 	}
-	cfg, err = Load(writeFile(t, "incident_cooldown: 0s\n"), env(nil))
-	if err != nil || cfg.IncidentCooldown != 0 {
-		t.Fatalf("zero cooldown must be allowed to disable reopening: %v %s", err, cfg.IncidentCooldown)
-	}
-	if _, err := Load(writeFile(t, "incident_cooldown: 168h\n"), env(nil)); err != nil {
-		t.Fatalf("cooldown at the ceiling rejected: %v", err)
+}
+
+// incident_cooldown is unused but configs from earlier releases still set it, so it must load with any value.
+func TestIncidentCooldownIsAcceptedAndIgnored(t *testing.T) {
+	for _, v := range []string{"30m", "0s", "500ms", "300h"} {
+		if _, err := Load(writeFile(t, "incident_cooldown: "+v+"\n"), env(map[string]string{"AUTOSRE_INCIDENT_COOLDOWN": "soon"})); err != nil {
+			t.Fatalf("incident_cooldown %s rejected: %v", v, err)
+		}
 	}
 }
 
@@ -352,5 +351,77 @@ func TestAllowlistFileReplacesDefault(t *testing.T) {
 	cfg, err = Load(writeFile(t, "issue_allowed_repos: {}\n"), env(nil))
 	if err != nil || len(cfg.AllowedTargets()) != 0 {
 		t.Fatalf("empty allowlist: %v %v", err, cfg.AllowedTargets())
+	}
+}
+
+func TestAPIActors(t *testing.T) {
+	p := writeFile(t, "api_actors:\n  - name: ben\n    class: human\n    approver: true\n  - name: investigator\n    class: llm\n")
+	cfg, err := Load(p, env(map[string]string{
+		"AUTOSRE_API_TOKEN_BEN":          " 0123456789abcdef-ben\n",
+		"AUTOSRE_API_TOKEN_INVESTIGATOR": "0123456789abcdef-llm",
+		"AUTOSRE_API_TOKEN":              "0123456789abcdef-api",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]auth.Actor{
+		"0123456789abcdef-ben": {Name: "ben", Class: auth.ClassHuman, Approver: true},
+		"0123456789abcdef-llm": {Name: "investigator", Class: auth.ClassLLM},
+		"0123456789abcdef-api": {Name: LegacyAPIActor, Class: auth.ClassLLM},
+	}
+	if got := cfg.APITokens(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("tokens = %v", got)
+	}
+	cfg, err = Load(p, env(map[string]string{
+		"AUTOSRE_API_ACTORS":           "sam:human, patrol-bot:llm ,ann:human:approver",
+		"AUTOSRE_API_TOKEN_SAM":        "0123456789abcdef-sam",
+		"AUTOSRE_API_TOKEN_PATROL_BOT": "0123456789abcdef-bot",
+		"AUTOSRE_API_TOKEN_ANN":        "0123456789abcdef-ann",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.APIActors, []APIActor{{Name: "sam", Class: "human"}, {Name: "patrol-bot", Class: "llm"}, {Name: "ann", Class: "human", Approver: true}}) || len(cfg.APITokens()) != 3 {
+		t.Fatalf("env actors = %+v", cfg.APIActors)
+	}
+	if def, _ := Load("", env(nil)); len(def.APITokens()) != 0 {
+		t.Fatal("tokens with nothing configured")
+	}
+}
+
+func TestAPIActorsInvalid(t *testing.T) {
+	tok := map[string]string{"AUTOSRE_API_TOKEN_BEN": "0123456789abcdef-ben"}
+	cases := map[string]struct {
+		file string
+		env  map[string]string
+		want string
+	}{
+		"missing token":   {file: "api_actors: [{name: ben, class: human}]\n", want: "AUTOSRE_API_TOKEN_BEN"},
+		"short token":     {file: "api_actors: [{name: ben, class: human}]\n", env: map[string]string{"AUTOSRE_API_TOKEN_BEN": "short"}, want: "AUTOSRE_API_TOKEN_BEN"},
+		"system class":    {file: "api_actors: [{name: ben, class: system}]\n", env: tok, want: "api_actors[0]"},
+		"llm approver":    {file: "api_actors: [{name: ben, class: llm, approver: true}]\n", env: tok, want: "api_actors[0]"},
+		"bad name":        {file: "api_actors: [{name: Ben, class: human}]\n", env: tok, want: "api_actors[0]"},
+		"reserved name":   {file: "api_actors: [{name: api, class: human}]\n", env: map[string]string{"AUTOSRE_API_TOKEN_API": "0123456789abcdef-api"}, want: "api_actors[0]"},
+		"repeated name":   {file: "api_actors: [{name: ben, class: human}, {name: ben, class: llm}]\n", env: tok, want: "api_actors[1]"},
+		"shared token":    {file: "api_actors: [{name: ben, class: human}]\n", env: map[string]string{"AUTOSRE_API_TOKEN_BEN": "0123456789abcdef-api", "AUTOSRE_API_TOKEN": "0123456789abcdef-api"}, want: "differ"},
+		"unknown key":     {file: "api_actors: [{name: ben, class: human, admin: true}]\n", env: tok, want: "admin"},
+		"bad env entry":   {env: map[string]string{"AUTOSRE_API_ACTORS": "ben"}, want: "AUTOSRE_API_ACTORS"},
+		"bad env flag":    {env: map[string]string{"AUTOSRE_API_ACTORS": "ben:human:admin"}, want: "AUTOSRE_API_ACTORS"},
+		"env llm approve": {env: map[string]string{"AUTOSRE_API_ACTORS": "ben:llm:approver", "AUTOSRE_API_TOKEN_BEN": "0123456789abcdef-ben"}, want: "approver"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := ""
+			if tc.file != "" {
+				p = writeFile(t, tc.file)
+			}
+			_, err := Load(p, env(tc.env))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want mention of %q", err, tc.want)
+			}
+			if err != nil && strings.Contains(err.Error(), "0123456789abcdef") {
+				t.Fatalf("error quotes a token: %v", err)
+			}
+		})
 	}
 }

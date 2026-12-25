@@ -6,9 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"hash/fnv"
+	"regexp"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/IUCLabs/autosre/internal/auth"
 )
 
 // claimSQL skips rows another replica holds, so two processors split the backlog instead of queueing on it.
@@ -22,25 +25,50 @@ FOR UPDATE SKIP LOCKED`
 // lockSQL serialises one fingerprint across replicas even before it has an incident row to lock.
 const lockSQL = `SELECT pg_advisory_xact_lock($1::int4, $2::int4)`
 
-const latestSQL = `SELECT id, state, labels, annotations, first_starts_at, episode_starts_at, resolved_at, reopen_count
+// latestSQL prefers the open incident, so one reopened by a person still takes refires when a newer closed one exists.
+const latestSQL = `SELECT id, state, labels, annotations, first_starts_at, episode_starts_at, resolved_at, reopen_count, triage_state, wont_fix_refires
 FROM incidents
 WHERE fingerprint = $1
-ORDER BY id DESC
+ORDER BY triage_state = 'closed', id DESC
 LIMIT 1
 FOR UPDATE`
 
 // insertSQL gives every incident an opaque public ref that issue API callers link to.
-const insertSQL = `INSERT INTO incidents (fingerprint, state, labels, annotations, first_starts_at, episode_starts_at, resolved_at, reopen_count, ref)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+const insertSQL = `INSERT INTO incidents (fingerprint, state, labels, annotations, first_starts_at, episode_starts_at, resolved_at, reopen_count, ref, triage_state)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'new')
 RETURNING id`
 
+// createdEventSQL records the incident's first triage state, so its audit trail starts at creation.
+const createdEventSQL = `INSERT INTO incident_events (incident_id, from_state, to_state, actor, actor_class)
+VALUES ($1, NULL, 'new', $2, $3)`
+
+// healCreatedSQL gives an incident inserted by a pre-triage replica during a rolling deploy its missing creation event.
+const healCreatedSQL = `INSERT INTO incident_events (incident_id, from_state, to_state, actor, actor_class, created_at)
+SELECT i.id, NULL, 'new', $2, $3, i.created_at
+FROM incidents i
+WHERE i.id = $1 AND NOT EXISTS (SELECT 1 FROM incident_events e WHERE e.incident_id = i.id AND e.from_state IS NULL)`
+
+// closeDuplicateSQL closes a duplicate incident and records the event in one statement.
+const closeDuplicateSQL = `WITH closed AS (
+    UPDATE incidents
+    SET triage_state = 'closed', triage_reason = $2, triage_actor = $3, triage_actor_class = $4, triage_at = now(), updated_at = now()
+    WHERE id = $1 AND triage_state = 'duplicate'
+    RETURNING id, triage_at
+)
+INSERT INTO incident_events (incident_id, from_state, to_state, actor, actor_class, reason, created_at)
+SELECT id, 'duplicate', 'closed', $3, $4, $2, triage_at FROM closed`
+
+// DuplicateRefireReason is recorded when a new episode closes a duplicate incident.
+const DuplicateRefireReason = "new alert episode after duplicate"
+
 const updateSQL = `UPDATE incidents
-SET state = $2, labels = $3, annotations = $4, episode_starts_at = $5, resolved_at = $6, reopen_count = $7, updated_at = now()
+SET state = $2, labels = $3, annotations = $4, episode_starts_at = $5, resolved_at = $6, reopen_count = $7, wont_fix_refires = $8, updated_at = now()
 WHERE id = $1`
 
 const markSQL = `UPDATE inbox SET processed_at = now(), incident_id = $2 WHERE id = $1`
 
-const openCountSQL = `SELECT count(*) FROM incidents WHERE state = 'open'`
+// countSQL counts incidents per triage state and, of those, the ones whose alert is firing.
+const countSQL = `SELECT triage_state, count(*), count(*) FILTER (WHERE state = 'open') FROM incidents GROUP BY triage_state`
 
 // lockClass keeps fingerprint locks in the two-key advisory space, apart from golib's single-key migration lock.
 const lockClass int32 = 0x61737265
@@ -56,6 +84,8 @@ type stateTx interface {
 	latest(ctx context.Context, fingerprint string) (*Incident, error)
 	insert(ctx context.Context, inc *Incident) (int64, error)
 	update(ctx context.Context, inc *Incident) error
+	healCreated(ctx context.Context, id int64) error
+	closeDuplicate(ctx context.Context, id int64, reason string) error
 	markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error
 }
 
@@ -95,7 +125,7 @@ func (s pgState) lock(ctx context.Context, fingerprint string) error {
 func (s pgState) latest(ctx context.Context, fingerprint string) (*Incident, error) {
 	inc := Incident{Fingerprint: fingerprint}
 	err := s.tx.QueryRow(ctx, latestSQL, fingerprint).Scan(
-		&inc.ID, &inc.State, &inc.Labels, &inc.Annotations, &inc.FirstStartsAt, &inc.EpisodeStartsAt, &inc.ResolvedAt, &inc.ReopenCount)
+		&inc.ID, &inc.State, &inc.Labels, &inc.Annotations, &inc.FirstStartsAt, &inc.EpisodeStartsAt, &inc.ResolvedAt, &inc.ReopenCount, &inc.TriageState, &inc.WontFixRefires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -120,17 +150,39 @@ func (s pgState) insert(ctx context.Context, inc *Incident) (int64, error) {
 	err = s.tx.QueryRow(ctx, insertSQL,
 		inc.Fingerprint, inc.State, inc.Labels, inc.Annotations, inc.FirstStartsAt, inc.EpisodeStartsAt, nullTime(inc.ResolvedAt), inc.ReopenCount, ref,
 	).Scan(&id)
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	if _, err := s.tx.Exec(ctx, createdEventSQL, id, auth.System.Name, string(auth.System.Class)); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 func (s pgState) update(ctx context.Context, inc *Incident) error {
 	tag, err := s.tx.Exec(ctx, updateSQL,
-		inc.ID, inc.State, inc.Labels, inc.Annotations, inc.EpisodeStartsAt, nullTime(inc.ResolvedAt), inc.ReopenCount)
+		inc.ID, inc.State, inc.Labels, inc.Annotations, inc.EpisodeStartsAt, nullTime(inc.ResolvedAt), inc.ReopenCount, inc.WontFixRefires)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() != 1 {
 		return errors.New("incident row vanished during update")
+	}
+	return nil
+}
+
+func (s pgState) healCreated(ctx context.Context, id int64) error {
+	_, err := s.tx.Exec(ctx, healCreatedSQL, id, auth.System.Name, string(auth.System.Class))
+	return err
+}
+
+func (s pgState) closeDuplicate(ctx context.Context, id int64, reason string) error {
+	tag, err := s.tx.Exec(ctx, closeDuplicateSQL, id, reason, auth.System.Name, string(auth.System.Class))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("duplicate incident changed during close")
 	}
 	return nil
 }
@@ -143,6 +195,9 @@ func (s pgState) markProcessed(ctx context.Context, inboxID int64, incidentID *i
 	_, err := s.tx.Exec(ctx, markSQL, inboxID, id)
 	return err
 }
+
+// RefRE matches a public incident ref as NewRef makes it.
+var RefRE = regexp.MustCompile(`^inc-[0-9a-f]{16}$`)
 
 // NewRef returns an opaque public incident reference that reveals neither the fingerprint nor the row id.
 func NewRef() (string, error) {
@@ -161,7 +216,7 @@ func nullTime(t *time.Time) any {
 }
 
 // processGroup applies one fingerprint's events in alert-time order under its lock.
-func processGroup(ctx context.Context, st stateTx, events []Event, cooldown time.Duration, now time.Time) (map[Outcome]int, error) {
+func processGroup(ctx context.Context, st stateTx, events []Event, now time.Time) (map[Outcome]int, error) {
 	if len(events) == 0 {
 		return nil, nil
 	}
@@ -173,9 +228,31 @@ func processGroup(ctx context.Context, st stateTx, events []Event, cooldown time
 	if err != nil {
 		return nil, err
 	}
+	if cur != nil {
+		if err := st.healCreated(ctx, cur.ID); err != nil {
+			return nil, err
+		}
+	}
 	counts := map[Outcome]int{}
 	for _, ev := range events {
-		next, out := Apply(cur, ev, cooldown, now)
+		if cur != nil && cur.SupersededBy(ev) {
+			if err := CheckTransition(cur.TriageState, TriageClosed, auth.System, DuplicateRefireReason); err != nil {
+				return nil, err
+			}
+			if err := st.closeDuplicate(ctx, cur.ID, DuplicateRefireReason); err != nil {
+				return nil, err
+			}
+			cur = cur.clone()
+			cur.TriageState = TriageClosed
+		}
+		if cur != nil && cur.Unresolved(ev) {
+			next := cur.resolvedAt(ev.StartsAt)
+			if err := st.update(ctx, next); err != nil {
+				return nil, err
+			}
+			cur = next
+		}
+		next, out := Apply(cur, ev, now)
 		if next != cur {
 			if next.ID == 0 {
 				id, err := st.insert(ctx, next)

@@ -18,7 +18,6 @@ const processTimeout = 30 * time.Second
 // Options configures a Processor.
 type Options struct {
 	DB        Beginner
-	Cooldown  time.Duration
 	Interval  time.Duration
 	BatchSize int
 	Metrics   *Metrics
@@ -29,7 +28,6 @@ type Options struct {
 // Processor folds unprocessed inbox rows into incidents; any number of replicas may run one.
 type Processor struct {
 	db       Beginner
-	cooldown time.Duration
 	interval time.Duration
 	batch    int
 	metrics  *Metrics
@@ -49,12 +47,11 @@ func NewProcessor(opts Options) (*Processor, error) {
 	if opts.DB == nil || opts.Metrics == nil {
 		return nil, errors.New("incident processor needs a database and metrics")
 	}
-	if opts.Interval <= 0 || opts.Cooldown < 0 {
-		return nil, errors.New("incident interval must be positive and cooldown not negative")
+	if opts.Interval <= 0 {
+		return nil, errors.New("incident interval must be positive")
 	}
 	p := &Processor{
 		db:       opts.DB,
-		cooldown: opts.Cooldown,
 		interval: opts.Interval,
 		batch:    opts.BatchSize,
 		metrics:  opts.Metrics,
@@ -85,7 +82,7 @@ func (p *Processor) Run(ctx context.Context) {
 		if err == nil && st.Claimed == p.batch && st.FailedGroups == 0 {
 			continue
 		}
-		p.RefreshOpen(ctx)
+		p.RefreshCounts(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -130,21 +127,39 @@ func (p *Processor) ProcessOnce(ctx context.Context) (Stats, error) {
 	return st, nil
 }
 
-// RefreshOpen sets the open-incidents gauge from the table, since counters cannot tell an open incident from a resolved one.
-func (p *Processor) RefreshOpen(ctx context.Context) {
+// RefreshCounts sets the firing and active-by-triage-state gauges from the table, since counters cannot tell what is still open.
+func (p *Processor) RefreshCounts(ctx context.Context) {
 	tctx, cancel := context.WithTimeout(ctx, processTimeout)
 	defer cancel()
-	var n int64
+	active := map[string]int64{}
+	var firing int64
 	err := pgx.BeginFunc(tctx, p.db, func(tx pgx.Tx) error {
-		return tx.QueryRow(tctx, openCountSQL).Scan(&n)
+		rows, err := tx.Query(tctx, countSQL)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var state string
+			var n, f int64
+			if err := rows.Scan(&state, &n, &f); err != nil {
+				return err
+			}
+			active[state] = n
+			firing += f
+		}
+		return rows.Err()
 	})
 	if err != nil {
 		if ctx.Err() == nil {
-			p.log.Debug("open incident count failed", "err", err)
+			p.log.Debug("incident count failed", "err", err)
 		}
 		return
 	}
-	p.metrics.open.Set(float64(n))
+	p.metrics.firing.Set(float64(firing))
+	for _, s := range activeStates() {
+		p.metrics.active.WithLabelValues(s).Set(float64(active[s]))
+	}
 }
 
 func (p *Processor) processSavepoint(ctx context.Context, tx pgx.Tx, events []Event, now time.Time, st *Stats) error {
@@ -152,7 +167,7 @@ func (p *Processor) processSavepoint(ctx context.Context, tx pgx.Tx, events []Ev
 	if err != nil {
 		return err
 	}
-	counts, err := processGroup(ctx, pgState{tx: sp}, events, p.cooldown, now)
+	counts, err := processGroup(ctx, pgState{tx: sp}, events, now)
 	if err != nil {
 		if rbErr := sp.Rollback(ctx); rbErr != nil {
 			return errors.Join(err, rbErr)

@@ -9,7 +9,8 @@ const (
 
 // Metrics are the incident processor's Prometheus collectors.
 type Metrics struct {
-	open      prometheus.Gauge
+	firing    prometheus.Gauge
+	active    *prometheus.GaugeVec
 	opened    prometheus.Counter
 	reopened  prometheus.Counter
 	resolved  prometheus.Counter
@@ -20,21 +21,25 @@ type Metrics struct {
 // NewMetrics registers the incident collectors on reg.
 func NewMetrics(reg prometheus.Registerer) *Metrics {
 	m := &Metrics{
-		open: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "autosre_incidents_open",
-			Help: "Incidents in state open, read from the database after each processing pass.",
+		firing: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "autosre_incidents_firing",
+			Help: "Incidents whose alert is firing, read from the database after each processing pass.",
 		}),
+		active: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "autosre_incidents_active",
+			Help: "Incidents not yet closed, by triage state, read from the database after each processing pass.",
+		}, []string{"triage_state"}),
 		opened: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "autosre_incidents_opened_total",
 			Help: "Incidents created, including ones whose resolve arrived first.",
 		}),
 		reopened: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "autosre_incidents_reopened_total",
-			Help: "Resolved incidents reopened by a refire within the cooldown.",
+			Help: "Resolved, not closed incidents whose alert fired again; refires on wont_fix incidents are not counted.",
 		}),
 		resolved: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "autosre_incidents_resolved_total",
-			Help: "Incidents moved to resolved.",
+			Help: "Incidents whose alert resolved.",
 		}),
 		errors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "autosre_incidents_processing_errors_total",
@@ -45,11 +50,14 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Inbox rows folded into incidents, by outcome.",
 		}, []string{"outcome"}),
 	}
-	reg.MustRegister(m.open, m.opened, m.reopened, m.resolved, m.errors, m.processed)
+	reg.MustRegister(m.firing, m.active, m.opened, m.reopened, m.resolved, m.errors, m.processed)
 	for _, s := range []string{stageBatch, stageFingerprint} {
 		m.errors.WithLabelValues(s)
 	}
-	for o := Ignored; o <= ReopenedResolved; o++ {
+	for _, s := range activeStates() {
+		m.active.WithLabelValues(s)
+	}
+	for o := Ignored; o <= RefiredWontFixResolved; o++ {
 		m.processed.WithLabelValues(o.String())
 	}
 	return m
@@ -72,6 +80,18 @@ func (m *Metrics) record(outcomes map[Outcome]int) {
 		case ReopenedResolved:
 			m.reopened.Add(f)
 			m.resolved.Add(f)
+		case RefiredWontFixResolved:
+			m.resolved.Add(f)
 		}
 	}
+}
+
+func activeStates() []string {
+	out := make([]string, 0, len(TriageStates)-1)
+	for _, s := range TriageStates {
+		if s != TriageClosed {
+			out = append(out, s)
+		}
+	}
+	return out
 }
