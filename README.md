@@ -136,7 +136,7 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 | `autosre_incidents_active` | `triage_state` (gauge: incidents not `closed`, by triage state, read from the database after each pass) |
 | `autosre_incidents_opened_total` | - (includes incidents recorded already resolved) |
 | `autosre_incidents_reopened_total` | - (refires on `wont_fix` incidents are not counted) |
-| `autosre_incidents_resolved_total` | - (per replica and reset on restart, so use the gauges for current counts) |
+| `autosre_incidents_resolved_total` | - (includes `closed` incidents still firing that the next episode resolved; per replica and reset on restart, so use the gauges for current counts) |
 | `autosre_incidents_processing_errors_total` | `stage` (`batch`: nothing committed; `fingerprint`: one fingerprint's rows left pending) |
 | `autosre_incidents_inbox_rows_processed_total` | `outcome` (`ignored`, `attached`, `opened`, `reopened`, `resolved`, `opened_resolved`, `reopened_resolved`, `refired_wont_fix`, `refired_wont_fix_resolved`) |
 
@@ -155,7 +155,7 @@ Both endpoints take any API token (`Authorization: Bearer <token>`); the token's
 | `fixed` | Every issue raised from it is closed | `will_fix` | `human` approver only; autosre |
 | `closed` | Done; the next refire opens a new incident | `fixed`, `duplicate` | `human`; autosre closes a `duplicate` when its alert starts a new episode |
 
-`wont_fix`, `duplicate` and `needs_info` need a `reason`. autosre itself (actor `autosre`, class `system`) may make the same `investigating`, `fixed` and `closed` moves as a person, and `will_fix` to `fixed` without approval, but never `will_fix` or `wont_fix`; nothing sets `will_fix` automatically.
+Only the newest incident for an alert can be reopened from `closed`; reopening an older one is refused with `409`, since the processor follows the newest incident and would otherwise leave it firing for good. `wont_fix`, `duplicate` and `needs_info` need a `reason`. autosre itself (actor `autosre`, class `system`) may make the same `investigating`, `fixed` and `closed` moves as a person, and `will_fix` to `fixed` without approval, but never `will_fix` or `wont_fix`; nothing sets `will_fix` automatically.
 
 `POST /api/v1/incidents/{ref}/triage` with `Content-Type: application/json`:
 
@@ -172,7 +172,7 @@ Both endpoints take any API token (`Authorization: Bearer <token>`); the token's
 | `401` | missing or unknown token |
 | `403` | the actor's class (or missing approver right) may not set that state |
 | `404` | no such incident |
-| `409` | the move is not allowed from the current state, `expected_state` did not match, or reopening would give the alert a second open incident |
+| `409` | the move is not allowed from the current state, `expected_state` did not match, or reopening would give the alert a second open incident or the incident is not the alert's newest |
 | `503` | the store failed |
 
 Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_actor_class` and `triage_at` on the incident and inserts an `incident_events` row with the old and new state, actor, class, reason and time, in one transaction. The move takes the alert's fingerprint lock before the incident's row lock, the same order as the incident processor, so a triage call and a processing pass on the same alert run one after the other.

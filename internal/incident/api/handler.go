@@ -282,7 +282,7 @@ func (h *Handler) triage(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, incident.ErrStale):
 		h.reject(w, http.StatusConflict, OutcomeConflict, "incident is not in expected_state", "expected_state")
 	case errors.Is(err, incident.ErrConflict):
-		h.reject(w, http.StatusConflict, OutcomeConflict, "another open incident exists for this alert", "")
+		h.reject(w, http.StatusConflict, OutcomeConflict, "only the newest incident for this alert can be reopened, and only while no other is open", "")
 	case err != nil:
 		h.o.Log.Warn("triage not stored")
 		h.o.Log.Debug("triage store error", "err", err)

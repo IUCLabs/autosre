@@ -275,7 +275,7 @@ func (m *memState) run(t *testing.T, batches ...[]Event) map[Outcome]int {
 	total := map[Outcome]int{}
 	for _, b := range batches {
 		for _, g := range groupByFingerprint(b) {
-			counts, err := processGroup(context.Background(), m, g, now)
+			counts, _, err := processGroup(context.Background(), m, g, now)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -399,7 +399,10 @@ func TestProcessGroupResolvesClosedFiringOnNewEpisode(t *testing.T) {
 			if same := m.run(t, []Event{withID(firing(t0), 2)}); same[Ignored] != 1 || m.incidents[0].State != StateOpen {
 				t.Fatalf("repeat of the closed episode changed it: %v %+v", same, m.incidents[0])
 			}
-			m.run(t, []Event{withID(next, 3)})
+			_, closedResolved, err := processGroup(context.Background(), m, []Event{withID(next, 3)}, now)
+			if err != nil || closedResolved != 1 {
+				t.Fatalf("closed resolved = %d err = %v, want 1", closedResolved, err)
+			}
 			if len(m.incidents) != 2 || m.incidents[1].TriageState != TriageNew || *m.marked[3] != 2 {
 				t.Fatalf("new episode: %+v", m.incidents)
 			}
@@ -501,7 +504,7 @@ func TestProcessGroupStopsOnStoreError(t *testing.T) {
 		t.Run(op, func(t *testing.T) {
 			m := newMemState()
 			m.failOn = op
-			if _, err := processGroup(context.Background(), m, []Event{withID(firing(t0), 1)}, now); err == nil {
+			if _, _, err := processGroup(context.Background(), m, []Event{withID(firing(t0), 1)}, now); err == nil {
 				t.Fatal("want error")
 			}
 		})
@@ -509,16 +512,16 @@ func TestProcessGroupStopsOnStoreError(t *testing.T) {
 	m := newMemState()
 	m.run(t, []Event{withID(firing(t0), 1)})
 	m.failOn = "update"
-	if _, err := processGroup(context.Background(), m, []Event{withID(resolvedEv(t0, nil), 2)}, now); err == nil {
+	if _, _, err := processGroup(context.Background(), m, []Event{withID(resolvedEv(t0, nil), 2)}, now); err == nil {
 		t.Fatal("update error swallowed")
 	}
 	m.failOn = "heal"
-	if _, err := processGroup(context.Background(), m, []Event{withID(resolvedEv(t0, nil), 2)}, now); err == nil {
+	if _, _, err := processGroup(context.Background(), m, []Event{withID(resolvedEv(t0, nil), 2)}, now); err == nil {
 		t.Fatal("heal error swallowed")
 	}
 	m.incidents[0].TriageState = TriageDuplicate
 	m.failOn = "close"
-	if _, err := processGroup(context.Background(), m, []Event{withID(firing(at(time.Hour)), 3)}, now); err == nil {
+	if _, _, err := processGroup(context.Background(), m, []Event{withID(firing(at(time.Hour)), 3)}, now); err == nil {
 		t.Fatal("close error swallowed")
 	}
 }

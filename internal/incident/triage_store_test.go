@@ -27,6 +27,8 @@ type triageDB struct {
 	healed  [][]any
 	updErr  error
 	locks   [][]any
+	newer   bool
+	asked   [][]any
 }
 
 func (d *triageDB) handler(sql string, args []any) ([][]any, error) {
@@ -44,6 +46,9 @@ func (d *triageDB) handler(sql string, args []any) ([][]any, error) {
 			return nil, nil
 		}
 		return [][]any{d.row}, nil
+	case newerSQL:
+		d.asked = append(d.asked, args)
+		return [][]any{{d.newer}}, nil
 	case healCreatedSQL:
 		d.healed = append(d.healed, args)
 		return [][]any{{}}, nil
@@ -152,6 +157,41 @@ func TestTriageStoreMapsUniqueViolation(t *testing.T) {
 	s, _ := newTriageStore(d)
 	if _, _, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageInvestigating, Actor: human}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("err = %v, want conflict", err)
+	}
+}
+
+// Only the alert's newest incident may leave closed: the processor follows the newest, so an older reopened one would
+// take the newer one's refires and leave it firing forever.
+func TestTriageStoreReopenOnlyNewest(t *testing.T) {
+	d := &triageDB{row: viewRow(StateResolved, TriageClosed, nil), newer: true}
+	s, db := newTriageStore(d)
+	if _, _, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageInvestigating, Actor: human}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("err = %v, want conflict", err)
+	}
+	if !reflect.DeepEqual(d.asked, [][]any{{"fp-x", int64(7)}}) {
+		t.Fatalf("newer args = %v", d.asked)
+	}
+	if len(d.updates)+len(d.events)+len(d.healed) != 0 {
+		t.Fatalf("refused reopen wrote: %v %v %v", d.updates, d.events, d.healed)
+	}
+	if got := db.Log(); got[len(got)-1] != "rollback" || !reflect.DeepEqual(got[1:3], []string{fingerprintSQL, lockSQL}) {
+		t.Fatalf("newest check not under the fingerprint lock: %q", got)
+	}
+
+	d = &triageDB{row: viewRow(StateResolved, TriageClosed, nil)}
+	s, _ = newTriageStore(d)
+	v, changed, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageInvestigating, Actor: human})
+	if err != nil || !changed || v.TriageState != TriageInvestigating || len(d.asked) != 1 || len(d.updates) != 1 {
+		t.Fatalf("newest reopen: changed=%v err=%v view=%+v asked=%v", changed, err, v, d.asked)
+	}
+
+	d = &triageDB{row: viewRow(StateOpen, TriageInvestigating, nil), newer: true}
+	s, _ = newTriageStore(d)
+	if _, changed, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageNeedsInfo, Reason: "which host?", Actor: human}); err != nil || !changed {
+		t.Fatalf("move within triage: changed=%v err=%v", changed, err)
+	}
+	if len(d.asked) != 0 {
+		t.Fatalf("newest check ran for a move that is not a reopen: %v", d.asked)
 	}
 }
 
