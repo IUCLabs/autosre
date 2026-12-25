@@ -237,6 +237,11 @@ func (p *Poller) fail(ctx context.Context, st *Stats, stage, msg string, err err
 	}
 	st.Errors++
 	p.o.Metrics.errors.WithLabelValues(stage).Inc()
-	p.o.Log.Warn(msg, "stage", stage)
+	var pErr *provider.Error
+	if errors.As(err, &pErr) && pErr.Status != 0 {
+		p.o.Log.Warn(msg, "stage", stage, "status", pErr.Status)
+	} else {
+		p.o.Log.Warn(msg, "stage", stage)
+	}
 	p.o.Log.Debug(msg, "stage", stage, "err", err)
 }

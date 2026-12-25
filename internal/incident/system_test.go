@@ -129,17 +129,21 @@ func TestReadyLists(t *testing.T) {
 	}
 }
 
-// The fix condition must wait for unsent and failed issues and need at least one written one; the close condition must use the database clock.
+// The fix condition must wait for unsent and failed issues and need one closed in the current will_fix cycle; the close
+// condition must time the cooldown from the later of the resolve and the fix, by the database clock.
 func TestSystemConditions(t *testing.T) {
-	for _, want := range []string{"s.state = 'created'", "'pending', 'held', 'failed'", "s.closed_at IS NULL"} {
+	for _, want := range []string{"s.state = 'created' AND s.closed_at >= i.triage_at", "'pending', 'held', 'failed'", "s.closed_at IS NULL"} {
 		if !strings.Contains(allClosedCond, want) {
 			t.Errorf("fix condition lacks %q", want)
 		}
 	}
 	for _, sql := range []string{readyToCloseSQL, closeReadySQL} {
-		if !strings.Contains(sql, "i.state = 'resolved'") || !strings.Contains(sql, "now() -") {
-			t.Errorf("close condition must check the alert is resolved by the database clock: %s", sql)
+		if !strings.Contains(sql, "i.state = 'resolved'") || !strings.Contains(sql, "GREATEST(i.resolved_at, i.triage_at) <= now() -") {
+			t.Errorf("close condition must time the cooldown from the resolve and the fix by the database clock: %s", sql)
 		}
+	}
+	if !strings.Contains(readyToCloseSQL, "ORDER BY GREATEST(i.resolved_at, i.triage_at), i.id") {
+		t.Errorf("close sweep must walk in the order of its index: %s", readyToCloseSQL)
 	}
 	if !strings.Contains(readyToFixSQL, "triage_state = 'will_fix'") || !strings.Contains(readyToCloseSQL, "triage_state = 'fixed'") {
 		t.Error("ready lists select the wrong states")

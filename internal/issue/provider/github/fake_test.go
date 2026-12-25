@@ -66,12 +66,13 @@ type fakeIssue struct {
 	Labels    []string
 	CreatedAt time.Time
 	PR        bool
-	// ClosedBy and ClosedByType, when set, close the issue; Gone answers its reads with 410.
+	// ClosedBy and ClosedByType, when set, close the issue; Gone answers its reads with 410 and GoneMessage, else the deleted message.
 	ClosedBy     string
 	ClosedByType string
 	StateReason  string
 	ClosedAt     time.Time
 	Gone         bool
+	GoneMessage  string
 }
 
 // fakeResponse overrides one request; created means the create still happened, as when GitHub fails after writing.
@@ -104,6 +105,7 @@ type fakeGitHub struct {
 	createHook func(n int) *fakeResponse
 	listHook   func(n int) *fakeResponse
 	tokenHook  func(n int) *fakeResponse
+	appHook    func(n int) *fakeResponse
 }
 
 func newFakeGitHub(t *testing.T, c *clock) *fakeGitHub {
@@ -205,8 +207,11 @@ func (f *fakeGitHub) serveApp(w http.ResponseWriter, jwt string) {
 	}
 	f.mu.Lock()
 	f.appCalls++
-	slug := f.slug
+	n, slug, hook := f.appCalls, f.slug, f.appHook
 	f.mu.Unlock()
+	if hook != nil && f.override(w, hook(n)) {
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"id": 12345, "slug": slug})
 }
 
@@ -228,7 +233,12 @@ func (f *fakeGitHub) serveGet(w http.ResponseWriter, repo string, num int) {
 		http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
 		return
 	case is.Gone:
-		http.Error(w, `{"message":"This issue was deleted"}`, http.StatusGone)
+		msg := is.GoneMessage
+		if msg == "" {
+			msg = "This issue was deleted"
+		}
+		b, _ := json.Marshal(map[string]string{"message": msg})
+		http.Error(w, string(b), http.StatusGone)
 		return
 	}
 	out := map[string]any{"number": is.Number, "state": "open", "state_reason": nil, "closed_at": nil, "closed_by": nil}

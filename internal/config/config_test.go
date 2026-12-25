@@ -278,8 +278,13 @@ func TestIssuePollInterval(t *testing.T) {
 	if err != nil || cfg.IssuePollInterval != 90*time.Second {
 		t.Fatalf("issue_poll_interval = %s, %v", cfg.IssuePollInterval, err)
 	}
-	if _, err := Load(writeFile(t, "issue_poll_interval: 100ms\n"), env(nil)); err == nil || !strings.Contains(err.Error(), "issue_poll_interval") {
-		t.Fatalf("sub-second poll interval: %v", err)
+	for _, d := range []string{"100ms", "1s", "59s"} {
+		if _, err := Load(writeFile(t, "issue_poll_interval: "+d+"\n"), env(nil)); err == nil || !strings.Contains(err.Error(), "at least 1m0s") {
+			t.Fatalf("poll interval %s: %v", d, err)
+		}
+	}
+	if cfg, err := Load(writeFile(t, "issue_poll_interval: 1m\n"), env(nil)); err != nil || cfg.IssuePollInterval != time.Minute {
+		t.Fatalf("one minute poll interval: %s, %v", cfg.IssuePollInterval, err)
 	}
 }
 

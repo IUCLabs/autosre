@@ -9,5 +9,5 @@ ALTER TABLE issues ADD CONSTRAINT issues_closed_is_created CHECK (closed_at IS N
 -- The poller walks created issues least recently polled first.
 CREATE INDEX IF NOT EXISTS issues_poll_idx ON issues (polled_at NULLS FIRST, id) WHERE state = 'created';
 
--- The close sweep finds fixed incidents whose alert has been resolved for a while.
-CREATE INDEX IF NOT EXISTS incidents_fixed_resolved_idx ON incidents (resolved_at) WHERE triage_state = 'fixed' AND state = 'resolved';
+-- The close sweep finds fixed incidents both resolved and fixed for a while.
+CREATE INDEX IF NOT EXISTS incidents_fixed_settled_idx ON incidents (GREATEST(resolved_at, triage_at)) WHERE triage_state = 'fixed' AND state = 'resolved';

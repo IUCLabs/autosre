@@ -1,6 +1,7 @@
 package poller
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -247,6 +249,34 @@ func TestRespectsRateLimits(t *testing.T) {
 	r.p.RunOnce(context.Background())
 	if r.gh.Polls() != 6 {
 		t.Fatalf("polls after the limit lifted = %d", r.gh.Polls())
+	}
+}
+
+// A missing issue (404) or any other read error is not a close: it is counted, logged with its status, and read again next pass.
+func TestReadErrorsAreRetriedAndVisible(t *testing.T) {
+	r := newRig(t, 10)
+	var logs bytes.Buffer
+	r.p.o.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	id := r.store.add("github", "o/r", "1")
+	r.gh.OnPoll(func(n int) *providertest.Result {
+		if n == 1 {
+			return &providertest.Result{Err: &provider.Error{Stage: provider.StagePoll, Status: 404}}
+		}
+		return nil
+	})
+	st := r.p.RunOnce(context.Background())
+	if st.Errors != 1 || st.Closed != 0 || r.store.get(id).Closed {
+		t.Fatalf("404 stats %+v, issue %+v", st, r.store.get(id))
+	}
+	if got := testutil.ToFloat64(r.m.errors.WithLabelValues(StagePoll)); got != 1 {
+		t.Fatalf("poll errors = %v", got)
+	}
+	if !strings.Contains(logs.String(), "status=404") {
+		t.Fatalf("404 not logged with its status: %s", logs.String())
+	}
+	r.gh.SetStatus("o/r", "1", provider.Status{Closed: true, ClosedAt: t0, Reason: "completed"})
+	if st := r.p.RunOnce(context.Background()); st.Closed != 1 || st.Errors != 0 {
+		t.Fatalf("issue not read again after a 404: %+v", st)
 	}
 }
 

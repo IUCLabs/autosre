@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strconv"
 	"testing"
 	"time"
@@ -69,8 +70,10 @@ func TestIssueStatusErrors(t *testing.T) {
 	if _, err := cl.IssueStatus(ctx, "../r", "1"); err == nil {
 		t.Error("bad repo accepted")
 	}
-	if _, err := cl.IssueStatus(ctx, "o/r", "7"); err == nil {
-		t.Error("missing issue read as open")
+	_, err := cl.IssueStatus(ctx, "o/r", "7")
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound || apiErr.Permanent || apiErr.Stage != StagePoll || apiErr.RetryAfter != 0 {
+		t.Errorf("missing issue: err = %v, want a retried 404 poll error", err)
 	}
 	if gh.count(&gh.gets) != 1 {
 		t.Fatalf("malformed requests reached GitHub: %d gets", gh.count(&gh.gets))
@@ -97,4 +100,54 @@ func TestIssueStatusRateLimitBlocks(t *testing.T) {
 		t.Fatalf("read sent while blocked: gets=%d err=%v", gh.count(&gh.gets), err)
 	}
 	var _ provider.StatusReader = cl
+}
+
+// Only a 410 whose message says the issue was deleted closes it; issues disabled on the repo also answer 410 and must not.
+func TestIssueStatusGoneOnlyWhenDeleted(t *testing.T) {
+	c := newClock()
+	gh := newFakeGitHub(t, c)
+	gh.add("o/r", fakeIssue{Title: "disabled", Gone: true, GoneMessage: "Issues are disabled for this repo"})
+	gh.add("o/r", fakeIssue{Title: "deleted", Gone: true})
+	cl := gh.client(t, nil)
+	ctx := context.Background()
+
+	got, err := cl.IssueStatus(ctx, "o/r", "1")
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusGone || apiErr.Permanent || apiErr.Stage != StagePoll || got.Closed {
+		t.Fatalf("issues disabled: status %+v err %v, want a retried 410 poll error", got, err)
+	}
+	got, err = cl.IssueStatus(ctx, "o/r", "2")
+	if err != nil || !got.Closed || got.Reason != provider.ReasonDeleted {
+		t.Fatalf("deleted issue: %+v %v", got, err)
+	}
+}
+
+// A 401 from GET /app drops the cached token under the token lock; reading the slug must not hold that lock meanwhile.
+func TestIssueStatusAppUnauthorizedDoesNotDeadlock(t *testing.T) {
+	c := newClock()
+	gh := newFakeGitHub(t, c)
+	gh.add("o/r", fakeIssue{Title: "by a bot", ClosedBy: "renovate[bot]", ClosedByType: "Bot", StateReason: "completed", ClosedAt: c.Now()})
+	gh.appHook = func(int) *fakeResponse {
+		return &fakeResponse{status: http.StatusUnauthorized, body: `{"message":"Bad credentials"}`}
+	}
+	cl := gh.client(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := cl.IssueStatus(ctx, "o/r", "1")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnauthorized || apiErr.Stage != StagePoll {
+			t.Fatalf("err = %v, want a 401 poll error", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("IssueStatus deadlocked after GET /app answered 401")
+	}
+	if _, err := cl.installationToken(ctx); err != nil {
+		t.Fatalf("token lock left held: %v", err)
+	}
 }

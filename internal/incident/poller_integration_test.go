@@ -127,6 +127,13 @@ func TestIntegrationIssuePoller(t *testing.T) {
 			t.Fatalf("closed while firing: %v", err)
 		}
 		exec(t, db, `UPDATE incidents SET state = 'resolved', resolved_at = now() - interval '10 minutes' WHERE id = $1`, id)
+		if refs, err := s.ReadyToClose(ctx, 5*time.Minute, 10); err != nil || len(refs) != 0 {
+			t.Fatalf("ready to close inside the cooldown from the fix: %v %v", refs, err)
+		}
+		if _, _, err := s.CloseFixed(ctx, ref, 5*time.Minute); !errors.Is(err, ErrNotReady) {
+			t.Fatalf("closed inside the cooldown from the fix: %v", err)
+		}
+		exec(t, db, `UPDATE incidents SET triage_at = now() - interval '10 minutes' WHERE id = $1`, id)
 		if refs, err := s.ReadyToClose(ctx, time.Hour, 10); err != nil || len(refs) != 0 {
 			t.Fatalf("ready to close inside the cooldown: %v %v", refs, err)
 		}
@@ -213,10 +220,80 @@ func TestIntegrationIssuePoller(t *testing.T) {
 		}
 	})
 
+	t.Run("a second will_fix waits for an issue closed in that cycle", func(t *testing.T) {
+		db := srv.db(t, pollerMigrations...)
+		s, issues := NewTriageStore(db), issue.NewPGStore(db)
+		const ref = "inc-0000000000000f05"
+		id := accept(t, db, "fp-poll-again", ref, 1)
+		old := writeIssues(t, db, id)
+		if _, err := issues.RecordClosed(ctx, old[0], time.Now(), "completed"); err != nil {
+			t.Fatal(err)
+		}
+		if _, changed, err := s.MarkFixed(ctx, ref); err != nil || !changed {
+			t.Fatalf("first fix: %v %v", changed, err)
+		}
+		for _, to := range []string{TriageInvestigating, TriageWillFix} {
+			if _, _, err := s.Triage(ctx, Transition{Ref: ref, To: to, Actor: approver}); err != nil {
+				t.Fatalf("move to %s: %v", to, err)
+			}
+		}
+		if refs, err := s.ReadyToFix(ctx, 10); err != nil || len(refs) != 0 {
+			t.Fatalf("ready on an earlier cycle's closes: %v %v", refs, err)
+		}
+		if _, _, err := s.MarkFixed(ctx, ref); !errors.Is(err, ErrNotReady) {
+			t.Fatalf("fixed on an earlier cycle's closes: %v", err)
+		}
+		submitIssue(t, db, 9101, ref)
+		if st := scalar[string](t, db, `SELECT state FROM issues WHERE incident_id = $1 AND id <> $2`, id, old[0]); st != "pending" {
+			t.Fatalf("issue submitted in will_fix is %s, want pending", st)
+		}
+		ids := writeIssues(t, db, id)
+		if refs, _ := s.ReadyToFix(ctx, 10); len(refs) != 0 {
+			t.Fatalf("ready with this cycle's issue open: %v", refs)
+		}
+		if _, err := issues.RecordClosed(ctx, ids[len(ids)-1], time.Now(), "completed"); err != nil {
+			t.Fatal(err)
+		}
+		if refs, err := s.ReadyToFix(ctx, 10); err != nil || !reflect.DeepEqual(refs, []string{ref}) {
+			t.Fatalf("ready to fix = %v %v", refs, err)
+		}
+		if _, changed, err := s.MarkFixed(ctx, ref); err != nil || !changed {
+			t.Fatalf("second fix: %v %v", changed, err)
+		}
+	})
+
+	t.Run("an earlier cycle's issue reopened and closed again counts for the new cycle", func(t *testing.T) {
+		db := srv.db(t, pollerMigrations...)
+		s, issues := NewTriageStore(db), issue.NewPGStore(db)
+		const ref = "inc-0000000000000f06"
+		id := accept(t, db, "fp-poll-reuse", ref, 1)
+		ids := writeIssues(t, db, id)
+		if _, err := issues.RecordClosed(ctx, ids[0], time.Now(), "completed"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.MarkFixed(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		for _, to := range []string{TriageInvestigating, TriageWillFix} {
+			if _, _, err := s.Triage(ctx, Transition{Ref: ref, To: to, Actor: approver}); err != nil {
+				t.Fatalf("move to %s: %v", to, err)
+			}
+		}
+		if ok, err := issues.RecordOpen(ctx, ids[0]); !ok || err != nil {
+			t.Fatalf("record open: %v %v", ok, err)
+		}
+		if _, err := issues.RecordClosed(ctx, ids[0], time.Now(), "completed"); err != nil {
+			t.Fatal(err)
+		}
+		if _, changed, err := s.MarkFixed(ctx, ref); err != nil || !changed {
+			t.Fatalf("fix after the reopened issue closed again: %v %v", changed, err)
+		}
+	})
+
 	t.Run("0009 is rerunnable", func(t *testing.T) {
 		db := srv.db(t, pollerMigrations...)
 		applyMigrations(t, db, "0009_issue_poller.sql")
-		if n := scalar[int](t, db, `SELECT count(*) FROM pg_indexes WHERE indexname IN ('issues_poll_idx', 'incidents_fixed_resolved_idx')`); n != 2 {
+		if n := scalar[int](t, db, `SELECT count(*) FROM pg_indexes WHERE indexname IN ('issues_poll_idx', 'incidents_fixed_settled_idx')`); n != 2 {
 			t.Fatalf("%d poller indexes", n)
 		}
 	})

@@ -26,7 +26,8 @@ type issueState struct {
 	} `json:"closed_by"`
 }
 
-// IssueStatus reads one issue; a 410 means a person deleted it, which is reported closed so its incident is not stuck.
+// IssueStatus reads one issue. A 410 saying the issue was deleted is reported closed so its incident is not stuck; any
+// other 410 (such as issues disabled on the repo) and a 404 are errors the poller retries.
 func (c *Client) IssueStatus(ctx context.Context, repo, id string) (provider.Status, error) {
 	n, err := strconv.Atoi(id)
 	if err != nil || n <= 0 {
@@ -43,7 +44,7 @@ func (c *Client) IssueStatus(ctx context.Context, repo, id string) (provider.Sta
 	var out issueState
 	if err := c.do(ctx, StagePoll, http.MethodGet, p+"/"+strconv.Itoa(n), nil, nil, tok, http.StatusOK, true, &out); err != nil {
 		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.Status == http.StatusGone {
+		if errors.As(err, &apiErr) && apiErr.Status == http.StatusGone && errors.Is(err, errIssueDeleted) {
 			return provider.Status{Closed: true, ClosedAt: c.now().UTC(), Reason: provider.ReasonDeleted}, nil
 		}
 		return provider.Status{}, err
@@ -70,8 +71,8 @@ func (c *Client) IssueStatus(ctx context.Context, repo, id string) (provider.Sta
 
 // botLogin is the login GitHub shows for this App's own actions, <slug>[bot]; it is read once from GET /app.
 func (c *Client) botLogin(ctx context.Context) (string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.botMu.Lock()
+	defer c.botMu.Unlock()
 	if c.bot != "" {
 		return c.bot, nil
 	}

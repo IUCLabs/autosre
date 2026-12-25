@@ -101,7 +101,10 @@ type Client struct {
 	mu       sync.Mutex
 	token    string
 	tokenExp time.Time
-	bot      string
+
+	// botMu guards bot and is held across GET /app, never with mu, since a 401 there takes mu to drop the token.
+	botMu sync.Mutex
+	bot   string
 
 	gate         sync.Mutex
 	blockedUntil time.Time
@@ -384,7 +387,7 @@ func (c *Client) do(ctx context.Context, stage, method, path string, q url.Value
 }
 
 func transportErr(status int, err error) error {
-	if errors.Is(err, errStatus) {
+	if errors.Is(err, errStatus) && !errors.Is(err, errIssueDeleted) {
 		return nil
 	}
 	return err
@@ -400,7 +403,16 @@ func (c *Client) dropToken() {
 var (
 	errStatus     = errors.New("unexpected status")
 	errValidation = fmt.Errorf("%w: validation failed", errStatus)
+	// errIssueDeleted is a 410 whose message says the issue was deleted; GitHub also answers 410 when a repo has issues disabled.
+	errIssueDeleted = fmt.Errorf("%w: issue was deleted", errStatus)
 )
+
+func issueDeleted(body []byte) bool {
+	var v struct {
+		Message string `json:"message"`
+	}
+	return json.Unmarshal(body, &v) == nil && strings.Contains(strings.ToLower(v.Message), "issue was deleted")
+}
 
 var fieldCodes = map[string]bool{"missing": true, "missing_field": true, "invalid": true, "already_exists": true, "unprocessable": true}
 
@@ -457,6 +469,9 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		if resp.StatusCode == http.StatusUnprocessableEntity && validationFailed(snippet) {
 			return resp.StatusCode, 0, errValidation
+		}
+		if resp.StatusCode == http.StatusGone && issueDeleted(snippet) {
+			return resp.StatusCode, 0, errIssueDeleted
 		}
 		return resp.StatusCode, c.rateLimitWait(resp, snippet), errStatus
 	}

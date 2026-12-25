@@ -115,6 +115,9 @@ const minWebhookTokenLen = 16
 // minDuration catches unit typos such as 30ns or 30ms meant as seconds.
 const minDuration = time.Second
 
+// minIssuePollInterval keeps one replica's issue reads, up to 50 a pass, at most 3000 an hour of GitHub's 5000.
+const minIssuePollInterval = time.Minute
+
 // Default returns the configuration used when neither file nor environment
 // sets a field.
 func Default() Config {
@@ -454,8 +457,8 @@ func (c Config) validateIssues() error {
 	if c.IssueInterval < minDuration {
 		return fmt.Errorf("issue_interval must be at least %s, got %s", minDuration, c.IssueInterval)
 	}
-	if c.IssuePollInterval < minDuration {
-		return fmt.Errorf("issue_poll_interval must be at least %s, got %s", minDuration, c.IssuePollInterval)
+	if c.IssuePollInterval < minIssuePollInterval {
+		return fmt.Errorf("issue_poll_interval must be at least %s, got %s", minIssuePollInterval, c.IssuePollInterval)
 	}
 	if c.IssueMaxAttempts < 1 || c.IssueMaxAttempts > maxIssueAttempts {
 		return fmt.Errorf("issue_max_attempts must be 1 to %d, got %d", maxIssueAttempts, c.IssueMaxAttempts)

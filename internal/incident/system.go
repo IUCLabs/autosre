@@ -15,14 +15,20 @@ const (
 	ClosedReason = "fixed and the alert stayed resolved past the cooldown"
 )
 
-// allClosedCond holds for an incident with at least one written issue and none unwritten, failed or still open;
-// a failed issue was meant to be raised, so it keeps the incident for a person to settle.
-const allClosedCond = `EXISTS (SELECT 1 FROM issues s WHERE s.incident_id = i.id AND s.state = 'created')
+// allClosedCond holds for an incident with no issue unwritten, failed or still open, and at least one closed since it
+// last entered will_fix (closed_at >= triage_at). Issues closed in an earlier fix cycle count only as not open, so a
+// refired incident accepted again waits for an issue of this cycle instead of returning to fixed at once. A failed issue
+// was meant to be raised, so it keeps the incident for a person to settle.
+const allClosedCond = `EXISTS (SELECT 1 FROM issues s WHERE s.incident_id = i.id AND s.state = 'created' AND s.closed_at >= i.triage_at)
   AND NOT EXISTS (SELECT 1 FROM issues s WHERE s.incident_id = i.id
                   AND (s.state IN ('pending', 'held', 'failed') OR (s.state = 'created' AND s.closed_at IS NULL)))`
 
-// resolvedCond holds for an incident whose alert has been resolved for at least $2 seconds, by the database clock.
-const resolvedCond = `i.state = 'resolved' AND i.resolved_at <= now() - $2::float8 * interval '1 second'`
+// settledAt is when a fixed incident's cooldown starts: the later of its alert resolving and its move to fixed.
+const settledAt = `GREATEST(i.resolved_at, i.triage_at)`
+
+// resolvedCond holds for an incident whose alert is resolved and that has been both resolved and fixed for at least $2
+// seconds, by the database clock, so a fix made after the resolve still waits out the cooldown.
+const resolvedCond = `i.state = 'resolved' AND ` + settledAt + ` <= now() - $2::float8 * interval '1 second'`
 
 const readyToFixSQL = `SELECT i.ref FROM incidents i
 WHERE i.triage_state = 'will_fix' AND ` + allClosedCond + `
@@ -33,7 +39,7 @@ const fixReadySQL = `SELECT ` + allClosedCond + ` FROM incidents i WHERE i.id = 
 
 const readyToCloseSQL = `SELECT i.ref FROM incidents i
 WHERE i.triage_state = 'fixed' AND ` + resolvedCond + `
-ORDER BY i.resolved_at, i.id
+ORDER BY ` + settledAt + `, i.id
 LIMIT $1`
 
 const closeReadySQL = `SELECT ` + resolvedCond + ` FROM incidents i WHERE i.id = $1`
@@ -52,12 +58,12 @@ func (s *TriageStore) refs(ctx context.Context, sql string, args ...any) ([]stri
 	return out, err
 }
 
-// ReadyToFix lists will_fix incidents whose issues are all written and closed, oldest first.
+// ReadyToFix lists will_fix incidents whose issues are all written and closed, one of them in this will_fix cycle, oldest first.
 func (s *TriageStore) ReadyToFix(ctx context.Context, limit int) ([]string, error) {
 	return s.refs(ctx, readyToFixSQL, limit)
 }
 
-// ReadyToClose lists fixed incidents whose alert has stayed resolved for cooldown, longest resolved first.
+// ReadyToClose lists fixed incidents both resolved and fixed for cooldown, longest settled first.
 func (s *TriageStore) ReadyToClose(ctx context.Context, cooldown time.Duration, limit int) ([]string, error) {
 	return s.refs(ctx, readyToCloseSQL, limit, cooldown.Seconds())
 }
