@@ -31,7 +31,7 @@ FROM incidents
 WHERE fingerprint = $1
 ORDER BY triage_state = 'closed', id DESC
 LIMIT 1
-FOR UPDATE`
+FOR NO KEY UPDATE`
 
 // insertSQL gives every incident an opaque public ref that issue API callers link to.
 const insertSQL = `INSERT INTO incidents (fingerprint, state, labels, annotations, first_starts_at, episode_starts_at, resolved_at, reopen_count, ref, triage_state)

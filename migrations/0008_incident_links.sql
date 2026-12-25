@@ -22,6 +22,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS incident_links_one_recurrence_of ON incident_l
     WHERE kind = 'recurrence_of';
 CREATE UNIQUE INDEX IF NOT EXISTS incident_links_one_related ON incident_links (LEAST(from_incident_id, to_incident_id), GREATEST(from_incident_id, to_incident_id))
     WHERE kind = 'related' AND retired_at IS NULL;
+CREATE INDEX IF NOT EXISTS incident_links_from_idx ON incident_links (from_incident_id) WHERE retired_at IS NULL;
 CREATE INDEX IF NOT EXISTS incident_links_to_idx ON incident_links (to_incident_id) WHERE retired_at IS NULL;
 
 -- Incidents opened before links existed after a closed one for the same alert are recurrences of it.

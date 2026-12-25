@@ -42,6 +42,7 @@ type triageDB struct {
 	targets map[string]int64
 	cycle   bool
 	linked  [][]any
+	missing [][]any
 	retired [][]any
 	cycles  [][]any
 }
@@ -93,6 +94,9 @@ func (d *triageDB) handler(sql string, args []any) ([][]any, error) {
 		return [][]any{{d.cycle}}, nil
 	case duplicateLinkSQL:
 		d.linked = append(d.linked, args)
+		return [][]any{{}}, nil
+	case missingDuplicateLinkSQL:
+		d.missing = append(d.missing, args)
 		return [][]any{{}}, nil
 	case retireDuplicateSQL:
 		d.retired = append(d.retired, args)
@@ -386,8 +390,8 @@ func TestStaleWontFixQuery(t *testing.T) {
 			t.Errorf("listSQL lacks %q", want)
 		}
 	}
-	if !strings.Contains(byRefSQL, "FOR UPDATE") {
-		t.Error("triage must lock the incident row")
+	if !strings.Contains(byRefSQL, "FOR NO KEY UPDATE") {
+		t.Error("triage must lock the incident row without blocking a link's foreign key share lock")
 	}
 }
 
@@ -509,6 +513,36 @@ func TestTriageStoreDuplicateSameState(t *testing.T) {
 	}
 	if len(d.updates)+len(d.events)+len(d.linked) != 0 {
 		t.Fatal("same-state duplicate wrote")
+	}
+}
+
+// A duplicate recorded before links existed has no duplicate_of link; repeating duplicate checks the named target and writes it.
+func TestTriageStoreDuplicateSameStateWritesMissingLink(t *testing.T) {
+	d := &triageDB{row: viewRow(StateOpen, TriageDuplicate, "same"), targets: map[string]int64{targetRef: 8}}
+	s, db := newTriageStore(d)
+	_, changed, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageDuplicate, Reason: "again", DuplicateOf: targetRef, Actor: llm})
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	if !reflect.DeepEqual(d.cycles, [][]any{{int64(8), int64(7)}}) || !reflect.DeepEqual(d.missing, [][]any{{int64(7), int64(8), "investigator", "llm"}}) {
+		t.Fatalf("cycles = %v missing links = %v", d.cycles, d.missing)
+	}
+	if len(d.updates)+len(d.events)+len(d.linked)+len(d.settled) != 0 || db.Log()[len(db.Log())-1] != "commit" {
+		t.Fatalf("missing link wrote more than the link: %v %v %v %v %q", d.updates, d.events, d.linked, d.settled, db.Log())
+	}
+	for _, c := range []struct {
+		target string
+		cycle  bool
+		want   error
+	}{{"inc-00000000000000ff", false, ErrTargetNotFound}, {targetRef, true, ErrTargetCycle}} {
+		d := &triageDB{row: viewRow(StateOpen, TriageDuplicate, "same"), targets: map[string]int64{targetRef: 8}, cycle: c.cycle}
+		s, db := newTriageStore(d)
+		if _, _, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageDuplicate, Reason: "again", DuplicateOf: c.target, Actor: llm}); !errors.Is(err, c.want) {
+			t.Fatalf("%s: err = %v, want %v", c.target, err, c.want)
+		}
+		if len(d.missing) != 0 || db.Log()[len(db.Log())-1] != "rollback" {
+			t.Fatalf("%s: refused target wrote %v: %q", c.target, d.missing, db.Log())
+		}
 	}
 }
 

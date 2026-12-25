@@ -145,8 +145,9 @@ WHERE l.retired_at IS NULL AND (l.from_incident_id = ANY ($1) OR l.to_incident_i
 ORDER BY l.id`
 
 // linkLockClass and linkLockKey serialise moves to duplicate, so two concurrent moves cannot each pass the cycle check.
-// The lock is taken before the incident row lock: a link's foreign key share-locks its target's row, and a move holding
-// that row while waiting for the link lock would otherwise deadlock with the move it waits on.
+// The lock is taken after the fingerprint lock and before the incident row lock, so a move never holds a row while
+// waiting for it. A link's foreign key takes FOR KEY SHARE on its target's row, which the FOR NO KEY UPDATE row locks
+// of triage and the processor never block, so writing a link never waits on another fingerprint's holder.
 const (
 	linkLockClass int32 = 0x61736c6b
 	linkLockKey   int32 = 0
@@ -165,6 +166,12 @@ SELECT EXISTS (SELECT 1 FROM chain WHERE id = $2)`
 const duplicateLinkSQL = `INSERT INTO incident_links (from_incident_id, to_incident_id, kind, actor, actor_class, event_id, created_at)
 VALUES ($1, $2, 'duplicate_of', $3, $4, $5, $6)`
 
+// missingDuplicateLinkSQL gives a duplicate recorded before links existed the duplicate_of link its caller now names,
+// citing the newest event that moved it to duplicate.
+const missingDuplicateLinkSQL = `INSERT INTO incident_links (from_incident_id, to_incident_id, kind, actor, actor_class, event_id)
+SELECT $1, $2, 'duplicate_of', $3, $4,
+       (SELECT e.id FROM incident_events e WHERE e.incident_id = $1 AND e.to_state = 'duplicate' ORDER BY e.id DESC LIMIT 1)`
+
 // retireDuplicateSQL retires an incident's duplicate_of link when it is reopened, citing the reopen event.
 const retireDuplicateSQL = `UPDATE incident_links
 SET retired_at = $3, retired_event_id = $2
@@ -179,7 +186,7 @@ const newerSQL = `SELECT EXISTS (SELECT 1 FROM incidents WHERE fingerprint = $1 
 const byRefSQL = `SELECT ` + viewCols + `
 FROM incidents
 WHERE ref = $1
-FOR UPDATE`
+FOR NO KEY UPDATE`
 
 const triageSQL = `UPDATE incidents
 SET triage_state = $2, triage_reason = $3, triage_actor = $4, triage_actor_class = $5, triage_at = now(), updated_at = now()
@@ -385,7 +392,8 @@ func resolveTarget(ctx context.Context, tx pgx.Tx, ref string, cur int64) (int64
 // Triage applies t under the alert's fingerprint lock and the incident's row lock, taken in the processor's order so its
 // latest-incident pick never waits on a row this changes; it records the event and, in the same transaction, releases the
 // incident's held issues on will_fix or cancels them on wont_fix or duplicate. A move to duplicate writes its duplicate_of
-// link and a reopen retires it, both citing the transition's event. A move to the current state changes nothing and returns false.
+// link and a reopen retires it, both citing the transition's event. A move to the current state changes nothing and returns false,
+// except that repeating duplicate on an incident with no active duplicate_of link, one recorded before links existed, writes it.
 func (s *TriageStore) Triage(ctx context.Context, t Transition) (View, bool, error) {
 	if err := checkTarget(t); err != nil {
 		return View{}, false, err
@@ -427,8 +435,25 @@ func (s *TriageStore) Triage(ctx context.Context, t Transition) (View, bool, err
 			if err := loadLinks(ctx, tx, views); err != nil {
 				return err
 			}
-			if prev := duplicateTarget(views[0]); t.DuplicateOf != "" && prev != "" && prev != t.DuplicateOf {
+			v = views[0]
+			prev := duplicateTarget(v)
+			switch {
+			case t.DuplicateOf == "" || prev == t.DuplicateOf:
+				return nil
+			case prev != "":
 				return ErrTargetChanged
+			}
+			target, err := resolveTarget(ctx, tx, t.DuplicateOf, cur.ID)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, missingDuplicateLinkSQL, cur.ID, target, t.Actor.Name, string(t.Actor.Class)); err != nil {
+				return err
+			}
+			changed = true
+			views = []View{cur}
+			if err := loadLinks(ctx, tx, views); err != nil {
+				return err
 			}
 			v = views[0]
 			return nil

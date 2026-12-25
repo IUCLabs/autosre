@@ -164,7 +164,7 @@ Only the newest incident for an alert can be reopened from `closed`; reopening a
 {"state": "duplicate", "reason": "same disk as the other alert", "duplicate_of": "inc-4f1c09a2b7d3e816"}
 ```
 
-`duplicate_of` is required with `state` `duplicate` and refused with any other state; it must name another existing incident that is not, through its own `duplicate_of` links, already a duplicate of this one. `expected_state` is optional; when set and the incident is in another state the call is refused, so a caller acting on an old read cannot overwrite a newer decision. A call that names the current state changes nothing and returns `"changed": false`, provided the actor may set that state at all; repeating `duplicate` with a different `duplicate_of` is refused with `409` (reopen it first).
+`duplicate_of` is required with `state` `duplicate` and refused with any other state; it must name another existing incident that is not, through its own `duplicate_of` links, already a duplicate of this one. `expected_state` is optional; when set and the incident is in another state the call is refused, so a caller acting on an old read cannot overwrite a newer decision. A call that names the current state changes nothing and returns `"changed": false`, provided the actor may set that state at all; repeating `duplicate` with a different `duplicate_of` is refused with `409` (reopen it first). A `duplicate` recorded before links existed has no `duplicate_of` link; repeating `duplicate` on it checks the named target like a move would and writes the link, citing the event that made it a duplicate, and returns `"changed": true`.
 
 | Response | When |
 | --- | --- |
@@ -201,7 +201,7 @@ The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when 
 | `duplicate_of` | the triage caller | A move to `duplicate` with `duplicate_of`, in the transition's transaction, citing its `incident_events` row. Reopening the incident to `investigating`, from `duplicate` or from a `closed` duplicate, retires the link (`retired_at`, `retired_event_id` citing the reopen); closing a duplicate keeps it. |
 | `related` | nobody yet | Reserved for manual links (phase 3). |
 
-Each link records its actor and actor class. An incident has at most one active `duplicate_of` and one `recurrence_of`. Moves to `duplicate` are serialised by an advisory lock, taken after the fingerprint lock and before the row lock, so two opposite moves cannot both pass the cycle check.
+Each link records its actor and actor class. An incident has at most one active `duplicate_of` and one `recurrence_of`. Moves to `duplicate` are serialised by an advisory lock, taken after the fingerprint lock and before the row lock, so two opposite moves cannot both pass the cycle check. Triage and the processor lock incident rows `FOR NO KEY UPDATE`, which a link's foreign key share lock on its target never waits on, so a move to `duplicate` cannot deadlock with a processor pass holding the target's row while it waits for the duplicate's fingerprint.
 
 Every incident the API returns carries `links`, its active links in both directions, oldest first:
 
@@ -284,7 +284,7 @@ No issue reaches a git host until a person accepts its incident.
 - A `bug` must name its incident in `incident_ref`; a `feat` may name one or stand alone. A feat with no incident is queued at once. An incident may have any number of issues, across targets and providers.
 - An issue for an incident whose triage state is `will_fix` is stored `pending` and queued. For an incident in any other state, including `wont_fix`, `duplicate`, `fixed` and `closed`, it is stored `held` and the writer never sees it.
 - Setting the incident to `will_fix` (a `human` approver only) moves all its `held` issues to `pending`. `wont_fix` or `duplicate` moves them to `cancelled`, which is final: a later `will_fix` after a reopen does not revive them, so resubmit with a new `idempotency_key`. Moves to other states leave held issues held.
-- The release or cancel runs in the triage call's transaction, under the same fingerprint and row locks, after its `incident_events` row is written; each released or cancelled issue records that event's id in `issues.triage_event_id`. A submission reads the incident's state under a `FOR KEY SHARE` lock, so a submit racing a `will_fix` is either released by it or sees `will_fix` and queues.
+- The release or cancel runs in the triage call's transaction, under the same fingerprint and row locks, after its `incident_events` row is written; each released or cancelled issue records that event's id in `issues.triage_event_id`. A submission reads the incident's state under a `FOR SHARE` lock, which conflicts with triage's `FOR NO KEY UPDATE` row lock, so a submit racing a `will_fix` is either released by it or sees `will_fix` and queues.
 - Leaving `will_fix` (today only to `fixed`) does not pull back issues already released: a person accepted them, and one may be in flight to the provider. Issues submitted afterwards are held again until the next `will_fix`.
 - The writer claims and updates only `pending` rows, so `held` and `cancelled` issues are never sent.
 
@@ -323,7 +323,7 @@ Migration `0005` converted the `issues` table from one row per incident to this 
 
 `migrations/NNNN_*.sql` are embedded and applied at startup under a Postgres advisory lock, so replicas can start together. Every `CREATE` must be `IF NOT EXISTS`-guarded.
 
-Migration `0008` adds `incident_links` and links every existing incident whose previous incident for the same alert is `closed` as `recurrence_of` it, citing its creation event where it has one; a re-run adds nothing. Existing `duplicate` incidents get no `duplicate_of` link, since none was recorded.
+Migration `0008` adds `incident_links` and links every existing incident whose previous incident for the same alert is `closed` as `recurrence_of` it, citing its creation event where it has one; a re-run adds nothing. Existing `duplicate` incidents get no `duplicate_of` link, since none was recorded; repeating `duplicate` with `duplicate_of` adds it.
 
 Migration `0007` adds the `held` and `cancelled` issue states and `issues.triage_event_id`, and sets `issues.incident_id` on API issues from their request's `incident_ref`. Those still `pending` for an incident not in `will_fix` become `held` (their lease is dropped; an in-flight create is adopted by marker after release). It only touches issues with no `incident_id` yet, so a re-run is a no-op. Issues linked to an `iss-` ref, which the API no longer accepts, are left as they are.
 
