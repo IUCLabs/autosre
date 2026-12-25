@@ -121,9 +121,9 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 - An incident is open until its triage state is `closed`, whatever its alert status (`firing`/`resolved`, stored in `state`). A partial unique index allows at most one open incident per fingerprint. Each fingerprint is handled under a transaction-scoped advisory lock, so two replicas cannot both open one, and under a savepoint, so one failing fingerprint is retried next pass without holding back the rest.
 - Rows are replayed per fingerprint in alert time (`starts_at`, firing before resolved), not arrival order. An incident remembers the newest episode (`episode_starts_at`) it has seen, so a late firing for an already resolved episode, or a late resolve of an older episode, changes nothing.
 - Firing with no incident opens one; firing while firing attaches. A resolve sets the alert status to `resolved` with the alert's `endsAt` as `resolved_at`; it never changes the triage state.
-- A refire on an incident that is not `closed` attaches to it however long ago it resolved, and bumps `reopen_count`. Once the incident is `closed`, a new episode opens a new incident.
+- A refire on an incident that is not `closed` attaches to it however long ago it resolved, and bumps `reopen_count`. Once the incident is `closed`, a new episode opens a new incident linked `recurrence_of` the closed one (see [Incident links](#incident-links)).
 - A new episode on a `wont_fix` incident (a refire, or a newer episode seen only while it was still firing or only by its resolve) bumps `wont_fix_refires` instead of `reopen_count` and raises nothing; it is recorded as outcome `refired_wont_fix` (or `refired_wont_fix_resolved`), not as a reopen.
-- A `duplicate` incident keeps its own episode's events but takes no new episode: the next one makes `autosre` close it (with an `incident_events` row, reason `new alert episode after duplicate`) and opens a new incident.
+- A `duplicate` incident keeps its own episode's events but takes no new episode: the next one makes `autosre` close it (with an `incident_events` row, reason `new alert episode after duplicate`) and opens a new incident, linked `recurrence_of` it like any incident opened after a closed one.
 - An incident `closed` while its alert is still `firing` (closed through the API, or a duplicate closed as above) is set `resolved` with the new episode's start as `resolved_at` when the alert's next episode arrives, in the same transaction that opens the new incident and with no extra `incident_events` row; once the new incident exists the old episode's late resolve is ignored, so nothing else would resolve it.
 - A resolve with no incident (its firing was missed or has not been processed yet) records an incident that is already resolved.
 - An event older than the latest incident's first alert, ignored because it belongs to an earlier incident, is marked processed with no `incident_id`.
@@ -151,7 +151,7 @@ Both endpoints take any API token (`Authorization: Bearer <token>`); the token's
 | `needs_info` | Blocked on a question | `investigating` | `llm`, `human` |
 | `will_fix` | Accepted; its held issues are released to the writer | `new`, `investigating`, `needs_info` | `human` approver only |
 | `wont_fix` | Declined; its held issues are cancelled | `new`, `investigating`, `needs_info` | `human` approver only |
-| `duplicate` | Same cause as another incident; its held issues are cancelled | `new`, `investigating`, `needs_info` | `llm`, `human` |
+| `duplicate` | Same cause as another incident, named by `duplicate_of`; its held issues are cancelled | `new`, `investigating`, `needs_info` | `llm`, `human` |
 | `fixed` | Every issue raised from it is closed | `will_fix` | `human` approver only; autosre |
 | `closed` | Done; the next refire opens a new incident | `fixed`, `duplicate` | `human`; autosre closes a `duplicate` when its alert starts a new episode |
 
@@ -161,18 +161,19 @@ Only the newest incident for an alert can be reopened from `closed`; reopening a
 
 ```json
 {"state": "wont_fix", "reason": "known flake in the exporter", "expected_state": "investigating"}
+{"state": "duplicate", "reason": "same disk as the other alert", "duplicate_of": "inc-4f1c09a2b7d3e816"}
 ```
 
-`expected_state` is optional; when set and the incident is in another state the call is refused, so a caller acting on an old read cannot overwrite a newer decision. A call that names the current state changes nothing and returns `"changed": false`, provided the actor may set that state at all.
+`duplicate_of` is required with `state` `duplicate` and refused with any other state; it must name another existing incident that is not, through its own `duplicate_of` links, already a duplicate of this one. `expected_state` is optional; when set and the incident is in another state the call is refused, so a caller acting on an old read cannot overwrite a newer decision. A call that names the current state changes nothing and returns `"changed": false`, provided the actor may set that state at all; repeating `duplicate` with a different `duplicate_of` is refused with `409` (reopen it first).
 
 | Response | When |
 | --- | --- |
 | `200` `{"incident": {...}, "changed": true\|false, "issues_released": n, "issues_cancelled": n}` | moved, or already there; the counts appear only when the move released or cancelled held issues |
-| `400` `{"error", "field"}` | body not one JSON object of `state`, `reason`, `expected_state`; unknown state; missing or invalid `reason` (at most 2000 characters, no control characters) |
+| `400` `{"error", "field"}` | body not one JSON object of `state`, `reason`, `expected_state`, `duplicate_of`; unknown state; missing or invalid `reason` (at most 2000 characters, no control characters); `duplicate_of` missing for `duplicate`, given for another state, not an `inc-` ref, the incident itself, or naming no incident |
 | `401` | missing or unknown token |
 | `403` | the actor's class (or missing approver right) may not set that state |
 | `404` | no such incident |
-| `409` | the move is not allowed from the current state, `expected_state` did not match, or reopening would give the alert a second open incident or the incident is not the alert's newest |
+| `409` | the move is not allowed from the current state, `expected_state` did not match, reopening would give the alert a second open incident or the incident is not the alert's newest, `duplicate_of` would make a cycle, or the incident is already a duplicate of another incident |
 | `503` | the store failed |
 
 Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_actor_class` and `triage_at` on the incident and inserts an `incident_events` row with the old and new state, actor, class, reason and time, in one transaction, together with releasing or cancelling the incident's held issues (see [will_fix gate](#will_fix-gate)). The move takes the alert's fingerprint lock before the incident's row lock, the same order as the incident processor, so a triage call and a processing pass on the same alert run one after the other.
@@ -188,7 +189,30 @@ Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_acto
 | `limit` | 1 to 500, default 100 |
 | `before` | the `next` value of the previous page (an `inc-` ref; one that names no incident is a 400) |
 
-The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields and `created_at`.
+The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields, `created_at` and `links`.
+
+### Incident links
+
+`incident_links` holds directed links between incidents: the `from` incident is `kind` the `to` incident.
+
+| Kind | Written by | When |
+| --- | --- | --- |
+| `recurrence_of` | autosre | A new episode after `closed` (including a `duplicate` autosre closed on that episode) opens a new incident; it is linked to the closed incident it follows, in the transaction that creates it, citing its creation event. |
+| `duplicate_of` | the triage caller | A move to `duplicate` with `duplicate_of`, in the transition's transaction, citing its `incident_events` row. Reopening the incident to `investigating`, from `duplicate` or from a `closed` duplicate, retires the link (`retired_at`, `retired_event_id` citing the reopen); closing a duplicate keeps it. |
+| `related` | nobody yet | Reserved for manual links (phase 3). |
+
+Each link records its actor and actor class. An incident has at most one active `duplicate_of` and one `recurrence_of`. Moves to `duplicate` are serialised by an advisory lock, taken after the fingerprint lock and before the row lock, so two opposite moves cannot both pass the cycle check.
+
+Every incident the API returns carries `links`, its active links in both directions, oldest first:
+
+```json
+"links": [
+  {"kind": "recurrence_of", "direction": "outbound", "ref": "inc-0a1b...", "actor": "autosre", "actor_class": "system", "created_at": "..."},
+  {"kind": "duplicate_of", "direction": "inbound", "ref": "inc-9c8d...", "actor": "investigator", "actor_class": "llm", "created_at": "..."}
+]
+```
+
+`outbound` means this incident is `kind` of `ref`; `inbound` means `ref` is `kind` of this incident.
 
 | Metric | Labels |
 | --- | --- |
@@ -298,6 +322,8 @@ Migration `0005` converted the `issues` table from one row per incident to this 
 ## Schema
 
 `migrations/NNNN_*.sql` are embedded and applied at startup under a Postgres advisory lock, so replicas can start together. Every `CREATE` must be `IF NOT EXISTS`-guarded.
+
+Migration `0008` adds `incident_links` and links every existing incident whose previous incident for the same alert is `closed` as `recurrence_of` it, citing its creation event where it has one; a re-run adds nothing. Existing `duplicate` incidents get no `duplicate_of` link, since none was recorded.
 
 Migration `0007` adds the `held` and `cancelled` issue states and `issues.triage_event_id`, and sets `issues.incident_id` on API issues from their request's `incident_ref`. Those still `pending` for an incident not in `will_fix` become `held` (their lease is dropped; an in-flight create is adopted by marker after release). It only touches issues with no `incident_id` yet, so a re-run is a no-op. Issues linked to an `iss-` ref, which the API no longer accepts, are left as they are.
 

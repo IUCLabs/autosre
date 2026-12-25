@@ -80,7 +80,7 @@ func (s *pgServer) db(t *testing.T, migs ...string) *pgxpool.Pool {
 	return pool
 }
 
-var allMigrations = []string{"0001_meta.sql", "0002_inbox.sql", "0003_incidents.sql", "0004_issues.sql", "0005_issue_requests.sql", "0006_triage.sql", "0007_will_fix_gate.sql"}
+var allMigrations = []string{"0001_meta.sql", "0002_inbox.sql", "0003_incidents.sql", "0004_issues.sql", "0005_issue_requests.sql", "0006_triage.sql", "0007_will_fix_gate.sql", "0008_incident_links.sql"}
 
 func applyMigrations(t *testing.T, db *pgxpool.Pool, names ...string) {
 	t.Helper()
@@ -250,7 +250,8 @@ func TestIntegrationTriage(t *testing.T) {
 	t.Run("refire on a firing duplicate resolves and closes it and opens a new incident", func(t *testing.T) {
 		db := srv.db(t, allMigrations...)
 		dupID := seed(t, db, "fp-dup", StateOpen, time.Now().UTC().Add(-time.Hour), nil, "inc-0000000000000021")
-		if _, _, err := NewTriageStore(db).Triage(ctx, Transition{Ref: "inc-0000000000000021", To: TriageDuplicate, Reason: "same as inc-0000000000000004", Actor: llm}); err != nil {
+		targetID := seed(t, db, "fp-dup-target", StateOpen, time.Now().UTC().Add(-time.Hour), nil, "inc-0000000000000004")
+		if _, _, err := NewTriageStore(db).Triage(ctx, Transition{Ref: "inc-0000000000000021", To: TriageDuplicate, Reason: "same as inc-0000000000000004", DuplicateOf: "inc-0000000000000004", Actor: llm}); err != nil {
 			t.Fatal(err)
 		}
 		ev := Event{Fingerprint: "fp-dup", Status: statusFiring, StartsAt: time.Now().UTC().Truncate(time.Millisecond), Labels: map[string]string{"alertname": "X"}, Annotations: map[string]string{}}
@@ -268,6 +269,161 @@ func TestIntegrationTriage(t *testing.T) {
 		}
 		if got := scalar[string](t, db, `SELECT string_agg(triage_state || ':' || state, ',') FROM incidents WHERE fingerprint = 'fp-dup' AND id <> $1`, dupID); got != TriageNew+":"+StateOpen {
 			t.Fatalf("new incidents for fp-dup = %s", got)
+		}
+		links := `SELECT string_agg(format('%s>%s:%s', from_incident_id, to_incident_id, kind), ',' ORDER BY id) FROM incident_links WHERE retired_at IS NULL`
+		newID := scalar[int64](t, db, `SELECT id FROM incidents WHERE fingerprint = 'fp-dup' AND id <> $1`, dupID)
+		if got, want := scalar[string](t, db, links), fmt.Sprintf("%d>%d:duplicate_of,%d>%d:recurrence_of", dupID, targetID, newID, dupID); got != want {
+			t.Fatalf("links = %s, want %s: the closed duplicate keeps its target and the new incident recurs it", got, want)
+		}
+	})
+
+	t.Run("0008 backfills recurrences of closed incidents", func(t *testing.T) {
+		db := srv.db(t, allMigrations[:7]...)
+		start := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Millisecond)
+		a := seedTriaged(t, db, "fp-bf", StateResolved, TriageClosed, start, ptr(start.Add(time.Hour)), "inc-0000000000000c01")
+		b := seedTriaged(t, db, "fp-bf", StateResolved, TriageClosed, start.Add(24*time.Hour), ptr(start.Add(25*time.Hour)), "inc-0000000000000c02")
+		c := seed(t, db, "fp-bf", StateOpen, start.Add(48*time.Hour), nil, "inc-0000000000000c03")
+		seed(t, db, "fp-bf-other", StateOpen, start, nil, "inc-0000000000000c04")
+		exec(t, db, `INSERT INTO incident_events (incident_id, from_state, to_state, actor, actor_class) VALUES ($1, NULL, 'new', 'autosre', 'system')`, c)
+		applyMigrations(t, db, "0008_incident_links.sql")
+		q := `SELECT string_agg(format('%s>%s:%s:%s', from_incident_id, to_incident_id, kind, event_id IS NOT NULL), ',' ORDER BY from_incident_id) FROM incident_links`
+		want := fmt.Sprintf("%d>%d:recurrence_of:false,%d>%d:recurrence_of:true", b, a, c, b)
+		if got := scalar[string](t, db, q); got != want {
+			t.Fatalf("backfill = %s, want %s", got, want)
+		}
+		applyMigrations(t, db, "0008_incident_links.sql")
+		if got := scalar[string](t, db, q); got != want {
+			t.Fatalf("rerunning 0008 changed links: %s", got)
+		}
+	})
+
+	t.Run("refire after closed links the new incident recurrence_of the closed one", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		start := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Millisecond)
+		prev := seedTriaged(t, db, "fp-rec", StateResolved, TriageClosed, start, ptr(start.Add(time.Hour)), "inc-0000000000000d01")
+		ev := Event{Fingerprint: "fp-rec", Status: statusFiring, StartsAt: start.Add(24 * time.Hour), Labels: map[string]string{"alertname": "X"}, Annotations: map[string]string{}}
+		if counts := runGroup(t, db, ev); counts[Opened] != 1 {
+			t.Fatalf("outcomes = %v", counts)
+		}
+		runGroup(t, db, ev)
+		next := scalar[int64](t, db, `SELECT id FROM incidents WHERE fingerprint = 'fp-rec' AND id <> $1`, prev)
+		got := scalar[string](t, db, `SELECT string_agg(format('%s>%s:%s:%s:%s', l.from_incident_id, l.to_incident_id, l.kind, l.actor_class, e.to_state), ',')
+FROM incident_links l JOIN incident_events e ON e.id = l.event_id AND e.incident_id = l.from_incident_id AND e.from_state IS NULL`)
+		if want := fmt.Sprintf("%d>%d:recurrence_of:system:new", next, prev); got != want {
+			t.Fatalf("links = %s, want %s citing the creation event", got, want)
+		}
+		views, err := NewTriageStore(db).List(ctx, Filter{Limit: 10, Now: time.Now()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(views) != 2 || len(views[0].Links) != 1 || len(views[1].Links) != 1 ||
+			views[0].Links[0] != (Link{Kind: LinkRecurrenceOf, Direction: LinkOutbound, Ref: "inc-0000000000000d01", Actor: "autosre", ActorClass: "system", CreatedAt: views[0].Links[0].CreatedAt}) ||
+			views[1].Links[0].Direction != LinkInbound || views[1].Links[0].Ref != views[0].Ref {
+			t.Fatalf("listed links = %+v | %+v", views[0].Links, views[1].Links)
+		}
+	})
+
+	t.Run("duplicate_of is validated, audited, listed and retired on reopen", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		s := NewTriageStore(db)
+		start := time.Now().UTC().Add(-time.Hour)
+		x := seed(t, db, "fp-lx", StateOpen, start, nil, "inc-0000000000000e11")
+		y := seed(t, db, "fp-ly", StateOpen, start, nil, "inc-0000000000000e12")
+		z := seed(t, db, "fp-lz", StateOpen, start, nil, "inc-0000000000000e13")
+		dup := func(from, to string) error {
+			_, _, err := s.Triage(ctx, Transition{Ref: from, To: TriageDuplicate, Reason: "same", DuplicateOf: to, Actor: llm})
+			return err
+		}
+		if err := dup("inc-0000000000000e11", "inc-0000000000000eff"); !errors.Is(err, ErrTargetNotFound) {
+			t.Fatalf("unknown target: %v", err)
+		}
+		if err := dup("inc-0000000000000e11", "inc-0000000000000e11"); !errors.Is(err, ErrTargetSelf) {
+			t.Fatalf("self: %v", err)
+		}
+		if err := dup("inc-0000000000000e11", "inc-0000000000000e12"); err != nil {
+			t.Fatal(err)
+		}
+		if err := dup("inc-0000000000000e12", "inc-0000000000000e11"); !errors.Is(err, ErrTargetCycle) {
+			t.Fatalf("direct cycle: %v", err)
+		}
+		if err := dup("inc-0000000000000e12", "inc-0000000000000e13"); err != nil {
+			t.Fatal(err)
+		}
+		if err := dup("inc-0000000000000e13", "inc-0000000000000e11"); !errors.Is(err, ErrTargetCycle) {
+			t.Fatalf("transitive cycle: %v", err)
+		}
+		if got := scalar[string](t, db, `SELECT triage_state FROM incidents WHERE id = $1`, z); got != TriageNew {
+			t.Fatalf("refused duplicate moved the incident to %s", got)
+		}
+		audited := `SELECT string_agg(format('%s>%s:%s:%s', l.from_incident_id, l.to_incident_id, l.actor_class, e.to_state), ',' ORDER BY l.id)
+FROM incident_links l JOIN incident_events e ON e.id = l.event_id AND e.incident_id = l.from_incident_id AND e.created_at = l.created_at
+WHERE l.kind = 'duplicate_of' AND l.retired_at IS NULL`
+		if got, want := scalar[string](t, db, audited), fmt.Sprintf("%d>%d:llm:duplicate,%d>%d:llm:duplicate", x, y, y, z); got != want {
+			t.Fatalf("duplicate links = %s, want %s each citing its transition", got, want)
+		}
+		views, err := s.List(ctx, Filter{Limit: 10, Now: time.Now()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		byRef := map[string][]Link{}
+		for _, v := range views {
+			byRef[v.Ref] = v.Links
+		}
+		if l := byRef["inc-0000000000000e12"]; len(l) != 2 || l[0].Direction != LinkInbound || l[0].Ref != "inc-0000000000000e11" || l[1].Direction != LinkOutbound || l[1].Ref != "inc-0000000000000e13" {
+			t.Fatalf("middle incident links = %+v", l)
+		}
+
+		v, _, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000e11", To: TriageInvestigating, Actor: human})
+		if err != nil || len(v.Links) != 0 {
+			t.Fatalf("reopen: links=%+v err=%v", v.Links, err)
+		}
+		if n := scalar[int](t, db, `SELECT count(*) FROM incident_links l JOIN incident_events e ON e.id = l.retired_event_id
+WHERE l.from_incident_id = $1 AND e.to_state = 'investigating' AND e.from_state = 'duplicate' AND l.retired_at = e.created_at`, x); n != 1 {
+			t.Fatalf("%d retired links cite the reopen", n)
+		}
+		if err := dup("inc-0000000000000e13", "inc-0000000000000e11"); err != nil {
+			t.Fatalf("no cycle once the reopened link is retired: %v", err)
+		}
+		if err := dup("inc-0000000000000e11", "inc-0000000000000e12"); !errors.Is(err, ErrTargetCycle) {
+			t.Fatalf("re-duplicating into the new cycle: %v", err)
+		}
+	})
+
+	t.Run("concurrent opposite duplicates never both land", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		s := NewTriageStore(db)
+		start := time.Now().UTC().Add(-time.Hour)
+		for i := range 10 {
+			a, b := fmt.Sprintf("inc-%016x", 0x200+2*i), fmt.Sprintf("inc-%016x", 0x201+2*i)
+			seed(t, db, "fp-ca-"+a, StateOpen, start, nil, a)
+			seed(t, db, "fp-cb-"+b, StateOpen, start, nil, b)
+			errs := make(chan error, 2)
+			gate := make(chan struct{})
+			for _, pair := range [][2]string{{a, b}, {b, a}} {
+				go func() {
+					<-gate
+					_, _, err := s.Triage(ctx, Transition{Ref: pair[0], To: TriageDuplicate, Reason: "same", DuplicateOf: pair[1], Actor: llm})
+					errs <- err
+				}()
+			}
+			close(gate)
+			var ok, cycles int
+			for range 2 {
+				switch err := <-errs; {
+				case err == nil:
+					ok++
+				case errors.Is(err, ErrTargetCycle):
+					cycles++
+				default:
+					t.Fatalf("%s/%s: %v", a, b, err)
+				}
+			}
+			if ok != 1 || cycles != 1 {
+				t.Fatalf("%s/%s: %d landed, %d refused", a, b, ok, cycles)
+			}
+		}
+		if n := scalar[int](t, db, `SELECT count(*) FROM incident_links WHERE kind = 'duplicate_of'`); n != 10 {
+			t.Fatalf("%d duplicate links, want 10", n)
 		}
 	})
 
@@ -506,7 +662,7 @@ func TestIntegrationWillFixGate(t *testing.T) {
 		if err != nil || v.IssuesCancelled != 2 {
 			t.Fatalf("wont_fix: cancelled=%d err=%v", v.IssuesCancelled, err)
 		}
-		if v, _, err = s.Triage(ctx, Transition{Ref: "inc-0000000000000b02", To: TriageDuplicate, Reason: "same cause", Actor: llm}); err != nil || v.IssuesCancelled != 1 {
+		if v, _, err = s.Triage(ctx, Transition{Ref: "inc-0000000000000b02", To: TriageDuplicate, Reason: "same cause", DuplicateOf: "inc-0000000000000b03", Actor: llm}); err != nil || v.IssuesCancelled != 1 {
 			t.Fatalf("duplicate: cancelled=%d err=%v", v.IssuesCancelled, err)
 		}
 		if got := issueStates(t, db, wf) + "|" + issueStates(t, db, dup) + "|" + issueStates(t, db, other); got != "cancelled,cancelled|cancelled|held" {
