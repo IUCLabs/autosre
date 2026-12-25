@@ -24,7 +24,7 @@ func quietLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, n
 func newTestProcessor(t *testing.T, db Beginner, batch int) (*Processor, *Metrics) {
 	t.Helper()
 	m := NewMetrics(prometheus.NewRegistry())
-	p, err := NewProcessor(Options{DB: db, Cooldown: cooldown, Interval: time.Hour, BatchSize: batch, Metrics: m, Log: quietLog(), Now: func() time.Time { return now }})
+	p, err := NewProcessor(Options{DB: db, Interval: time.Hour, BatchSize: batch, Metrics: m, Log: quietLog(), Now: func() time.Time { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestProcessOnceIsolatesFailingFingerprint(t *testing.T) {
 	if st.Claimed != 3 || st.FailedGroups != 1 || st.Outcomes[Opened] != 2 {
 		t.Fatalf("stats = %+v", st)
 	}
-	ok := []string{"savepoint", lockSQL, latestSQL, insertSQL, markSQL, "release"}
+	ok := []string{"savepoint", lockSQL, latestSQL, insertSQL, createdEventSQL, markSQL, "release"}
 	want := []string{"begin", claimSQL}
 	for _, g := range groupByFingerprint([]Event{{Fingerprint: "aa"}, {Fingerprint: "bb"}, {Fingerprint: "cc"}}) {
 		if g[0].Fingerprint == "bb" {
@@ -97,7 +97,7 @@ func TestProcessOnceLocksBeforeReadingAndLinksRows(t *testing.T) {
 		case lockSQL:
 			lockArgs = append(lockArgs, args)
 		case latestSQL:
-			return [][]any{{int64(9), StateResolved, map[string]string{}, map[string]string{}, at(-time.Hour), at(-time.Hour), at(-50 * time.Minute), 0}}, nil
+			return [][]any{{int64(9), StateResolved, map[string]string{}, map[string]string{}, at(-time.Hour), at(-time.Hour), at(-50 * time.Minute), 0, TriageClosed, 0}}, nil
 		case insertSQL:
 			return [][]any{{int64(10)}}, nil
 		case updateSQL:
@@ -115,7 +115,7 @@ func TestProcessOnceLocksBeforeReadingAndLinksRows(t *testing.T) {
 	if len(lockArgs) != 1 || lockArgs[0][0] != lockClass || lockArgs[0][1] != lockKey("aa") {
 		t.Fatalf("lock args = %v", lockArgs)
 	}
-	// The previous incident resolved 50m before t0, past the 30m cooldown, so firing opens id 10 and the resolve closes it.
+	// The previous incident is closed, so firing opens id 10 and the resolve resolves it.
 	if st.Outcomes[Opened] != 1 || st.Outcomes[Resolved] != 1 {
 		t.Fatalf("outcomes = %v", st.Outcomes)
 	}
@@ -191,10 +191,9 @@ func TestNewProcessorValidates(t *testing.T) {
 	m := NewMetrics(prometheus.NewRegistry())
 	db := &pgfake.DB{}
 	for name, o := range map[string]Options{
-		"no db":             {Metrics: m, Interval: time.Second},
-		"no metrics":        {DB: db, Interval: time.Second},
-		"zero interval":     {DB: db, Metrics: m},
-		"negative cooldown": {DB: db, Metrics: m, Interval: time.Second, Cooldown: -time.Second},
+		"no db":         {Metrics: m, Interval: time.Second},
+		"no metrics":    {DB: db, Interval: time.Second},
+		"zero interval": {DB: db, Metrics: m},
 	} {
 		if _, err := NewProcessor(o); err == nil {
 			t.Errorf("%s: want error", name)
@@ -212,20 +211,35 @@ func TestClaimSkipsLockedUnprocessedRows(t *testing.T) {
 			t.Errorf("claimSQL lacks %q", want)
 		}
 	}
-	if !strings.Contains(latestSQL, "FOR UPDATE") || !strings.Contains(latestSQL, "ORDER BY id DESC") {
-		t.Error("latestSQL must lock the newest incident row")
+	if !strings.Contains(latestSQL, "FOR UPDATE") || !strings.Contains(latestSQL, "ORDER BY triage_state = 'closed', id DESC") {
+		t.Error("latestSQL must lock the open incident row, else the newest")
 	}
 }
 
-// The SQL here and migrations/0003_incidents.sql must agree on columns and on the one-open index.
+// The SQL here and the migrations must agree on columns and on the one-open index.
 func TestSQLMatchesMigration(t *testing.T) {
 	b, err := migrations.FS.ReadFile("0003_incidents.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
 	body := string(b)
-	if !strings.Contains(body, "CREATE UNIQUE INDEX IF NOT EXISTS incidents_one_open ON incidents (fingerprint) WHERE state = 'open'") {
-		t.Fatal("migration lacks the partial unique index on open incidents")
+	triage, err := migrations.FS.ReadFile("0006_triage.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(triage), "CREATE UNIQUE INDEX IF NOT EXISTS incidents_one_active ON incidents (fingerprint) WHERE triage_state <> 'closed'") ||
+		!strings.Contains(string(triage), "DROP INDEX IF EXISTS incidents_one_open") {
+		t.Fatal("migration lacks the partial unique index on not-closed incidents")
+	}
+	for _, col := range []string{"triage_state", "triage_reason", "triage_actor", "triage_actor_class", "triage_at", "wont_fix_refires"} {
+		if !strings.Contains(string(triage), "ADD COLUMN IF NOT EXISTS "+col+" ") {
+			t.Errorf("incidents lacks column %s", col)
+		}
+	}
+	for _, col := range []string{"incident_id", "from_state", "to_state", "actor", "actor_class", "reason", "created_at"} {
+		if !strings.Contains(string(triage), "\n    "+col+" ") {
+			t.Errorf("incident_events lacks column %s", col)
+		}
 	}
 	for _, col := range []string{"fingerprint", "state", "labels", "annotations", "first_starts_at", "episode_starts_at", "resolved_at", "reopen_count", "updated_at"} {
 		if !strings.Contains(body, "\n    "+col+" ") {
@@ -309,7 +323,7 @@ func TestRefreshOpenReadsTable(t *testing.T) {
 	if got := testutil.ToFloat64(m.open); got != 3 {
 		t.Fatalf("open gauge = %v, want 3", got)
 	}
-	if !strings.Contains(openCountSQL, "state = 'open'") {
-		t.Fatal("open count must read open incidents")
+	if !strings.Contains(openCountSQL, "triage_state <> 'closed'") {
+		t.Fatal("open count must read not-closed incidents")
 	}
 }

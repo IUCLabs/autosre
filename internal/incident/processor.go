@@ -18,7 +18,6 @@ const processTimeout = 30 * time.Second
 // Options configures a Processor.
 type Options struct {
 	DB        Beginner
-	Cooldown  time.Duration
 	Interval  time.Duration
 	BatchSize int
 	Metrics   *Metrics
@@ -29,7 +28,6 @@ type Options struct {
 // Processor folds unprocessed inbox rows into incidents; any number of replicas may run one.
 type Processor struct {
 	db       Beginner
-	cooldown time.Duration
 	interval time.Duration
 	batch    int
 	metrics  *Metrics
@@ -49,12 +47,11 @@ func NewProcessor(opts Options) (*Processor, error) {
 	if opts.DB == nil || opts.Metrics == nil {
 		return nil, errors.New("incident processor needs a database and metrics")
 	}
-	if opts.Interval <= 0 || opts.Cooldown < 0 {
-		return nil, errors.New("incident interval must be positive and cooldown not negative")
+	if opts.Interval <= 0 {
+		return nil, errors.New("incident interval must be positive")
 	}
 	p := &Processor{
 		db:       opts.DB,
-		cooldown: opts.Cooldown,
 		interval: opts.Interval,
 		batch:    opts.BatchSize,
 		metrics:  opts.Metrics,
@@ -130,7 +127,7 @@ func (p *Processor) ProcessOnce(ctx context.Context) (Stats, error) {
 	return st, nil
 }
 
-// RefreshOpen sets the open-incidents gauge from the table, since counters cannot tell an open incident from a resolved one.
+// RefreshOpen sets the open-incidents gauge (not closed) from the table, since counters cannot tell an open incident from a closed one.
 func (p *Processor) RefreshOpen(ctx context.Context) {
 	tctx, cancel := context.WithTimeout(ctx, processTimeout)
 	defer cancel()
@@ -152,7 +149,7 @@ func (p *Processor) processSavepoint(ctx context.Context, tx pgx.Tx, events []Ev
 	if err != nil {
 		return err
 	}
-	counts, err := processGroup(ctx, pgState{tx: sp}, events, p.cooldown, now)
+	counts, err := processGroup(ctx, pgState{tx: sp}, events, now)
 	if err != nil {
 		if rbErr := sp.Rollback(ctx); rbErr != nil {
 			return errors.Join(err, rbErr)

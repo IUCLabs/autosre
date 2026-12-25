@@ -2,7 +2,7 @@
 
 Kubernetes operator that turns Alertmanager alerts and scheduled log/metric checks into deduplicated issues, human-approved plans and pull requests.
 
-Today it is an HTTP server with probes and metrics that migrates its Postgres schema at startup, records Alertmanager alerts in an inbox and folds them into deduplicated incidents. It also serves a typed issue API: callers send structured fields, and autosre validates, sanitises, renders and files the issue through a pluggable provider (GitHub today). Incidents do not raise issues by themselves; the API is the only producer.
+Today it is an HTTP server with probes and metrics that migrates its Postgres schema at startup, records Alertmanager alerts in an inbox and folds them into deduplicated incidents. It also serves a typed issue API: callers send structured fields, and autosre validates, sanitises, renders and files the issue through a pluggable provider (GitHub today). Incidents do not raise issues by themselves; the API is the only producer. Each incident carries a triage state that API callers move through a fixed table checked against their actor class, and every move is audited.
 
 ## Run
 
@@ -18,8 +18,10 @@ AUTOSRE_DATABASE_URL=postgres://autosre:...@localhost:5432/autosre?sslmode=disab
 | `GET /readyz` | Readiness; pings Postgres, fails while shutting down. |
 | `GET /metrics` | Prometheus metrics, including `autosre_build_info`. |
 | `POST /api/v1/alertmanager` | Alertmanager webhook intake (payload version 4); only mounted when `AUTOSRE_WEBHOOK_TOKEN` is set. |
-| `POST /api/v1/issues` | Queue an issue ([Issue API](#issue-api)); only mounted when a provider is configured and `AUTOSRE_API_TOKEN` is set. |
+| `POST /api/v1/issues` | Queue an issue ([Issue API](#issue-api)); only mounted when a provider is configured and an [API token](#api-actors) is set. |
 | `GET /api/v1/issues/{ref}` | Read an issue's state back. |
+| `GET /api/v1/incidents` | List incidents ([Triage API](#triage-api)); mounted when an API token is set. |
+| `POST /api/v1/incidents/{ref}/triage` | Move an incident to a triage state. |
 
 On SIGTERM the server fails readiness but keeps serving for `shutdown_delay`, so probes see the 503 and the Service drops the pod before the listener closes; it then drains in-flight requests for up to `shutdown_timeout`. A second SIGTERM or SIGINT exits immediately. Set the pod's `terminationGracePeriodSeconds` above `shutdown_delay` + `shutdown_timeout`.
 
@@ -42,7 +44,7 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `poll_interval` | `AUTOSRE_POLL_INTERVAL` | `1m` (at least `1s`) |
 | `poll_timeout` | `AUTOSRE_POLL_TIMEOUT` | `10s` (at least `1s`, at most `poll_interval`) |
 | `poll_receiver` | `AUTOSRE_POLL_RECEIVER` | empty (all receivers); regexp passed as the v2 API `receiver` filter |
-| `incident_cooldown` | `AUTOSRE_INCIDENT_COOLDOWN` | `30m` (`0` never reopens; otherwise `1s` to `168h`) |
+| `incident_cooldown` | `AUTOSRE_INCIDENT_COOLDOWN` | `30m` (`0`, or `1s` to `168h`); how long a `fixed` incident's alert must stay resolved before it closes. Not yet acted on: a refire attaches to any incident that is not `closed`. |
 | `incident_interval` | `AUTOSRE_INCIDENT_INTERVAL` | `10s` (at least `1s`) |
 | `github_app_id` | `AUTOSRE_GITHUB_APP_ID` | empty (GitHub provider off; with no provider the writer and API are off); the App's numeric ID or client ID |
 | `github_installation_id` | `AUTOSRE_GITHUB_INSTALLATION_ID` | unset; required with `github_app_id` |
@@ -56,7 +58,9 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `issue_label` | `AUTOSRE_ISSUE_LABEL` | `sre-incident` (1 to 50 characters, no newline or surrounding space); added to every issue on providers with labels |
 | `issue_interval` | `AUTOSRE_ISSUE_INTERVAL` | `30s` (at least `1s`) |
 | `issue_max_attempts` | `AUTOSRE_ISSUE_MAX_ATTEMPTS` | `20` (1 to 1000); tries per issue row before the writer fails it with stage `attempts`. Rate-limit waits and an unconfigured provider do not count. |
-| - | `AUTOSRE_API_TOKEN` | unset (issue API disabled); env only, surrounding whitespace trimmed, at least 16 characters; separate from the webhook token |
+| `api_actors` | `AUTOSRE_API_ACTORS` (`name:class[:approver],...`) | empty; API callers, see [API actors](#api-actors) |
+| - | `AUTOSRE_API_TOKEN_<NAME>` | each `api_actors` entry's token (name upper-cased, `-` as `_`); env only, required, at least 16 characters, unique |
+| - | `AUTOSRE_API_TOKEN` | unset; legacy token held by the `llm` actor `api`; env only, surrounding whitespace trimmed, at least 16 characters; separate from the webhook token |
 
 Durations need a unit (`30s`); bare numbers and sub-second values are rejected.
 
@@ -71,6 +75,21 @@ Issues are now filed only through the [Issue API](#issue-api), and these keys we
 | `issue_summary_annotation` | the request's `title`, `problem`/`need` and other typed fields |
 | `issue_opened_resolved` | none; alerts no longer open issues, so a caller decides per incident |
 | `issue_allowed_repos` as a list (`[IUCLabs/argocd-apps]`) | a map keyed by provider: `{github: [IUCLabs/argocd-apps]}`. The env form is unchanged apart from accepting `provider:path`. |
+
+### API actors
+
+Every API token belongs to an actor with a name and a class, which the triage rules and the `incident_events` audit trail use:
+
+```yaml
+api_actors:
+  - name: ben
+    class: human
+    approver: true      # may set will_fix and wont_fix
+  - name: investigator
+    class: llm
+```
+
+with `AUTOSRE_API_TOKEN_BEN` and `AUTOSRE_API_TOKEN_INVESTIGATOR` in the environment. Classes are `human` and `llm`; `approver` is only valid on a `human`. Names are 1 to 32 of `a-z 0-9 -`; `api` and `autosre` are reserved. With no token at all, neither API is mounted.
 
 The database comes from the environment only, via [golib `pg.DSNFromEnv`](https://github.com/IUCLabs/golib#pg) with prefix `AUTOSRE_`: `AUTOSRE_DATABASE_URL`, else `AUTOSRE_DBHOST`, `AUTOSRE_DBPORT`, `AUTOSRE_DBUSER`, `AUTOSRE_DBPASS`, `AUTOSRE_DBNAME`, `AUTOSRE_DBSSL`, falling back to the libpq `PG*` variables.
 
@@ -99,27 +118,83 @@ Each row is keyed on `(fingerprint, status, starts_at)`, with `starts_at` trunca
 
 Every replica runs an incident processor that, each `incident_interval`, claims up to 500 unprocessed inbox rows with `FOR UPDATE SKIP LOCKED` (so replicas split the backlog), folds them into the `incidents` table and stamps each row's `processed_at` and `incident_id` in the same transaction. A full batch is followed immediately by the next one.
 
-- A partial unique index allows at most one `open` incident per fingerprint. Each fingerprint is handled under a transaction-scoped advisory lock, so two replicas cannot both open one, and under a savepoint, so one failing fingerprint is retried next pass without holding back the rest.
+- An incident is open until its triage state is `closed`, whatever its alert status (`firing`/`resolved`, stored in `state`). A partial unique index allows at most one open incident per fingerprint. Each fingerprint is handled under a transaction-scoped advisory lock, so two replicas cannot both open one, and under a savepoint, so one failing fingerprint is retried next pass without holding back the rest.
 - Rows are replayed per fingerprint in alert time (`starts_at`, firing before resolved), not arrival order. An incident remembers the newest episode (`episode_starts_at`) it has seen, so a late firing for an already resolved episode, or a late resolve of an older episode, changes nothing.
-- Firing with no incident opens one; firing while open attaches. A resolve closes the open incident with the alert's `endsAt` as `resolved_at`.
-- A refire whose `startsAt` is before `resolved_at + incident_cooldown` reopens the same incident and bumps `reopen_count`; at or after that, a new incident opens. The cooldown is measured in alert time, so processing lag cannot split a flapping alert.
-- A resolve with no incident to close (its firing was missed or has not been processed yet) records an incident that is already resolved.
+- Firing with no incident opens one; firing while firing attaches. A resolve sets the alert status to `resolved` with the alert's `endsAt` as `resolved_at`; it never changes the triage state.
+- A refire on an incident that is not `closed` attaches to it however long ago it resolved, and bumps `reopen_count`. Once the incident is `closed`, a new episode opens a new incident.
+- A refire on a `wont_fix` incident also bumps `wont_fix_refires` and raises nothing.
+- A resolve with no incident (its firing was missed or has not been processed yet) records an incident that is already resolved.
 - An event older than the latest incident's first alert, ignored because it belongs to an earlier incident, is marked processed with no `incident_id`.
 - Fingerprints are locked in advisory-lock-key order (then fingerprint), so two replicas never take two colliding keys in opposite orders.
-- Every new incident gets an opaque public `ref` (`inc-<16 hex>`) that issue API requests link to with `incident_ref`. Incidents queue no issues: a later triage gate decides which become code-repo issues.
+- Every new incident gets an opaque public `ref` (`inc-<16 hex>`) that issue API requests link to with `incident_ref`, starts in triage state `new`, and gets a creation row in `incident_events`. Incidents queue no issues: a later triage gate decides which become code-repo issues.
 
 | Metric | Labels |
 | --- | --- |
-| `autosre_incidents_open` | - (gauge: `state = 'open'` rows, read from the database after each pass) |
+| `autosre_incidents_open` | - (gauge: incidents not `closed`, read from the database after each pass) |
 | `autosre_incidents_opened_total` | - (includes incidents recorded already resolved) |
 | `autosre_incidents_reopened_total` | - |
 | `autosre_incidents_resolved_total` | - (per replica and reset on restart, so use the gauge for the open count) |
 | `autosre_incidents_processing_errors_total` | `stage` (`batch`: nothing committed; `fingerprint`: one fingerprint's rows left pending) |
 | `autosre_incidents_inbox_rows_processed_total` | `outcome` (`ignored`, `attached`, `opened`, `reopened`, `resolved`, `opened_resolved`, `reopened_resolved`) |
 
+## Triage API
+
+Both endpoints take any API token (`Authorization: Bearer <token>`); the token's actor decides which transitions it may make.
+
+| State | Meaning | Reached from | Who may set it |
+| --- | --- | --- | --- |
+| `new` | Raised, nobody has looked | (creation) | autosre |
+| `investigating` | Being looked at | `new`, `needs_info`; `fixed`; reopen from `wont_fix`, `duplicate`, `closed` | `llm` and `human` from `new`/`needs_info`; `human` from `fixed` and on reopen |
+| `needs_info` | Blocked on a question | `investigating` | `llm`, `human` |
+| `will_fix` | Accepted; issues will be raised | `new`, `investigating`, `needs_info` | `human` approver only |
+| `wont_fix` | Declined | `new`, `investigating`, `needs_info` | `human` approver only |
+| `duplicate` | Same cause as another incident | `new`, `investigating`, `needs_info` | `llm`, `human` |
+| `fixed` | Every issue raised from it is closed | `will_fix` | `human` |
+| `closed` | Done; the next refire opens a new incident | `fixed` | `human` |
+
+`wont_fix`, `duplicate` and `needs_info` need a `reason`. autosre itself (actor `autosre`, class `system`) may make the same `investigating`, `fixed` and `closed` moves as a person but never `will_fix` or `wont_fix`; nothing sets `will_fix` automatically.
+
+`POST /api/v1/incidents/{ref}/triage` with `Content-Type: application/json`:
+
+```json
+{"state": "wont_fix", "reason": "known flake in the exporter", "expected_state": "investigating"}
+```
+
+`expected_state` is optional; when set and the incident is in another state the call is refused, so a caller acting on an old read cannot overwrite a newer decision. A call that names the current state changes nothing and returns `"changed": false`, provided the actor may set that state at all.
+
+| Response | When |
+| --- | --- |
+| `200` `{"incident": {...}, "changed": true\|false}` | moved, or already there |
+| `400` `{"error", "field"}` | body not one JSON object of `state`, `reason`, `expected_state`; unknown state; missing or invalid `reason` (at most 2000 characters, no control characters) |
+| `401` | missing or unknown token |
+| `403` | the actor's class (or missing approver right) may not set that state |
+| `404` | no such incident |
+| `409` | the move is not allowed from the current state, `expected_state` did not match, or reopening would give the alert a second open incident |
+| `503` | the store failed |
+
+Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_actor_class` and `triage_at` on the incident and inserts an `incident_events` row with the old and new state, actor, class, reason and time, in one transaction.
+
+`GET /api/v1/incidents` lists incidents newest first. Query parameters, all optional; unknown or repeated ones are refused:
+
+| Parameter | Meaning |
+| --- | --- |
+| `state` | triage states, comma-separated or repeated |
+| `open` | `true`: not `closed`; `false`: `closed` |
+| `alert_status` | `firing` or `resolved` |
+| `stale_wont_fix` | `true`: `wont_fix` incidents set at least 30 days ago whose alert is firing now or fired again after those 30 days, for review |
+| `limit` | 1 to 500, default 100 |
+| `before` | the `next` value of the previous page |
+
+The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields and `created_at`.
+
+| Metric | Labels |
+| --- | --- |
+| `autosre_triage_requests_total` | `outcome` (`changed`, `unchanged`, `invalid`, `forbidden`, `conflict`, `not_found`, `unauthorized`, `error`) |
+| `autosre_incident_transitions_total` | `to`, `actor_class` |
+
 ## Issue API
 
-`POST /api/v1/issues` with `Authorization: Bearer $AUTOSRE_API_TOKEN` and `Content-Type: application/json` queues an issue. autosre checks every field, scrubs text bound for a public target, renders the body from a fixed layout and creates the issue itself; callers never write to the provider. The body is at most 256 KiB, unknown fields are rejected, and every string is trimmed.
+`POST /api/v1/issues` with any [API token](#api-actors) as `Authorization: Bearer <token>` and `Content-Type: application/json` queues an issue. autosre checks every field, scrubs text bound for a public target, renders the body from a fixed layout and creates the issue itself; callers never write to the provider. The body is at most 256 KiB, unknown fields are rejected, and every string is trimmed.
 
 | Field | | Rules |
 | --- | --- | --- |
@@ -209,6 +284,8 @@ Migration `0005` converted the `issues` table from one row per incident to this 
 ## Schema
 
 `migrations/NNNN_*.sql` are embedded and applied at startup under a Postgres advisory lock, so replicas can start together. Every `CREATE` must be `IF NOT EXISTS`-guarded.
+
+Migration `0006` adds the triage columns (existing incidents start `new` as of their `created_at`) and `incident_events`, with a creation event for every incident. Incidents a later one already superseded under the old cooldown rule are set `closed` by `autosre` with an event, the `incidents_one_open` index is replaced by `incidents_one_active` (one not-`closed` incident per fingerprint), and refires from then on attach to that incident.
 
 ## Release
 

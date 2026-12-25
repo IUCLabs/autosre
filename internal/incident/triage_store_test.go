@@ -1,0 +1,182 @@
+package incident
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/IUCLabs/autosre/internal/pgfake"
+)
+
+const testRef = "inc-00000000000000aa"
+
+func viewRow(state, triage string, reason any) []any {
+	return []any{int64(7), testRef, state, map[string]string{"alertname": "X"}, map[string]string{}, t0, t0, nil, 0, 2,
+		triage, reason, "autosre", "system", t0, t0}
+}
+
+type triageDB struct {
+	row      []any
+	updates  [][]any
+	events   [][]any
+	updErr   error
+}
+
+func (d *triageDB) handler(sql string, args []any) ([][]any, error) {
+	switch sql {
+	case byRefSQL:
+		if args[0] != testRef || d.row == nil {
+			return nil, nil
+		}
+		return [][]any{d.row}, nil
+	case triageSQL:
+		if d.updErr != nil {
+			return nil, d.updErr
+		}
+		d.updates = append(d.updates, args)
+		return [][]any{{now}}, nil
+	case eventSQL:
+		d.events = append(d.events, args)
+		return [][]any{{}}, nil
+	}
+	return nil, errors.New("unexpected statement")
+}
+
+func newTriageStore(d *triageDB) (*TriageStore, *pgfake.DB) {
+	db := &pgfake.DB{Handler: d.handler}
+	return NewTriageStore(db), db
+}
+
+func TestTriageStoreRecordsTransitionAndEvent(t *testing.T) {
+	d := &triageDB{row: viewRow(StateOpen, TriageInvestigating, nil)}
+	s, db := newTriageStore(d)
+	v, changed, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageWontFix, Reason: "known flake", Actor: approver})
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	if v.TriageState != TriageWontFix || v.TriageReason != "known flake" || v.TriageActor != "ben" || v.TriageActorClass != "human" || !v.TriageAt.Equal(now) {
+		t.Fatalf("view = %+v", v)
+	}
+	if v.AlertStatus != "firing" || v.WontFixRefires != 2 {
+		t.Fatalf("alert fields = %s %d", v.AlertStatus, v.WontFixRefires)
+	}
+	if !reflect.DeepEqual(d.updates, [][]any{{int64(7), TriageWontFix, "known flake", "ben", "human"}}) {
+		t.Fatalf("update args = %v", d.updates)
+	}
+	if !reflect.DeepEqual(d.events, [][]any{{int64(7), TriageInvestigating, TriageWontFix, "ben", "human", "known flake", now}}) {
+		t.Fatalf("event args = %v", d.events)
+	}
+	if got := db.Log(); got[0] != "begin" || got[len(got)-1] != "commit" {
+		t.Fatalf("not one committed transaction: %q", got)
+	}
+}
+
+func TestTriageStoreRefusals(t *testing.T) {
+	cases := []struct {
+		name string
+		row  []any
+		tr   Transition
+		want error
+	}{
+		{"unknown ref", nil, Transition{Ref: testRef, To: TriageInvestigating, Actor: llm}, ErrNotFound},
+		{"llm sets will_fix", viewRow(StateOpen, TriageInvestigating, nil), Transition{Ref: testRef, To: TriageWillFix, Actor: llm}, ErrForbidden},
+		{"plain human sets will_fix", viewRow(StateOpen, TriageInvestigating, nil), Transition{Ref: testRef, To: TriageWillFix, Actor: human}, ErrForbidden},
+		{"system sets will_fix", viewRow(StateOpen, TriageNew, nil), Transition{Ref: testRef, To: TriageWillFix, Actor: sys}, ErrForbidden},
+		{"no-op will_fix still needs the right", viewRow(StateOpen, TriageWillFix, nil), Transition{Ref: testRef, To: TriageWillFix, Actor: llm}, ErrForbidden},
+		{"stale expectation", viewRow(StateOpen, TriageNeedsInfo, nil), Transition{Ref: testRef, To: TriageInvestigating, Expect: TriageNew, Actor: llm}, ErrStale},
+		{"bad source", viewRow(StateOpen, TriageNew, nil), Transition{Ref: testRef, To: TriageClosed, Actor: human}, ErrInvalidTransition},
+		{"wont_fix without reason", viewRow(StateOpen, TriageNew, nil), Transition{Ref: testRef, To: TriageWontFix, Actor: approver}, ErrReasonRequired},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := &triageDB{row: c.row}
+			s, db := newTriageStore(d)
+			if _, _, err := s.Triage(context.Background(), c.tr); !errors.Is(err, c.want) {
+				t.Fatalf("err = %v, want %v", err, c.want)
+			}
+			if len(d.updates)+len(d.events) != 0 {
+				t.Fatalf("refused transition wrote: %v %v", d.updates, d.events)
+			}
+			if got := db.Log(); got[len(got)-1] != "rollback" {
+				t.Fatalf("refusal not rolled back: %q", got)
+			}
+		})
+	}
+}
+
+func TestTriageStoreSameStateIsNoop(t *testing.T) {
+	d := &triageDB{row: viewRow(StateResolved, TriageWillFix, "go")}
+	s, _ := newTriageStore(d)
+	v, changed, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageWillFix, Expect: TriageWillFix, Actor: approver})
+	if err != nil || changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	if v.TriageState != TriageWillFix || v.TriageReason != "go" || v.AlertStatus != "resolved" {
+		t.Fatalf("view = %+v", v)
+	}
+	if len(d.updates)+len(d.events) != 0 {
+		t.Fatal("no-op wrote a transition")
+	}
+}
+
+// Reopening a closed incident while the alert already has an open one trips the unique index.
+func TestTriageStoreMapsUniqueViolation(t *testing.T) {
+	d := &triageDB{row: viewRow(StateResolved, TriageClosed, nil), updErr: &pgconn.PgError{Code: "23505"}}
+	s, _ := newTriageStore(d)
+	if _, _, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageInvestigating, Actor: human}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("err = %v, want conflict", err)
+	}
+}
+
+func TestTriageStoreList(t *testing.T) {
+	var args []any
+	db := &pgfake.DB{Handler: func(sql string, a []any) ([][]any, error) {
+		if sql != listSQL {
+			return nil, errors.New("unexpected statement")
+		}
+		args = a
+		return [][]any{viewRow(StateOpen, TriageWontFix, "noise"), viewRow(StateResolved, TriageNew, nil)}, nil
+	}}
+	open := true
+	views, err := NewTriageStore(db).List(context.Background(), Filter{
+		States: []string{TriageWontFix}, Open: &open, AlertStatus: "firing", StaleWontFix: true, Before: testRef, Limit: 50, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(views) != 2 || views[0].TriageReason != "noise" || views[0].AlertStatus != "firing" || views[1].AlertStatus != "resolved" {
+		t.Fatalf("views = %+v", views)
+	}
+	want := []any{[]string{TriageWontFix}, true, StateOpen, true, now.Add(-WontFixReview), WontFixReview.Seconds(), testRef, 50}
+	if !reflect.DeepEqual(args, want) {
+		t.Fatalf("args = %v\nwant %v", args, want)
+	}
+
+	args = nil
+	if _, err := NewTriageStore(db).List(context.Background(), Filter{Limit: 10, Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	if args[0] != nil || args[1] != nil || args[2] != nil || args[3] != false || args[6] != nil {
+		t.Fatalf("empty filter args = %v", args)
+	}
+}
+
+// Decision 11: the review list is wont_fix incidents set at least 30 days ago whose alert fired after that.
+func TestStaleWontFixQuery(t *testing.T) {
+	if WontFixReview != 30*24*time.Hour {
+		t.Fatalf("review window = %s", WontFixReview)
+	}
+	for _, want := range []string{"triage_state = 'wont_fix'", "triage_at <= $5", "state = 'open' OR episode_starts_at >= triage_at + make_interval(secs => $6)"} {
+		if !strings.Contains(listSQL, want) {
+			t.Errorf("listSQL lacks %q", want)
+		}
+	}
+	if !strings.Contains(byRefSQL, "FOR UPDATE") {
+		t.Error("triage must lock the incident row")
+	}
+}

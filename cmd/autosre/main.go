@@ -16,9 +16,11 @@ import (
 
 	"github.com/IUCLabs/golib/pg"
 
+	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/config"
 	"github.com/IUCLabs/autosre/internal/inbox"
 	"github.com/IUCLabs/autosre/internal/incident"
+	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
 	"github.com/IUCLabs/autosre/internal/issue"
 	"github.com/IUCLabs/autosre/internal/issue/api"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
@@ -32,7 +34,7 @@ var version = "dev"
 const usage = `usage: autosre <command> [flags]
 
 commands:
-  serve     run the HTTP server (probes, metrics, alert intake, issue api) after migrating the database
+  serve     run the HTTP server (probes, metrics, alert intake, incident and issue apis) after migrating the database
   version   print the version
 `
 
@@ -152,7 +154,6 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 
 	processor, err := incident.NewProcessor(incident.Options{
 		DB:       pool,
-		Cooldown: cfg.IncidentCooldown,
 		Interval: cfg.IncidentInterval,
 		Metrics:  incident.NewMetrics(srv.Registry()),
 		Log:      log,
@@ -160,7 +161,14 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	writer, err := newIssues(cfg, pool, srv, log)
+	tokens, err := auth.NewTokens(cfg.APITokens())
+	if err != nil {
+		return err
+	}
+	if err := newIncidentAPI(tokens, pool, srv, log); err != nil {
+		return err
+	}
+	writer, err := newIssues(cfg, tokens, pool, srv, log)
 	if err != nil {
 		return err
 	}
@@ -168,7 +176,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 		log.Warn("issue writer and api disabled: no issue provider is configured (github_app_id is not set)")
 	}
 
-	// Leader election (phase 2.6) will gate the poller and writer; until then every replica runs both. The processor and writer are replica-safe as is.
+	// Leader election (phase 2.11) will gate the poller and writer; until then every replica runs both. The processor and writer are replica-safe as is.
 	bgCtx, stopBg := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() { poller.Run(bgCtx) })
@@ -181,8 +189,27 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	return srv.Serve(ctx, ln)
 }
 
-// newIssues builds the providers, the writer and, when its token is set, the issue API; it returns nil when no provider is configured.
-func newIssues(cfg config.Config, db issue.Beginner, srv *server.Server, log *slog.Logger) (*issue.Writer, error) {
+// newIncidentAPI mounts the incident list and triage endpoints when any api token is set.
+func newIncidentAPI(tokens *auth.Tokens, db incident.Beginner, srv *server.Server, log *slog.Logger) error {
+	if tokens.Len() == 0 {
+		log.Warn("incident api disabled: no api tokens are set")
+		return nil
+	}
+	h, err := incidentapi.NewHandler(incidentapi.Options{
+		Tokens:  tokens,
+		Store:   incident.NewTriageStore(db),
+		Metrics: incidentapi.NewMetrics(srv.Registry()),
+		Log:     log,
+	})
+	if err != nil {
+		return err
+	}
+	h.Register(srv.Handle)
+	return nil
+}
+
+// newIssues builds the providers, the writer and, when a token is set, the issue API; it returns nil when no provider is configured.
+func newIssues(cfg config.Config, tokens *auth.Tokens, db issue.Beginner, srv *server.Server, log *slog.Logger) (*issue.Writer, error) {
 	reg, err := newProviders(cfg)
 	if err != nil || reg == nil {
 		return nil, err
@@ -199,8 +226,8 @@ func newIssues(cfg config.Config, db issue.Beginner, srv *server.Server, log *sl
 	if err != nil {
 		return nil, err
 	}
-	if cfg.APIToken == "" {
-		log.Warn("issue api disabled: " + config.EnvPrefix + "API_TOKEN is not set")
+	if tokens.Len() == 0 {
+		log.Warn("issue api disabled: no api tokens are set")
 		return writer, nil
 	}
 	targets, err := issue.NewTargets(reg, cfg.AllowedTargets(), cfg.PrivateTargets())
@@ -208,7 +235,7 @@ func newIssues(cfg config.Config, db issue.Beginner, srv *server.Server, log *sl
 		return nil, err
 	}
 	h, err := api.NewHandler(api.Options{
-		Token:   cfg.APIToken,
+		Tokens:  tokens,
 		Targets: targets,
 		Labels:  cfg.IssueAPILabels,
 		Store:   api.NewPGStore(db),

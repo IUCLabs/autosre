@@ -10,9 +10,8 @@ import (
 )
 
 var (
-	t0       = time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
-	now      = t0.Add(24 * time.Hour)
-	cooldown = 30 * time.Minute
+	t0  = time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	now = t0.Add(24 * time.Hour)
 )
 
 func at(d time.Duration) time.Time { return t0.Add(d) }
@@ -25,21 +24,23 @@ func resolvedEv(start time.Time, end *time.Time) Event {
 }
 
 func openInc(episode time.Time) *Incident {
-	return &Incident{ID: 7, Fingerprint: "aa", State: StateOpen, FirstStartsAt: t0, EpisodeStartsAt: episode}
+	return &Incident{ID: 7, Fingerprint: "aa", State: StateOpen, FirstStartsAt: t0, EpisodeStartsAt: episode, TriageState: TriageNew}
 }
 
 func resolvedInc(episode, resolvedAt time.Time) *Incident {
-	return &Incident{ID: 7, Fingerprint: "aa", State: StateResolved, FirstStartsAt: t0, EpisodeStartsAt: episode, ResolvedAt: ptr(resolvedAt)}
+	return &Incident{ID: 7, Fingerprint: "aa", State: StateResolved, FirstStartsAt: t0, EpisodeStartsAt: episode, ResolvedAt: ptr(resolvedAt), TriageState: TriageNew}
 }
+
+func triaged(inc *Incident, state string) *Incident { inc.TriageState = state; return inc }
 
 func TestApplyTransitions(t *testing.T) {
 	end := at(10 * time.Minute)
+	month := 30 * 24 * time.Hour
 	cases := []struct {
-		name     string
-		cur      *Incident
-		ev       Event
-		cooldown time.Duration
-		want     Outcome
+		name string
+		cur  *Incident
+		ev   Event
+		want Outcome
 		// wantSame means Apply returned cur unchanged; otherwise check the fields below.
 		wantSame     bool
 		wantNew      bool
@@ -47,41 +48,44 @@ func TestApplyTransitions(t *testing.T) {
 		wantEpisode  time.Time
 		wantResolved *time.Time
 		wantReopens  int
+		wantRefires  int
 	}{
 		{name: "first fire opens", ev: firing(t0), want: Opened, wantNew: true, wantState: StateOpen, wantEpisode: t0},
 		{name: "repeat fire attaches", cur: openInc(t0), ev: firing(t0), want: Attached, wantSame: true},
 		{name: "older fire on open attaches without change", cur: openInc(at(time.Hour)), ev: firing(t0), want: Attached, wantSame: true},
 		{name: "newer fire on open moves episode (resolve was missed)", cur: openInc(t0), ev: firing(at(time.Hour)), want: Attached, wantState: StateOpen, wantEpisode: at(time.Hour)},
-		{name: "resolve closes with alert endsAt", cur: openInc(t0), ev: resolvedEv(t0, &end), want: Resolved, wantState: StateResolved, wantEpisode: t0, wantResolved: &end},
+		{name: "resolve uses alert endsAt", cur: openInc(t0), ev: resolvedEv(t0, &end), want: Resolved, wantState: StateResolved, wantEpisode: t0, wantResolved: &end},
 		{name: "resolve without endsAt uses now", cur: openInc(t0), ev: resolvedEv(t0, nil), want: Resolved, wantState: StateResolved, wantEpisode: t0, wantResolved: &now},
-		{name: "late resolve of older episode leaves refire open", cur: openInc(at(time.Hour)), ev: resolvedEv(t0, &end), want: Ignored, wantSame: true},
-		{name: "resolve of newer episode closes open incident", cur: openInc(t0), ev: resolvedEv(at(time.Hour), ptr(at(2*time.Hour))), want: Resolved, wantState: StateResolved, wantEpisode: at(time.Hour), wantResolved: ptr(at(2 * time.Hour))},
+		{name: "late resolve of older episode leaves refire firing", cur: openInc(at(time.Hour)), ev: resolvedEv(t0, &end), want: Ignored, wantSame: true},
+		{name: "resolve of newer episode resolves firing incident", cur: openInc(t0), ev: resolvedEv(at(time.Hour), ptr(at(2*time.Hour))), want: Resolved, wantState: StateResolved, wantEpisode: at(time.Hour), wantResolved: ptr(at(2 * time.Hour))},
 		{name: "late fire for resolved episode is ignored", cur: resolvedInc(t0, end), ev: firing(t0), want: Ignored, wantSame: true},
 		{name: "late fire for older episode is ignored", cur: resolvedInc(at(time.Minute), end), ev: firing(t0), want: Ignored, wantSame: true},
-		{name: "refire just inside cooldown reopens", cur: resolvedInc(t0, end), ev: firing(end.Add(cooldown - time.Millisecond)), want: Reopened, wantState: StateOpen, wantEpisode: end.Add(cooldown - time.Millisecond), wantReopens: 1},
-		{name: "refire at cooldown boundary opens new", cur: resolvedInc(t0, end), ev: firing(end.Add(cooldown)), want: Opened, wantNew: true, wantState: StateOpen, wantEpisode: end.Add(cooldown)},
-		{name: "refire after cooldown opens new", cur: resolvedInc(t0, end), ev: firing(end.Add(time.Hour)), want: Opened, wantNew: true, wantState: StateOpen, wantEpisode: end.Add(time.Hour)},
+		{name: "refire soon after resolve reopens", cur: resolvedInc(t0, end), ev: firing(end.Add(time.Minute)), want: Reopened, wantState: StateOpen, wantEpisode: end.Add(time.Minute), wantReopens: 1},
+		{name: "refire a month after resolve still reopens while not closed", cur: resolvedInc(t0, end), ev: firing(end.Add(month)), want: Reopened, wantState: StateOpen, wantEpisode: end.Add(month), wantReopens: 1},
 		{name: "refire overlapping the resolve reopens", cur: resolvedInc(t0, end), ev: firing(at(5 * time.Minute)), want: Reopened, wantState: StateOpen, wantEpisode: at(5 * time.Minute), wantReopens: 1},
-		{name: "zero cooldown never reopens", cur: resolvedInc(t0, end), cooldown: -1, ev: firing(end.Add(time.Second)), want: Opened, wantNew: true, wantState: StateOpen, wantEpisode: end.Add(time.Second)},
+		{name: "refire after closed opens new", cur: triaged(resolvedInc(t0, end), TriageClosed), ev: firing(end.Add(time.Minute)), want: Opened, wantNew: true, wantState: StateOpen, wantEpisode: end.Add(time.Minute)},
+		{name: "late fire for closed episode is ignored", cur: triaged(resolvedInc(t0, end), TriageClosed), ev: firing(t0), want: Ignored, wantSame: true},
+		{name: "new episode on a closed but firing incident opens new", cur: triaged(openInc(t0), TriageClosed), ev: firing(at(time.Hour)), want: Opened, wantNew: true, wantState: StateOpen, wantEpisode: at(time.Hour)},
+		{name: "repeat fire on a closed but firing incident is ignored", cur: triaged(openInc(t0), TriageClosed), ev: firing(t0), want: Ignored, wantSame: true},
+		{name: "resolve of a closed incident's own episode resolves it", cur: triaged(openInc(t0), TriageClosed), ev: resolvedEv(t0, &end), want: Resolved, wantState: StateResolved, wantEpisode: t0, wantResolved: &end},
+		{name: "unseen episode resolved after closed is a new incident", cur: triaged(openInc(t0), TriageClosed), ev: resolvedEv(at(time.Hour), ptr(at(2*time.Hour))), want: OpenedResolved, wantNew: true, wantState: StateResolved, wantEpisode: at(time.Hour), wantResolved: ptr(at(2 * time.Hour))},
 		{name: "resolve first records a resolved incident", ev: resolvedEv(t0, &end), want: OpenedResolved, wantNew: true, wantState: StateResolved, wantEpisode: t0, wantResolved: &end},
 		{name: "duplicate resolve is ignored", cur: resolvedInc(t0, end), ev: resolvedEv(t0, &end), want: Ignored, wantSame: true},
 		{name: "older resolve on resolved is ignored", cur: resolvedInc(at(time.Minute), end), ev: resolvedEv(t0, &end), want: Ignored, wantSame: true},
-		{name: "unseen episode resolved within cooldown folds in", cur: resolvedInc(t0, end), ev: resolvedEv(at(20*time.Minute), ptr(at(25*time.Minute))), want: ReopenedResolved, wantState: StateResolved, wantEpisode: at(20 * time.Minute), wantResolved: ptr(at(25 * time.Minute)), wantReopens: 1},
-		{name: "unseen episode resolved after cooldown is a new incident", cur: resolvedInc(t0, end), ev: resolvedEv(end.Add(cooldown), ptr(end.Add(cooldown+time.Minute))), want: OpenedResolved, wantNew: true, wantState: StateResolved, wantEpisode: end.Add(cooldown), wantResolved: ptr(end.Add(cooldown + time.Minute))},
+		{name: "unseen episode resolved folds into the open incident", cur: resolvedInc(t0, end), ev: resolvedEv(end.Add(month), ptr(end.Add(month+time.Minute))), want: ReopenedResolved, wantState: StateResolved, wantEpisode: end.Add(month), wantResolved: ptr(end.Add(month + time.Minute)), wantReopens: 1},
+		{name: "wont_fix refire is counted", cur: triaged(resolvedInc(t0, end), TriageWontFix), ev: firing(end.Add(month)), want: Reopened, wantState: StateOpen, wantEpisode: end.Add(month), wantReopens: 1, wantRefires: 1},
+		{name: "wont_fix missed-resolve refire is counted", cur: triaged(openInc(t0), TriageWontFix), ev: firing(at(time.Hour)), want: Attached, wantState: StateOpen, wantEpisode: at(time.Hour), wantRefires: 1},
+		{name: "wont_fix unseen resolved episode is counted", cur: triaged(resolvedInc(t0, end), TriageWontFix), ev: resolvedEv(at(time.Hour), ptr(at(2*time.Hour))), want: ReopenedResolved, wantState: StateResolved, wantEpisode: at(time.Hour), wantResolved: ptr(at(2 * time.Hour)), wantReopens: 1, wantRefires: 1},
+		{name: "wont_fix repeat of the same episode is not a refire", cur: triaged(openInc(t0), TriageWontFix), ev: firing(t0), want: Attached, wantSame: true},
+		{name: "refire on another state is not counted as wont_fix", cur: triaged(resolvedInc(t0, end), TriageInvestigating), ev: firing(at(time.Hour)), want: Reopened, wantState: StateOpen, wantEpisode: at(time.Hour), wantReopens: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cd := cooldown
-			if tc.cooldown < 0 {
-				cd = 0
-			} else if tc.cooldown > 0 {
-				cd = tc.cooldown
-			}
 			var before Incident
 			if tc.cur != nil {
 				before = *tc.cur.clone()
 			}
-			got, out := Apply(tc.cur, tc.ev, cd, now)
+			got, out := Apply(tc.cur, tc.ev, now)
 			if out != tc.want {
 				t.Fatalf("outcome = %s, want %s", out, tc.want)
 			}
@@ -100,11 +104,14 @@ func TestApplyTransitions(t *testing.T) {
 			if tc.wantNew != (got.ID == 0) {
 				t.Fatalf("new incident = %v, want %v (id %d)", got.ID == 0, tc.wantNew, got.ID)
 			}
-			if tc.wantNew && !got.FirstStartsAt.Equal(tc.ev.StartsAt) {
-				t.Fatalf("first_starts_at = %v, want %v", got.FirstStartsAt, tc.ev.StartsAt)
+			if tc.wantNew && (!got.FirstStartsAt.Equal(tc.ev.StartsAt) || got.TriageState != TriageNew || got.WontFixRefires != 0) {
+				t.Fatalf("new incident first_starts_at=%v triage=%s refires=%d", got.FirstStartsAt, got.TriageState, got.WontFixRefires)
 			}
-			if got.State != tc.wantState || !got.EpisodeStartsAt.Equal(tc.wantEpisode) || got.ReopenCount != tc.wantReopens {
-				t.Fatalf("got state=%s episode=%v reopens=%d, want %s %v %d", got.State, got.EpisodeStartsAt, got.ReopenCount, tc.wantState, tc.wantEpisode, tc.wantReopens)
+			if !tc.wantNew && got.TriageState != tc.cur.TriageState {
+				t.Fatalf("alert event changed triage state %s -> %s", tc.cur.TriageState, got.TriageState)
+			}
+			if got.State != tc.wantState || !got.EpisodeStartsAt.Equal(tc.wantEpisode) || got.ReopenCount != tc.wantReopens || got.WontFixRefires != tc.wantRefires {
+				t.Fatalf("got state=%s episode=%v reopens=%d refires=%d, want %s %v %d %d", got.State, got.EpisodeStartsAt, got.ReopenCount, got.WontFixRefires, tc.wantState, tc.wantEpisode, tc.wantReopens, tc.wantRefires)
 			}
 			if (got.ResolvedAt == nil) != (tc.wantResolved == nil) || (got.ResolvedAt != nil && !got.ResolvedAt.Equal(*tc.wantResolved)) {
 				t.Fatalf("resolved_at = %v, want %v", got.ResolvedAt, tc.wantResolved)
@@ -157,7 +164,7 @@ func TestGroupByFingerprintOrdersByLockKey(t *testing.T) {
 	}
 }
 
-// memState models the incidents table and its one-open-per-fingerprint index.
+// memState models the incidents table and its one-not-closed-per-fingerprint index.
 type memState struct {
 	incidents []*Incident
 	marked    map[int64]*int64
@@ -173,6 +180,9 @@ func (m *memState) lock(_ context.Context, fp string) error {
 }
 
 func (m *memState) latest(_ context.Context, fp string) (*Incident, error) {
+	if o := m.openFor(fp); o != nil {
+		return o.clone(), m.fail("latest")
+	}
 	for i := len(m.incidents) - 1; i >= 0; i-- {
 		if m.incidents[i].Fingerprint == fp {
 			return m.incidents[i].clone(), m.fail("latest")
@@ -185,8 +195,8 @@ func (m *memState) insert(_ context.Context, inc *Incident) (int64, error) {
 	if err := m.fail("insert"); err != nil {
 		return 0, err
 	}
-	if inc.State == StateOpen && m.openFor(inc.Fingerprint) != nil {
-		return 0, errors.New("duplicate key value violates unique constraint incidents_one_open")
+	if !inc.Closed() && m.openFor(inc.Fingerprint) != nil {
+		return 0, errors.New("duplicate key value violates unique constraint incidents_one_active")
 	}
 	c := inc.clone()
 	c.ID = int64(len(m.incidents) + 1)
@@ -198,8 +208,11 @@ func (m *memState) update(_ context.Context, inc *Incident) error {
 	if err := m.fail("update"); err != nil {
 		return err
 	}
-	if o := m.openFor(inc.Fingerprint); inc.State == StateOpen && o != nil && o.ID != inc.ID {
-		return errors.New("duplicate key value violates unique constraint incidents_one_open")
+	if o := m.openFor(inc.Fingerprint); !inc.Closed() && o != nil && o.ID != inc.ID {
+		return errors.New("duplicate key value violates unique constraint incidents_one_active")
+	}
+	if inc.TriageState != m.incidents[inc.ID-1].TriageState {
+		return errors.New("processor wrote triage state")
 	}
 	m.incidents[inc.ID-1] = inc.clone()
 	return nil
@@ -227,7 +240,7 @@ func (m *memState) fail(op string) error {
 
 func (m *memState) openFor(fp string) *Incident {
 	for _, inc := range m.incidents {
-		if inc.Fingerprint == fp && inc.State == StateOpen {
+		if inc.Fingerprint == fp && !inc.Closed() {
 			return inc
 		}
 	}
@@ -240,7 +253,7 @@ func (m *memState) run(t *testing.T, batches ...[]Event) map[Outcome]int {
 	total := map[Outcome]int{}
 	for _, b := range batches {
 		for _, g := range groupByFingerprint(b) {
-			counts, err := processGroup(context.Background(), m, g, cooldown, now)
+			counts, err := processGroup(context.Background(), m, g, now)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -275,7 +288,7 @@ func TestProcessGroupSequences(t *testing.T) {
 			wantOutcomes:  map[Outcome]int{OpenedResolved: 1, Ignored: 1},
 		},
 		{
-			name: "flap within cooldown stays one incident",
+			name: "flap stays one incident",
 			batches: [][]Event{
 				{withID(firing(t0), 1)},
 				{withID(resolvedEv(t0, &end), 2)},
@@ -286,13 +299,13 @@ func TestProcessGroupSequences(t *testing.T) {
 			wantOutcomes:  map[Outcome]int{Opened: 1, Resolved: 1, Reopened: 1, Attached: 1},
 		},
 		{
-			name: "refire after cooldown opens a second incident",
+			name: "refire long after resolve attaches to the open incident",
 			batches: [][]Event{
 				{withID(firing(t0), 1), withID(resolvedEv(t0, &end), 2)},
-				{withID(firing(end.Add(time.Hour)), 3)},
+				{withID(firing(end.Add(30*24*time.Hour)), 3)},
 			},
-			wantIncidents: []string{StateResolved, StateOpen},
-			wantOutcomes:  map[Outcome]int{Opened: 2, Resolved: 1},
+			wantIncidents: []string{StateOpen},
+			wantOutcomes:  map[Outcome]int{Opened: 1, Resolved: 1, Reopened: 1},
 		},
 		{
 			name: "late resolve of first episode does not close the second",
@@ -335,6 +348,38 @@ func TestProcessGroupSequences(t *testing.T) {
 	}
 }
 
+// A refire after closed opens a new incident; one reopened by a person then takes the refires, not the newer closed one.
+func TestProcessGroupClosedAndReopened(t *testing.T) {
+	end := at(5 * time.Minute)
+	m := newMemState()
+	m.run(t, []Event{withID(firing(t0), 1), withID(resolvedEv(t0, &end), 2)})
+	m.incidents[0].TriageState = TriageClosed
+	m.run(t, []Event{withID(firing(at(time.Hour)), 3), withID(resolvedEv(at(time.Hour), ptr(at(2*time.Hour))), 4)})
+	if len(m.incidents) != 2 || m.incidents[1].TriageState != TriageNew {
+		t.Fatalf("refire after closed: %+v", m.incidents)
+	}
+	m.incidents[1].TriageState = TriageClosed
+	m.incidents[0].TriageState = TriageInvestigating
+	got := m.run(t, []Event{withID(firing(at(3*time.Hour)), 5)})
+	if got[Reopened] != 1 || len(m.incidents) != 2 || m.incidents[0].State != StateOpen {
+		t.Fatalf("refire did not attach to the reopened incident: %v %+v", got, m.incidents)
+	}
+}
+
+// A wont_fix incident counts every refire and stays wont_fix; nothing new is opened.
+func TestProcessGroupWontFixCountsRefires(t *testing.T) {
+	m := newMemState()
+	m.run(t, []Event{withID(firing(t0), 1), withID(resolvedEv(t0, ptr(at(time.Minute))), 2)})
+	m.incidents[0].TriageState = TriageWontFix
+	for i := range 3 {
+		start := at(time.Duration(i+1) * 24 * time.Hour)
+		m.run(t, []Event{withID(firing(start), int64(10+2*i)), withID(resolvedEv(start, ptr(start.Add(time.Minute))), int64(11+2*i))})
+	}
+	if len(m.incidents) != 1 || m.incidents[0].WontFixRefires != 3 || m.incidents[0].TriageState != TriageWontFix {
+		t.Fatalf("incidents = %+v", m.incidents)
+	}
+}
+
 // Running the same events again must not create incidents or change outcomes beyond Ignored/Attached.
 func TestProcessGroupIsIdempotent(t *testing.T) {
 	end := at(5 * time.Minute)
@@ -355,7 +400,7 @@ func TestProcessGroupStopsOnStoreError(t *testing.T) {
 		t.Run(op, func(t *testing.T) {
 			m := newMemState()
 			m.failOn = op
-			if _, err := processGroup(context.Background(), m, []Event{withID(firing(t0), 1)}, cooldown, now); err == nil {
+			if _, err := processGroup(context.Background(), m, []Event{withID(firing(t0), 1)}, now); err == nil {
 				t.Fatal("want error")
 			}
 		})
@@ -363,7 +408,7 @@ func TestProcessGroupStopsOnStoreError(t *testing.T) {
 	m := newMemState()
 	m.run(t, []Event{withID(firing(t0), 1)})
 	m.failOn = "update"
-	if _, err := processGroup(context.Background(), m, []Event{withID(resolvedEv(t0, nil), 2)}, cooldown, now); err == nil {
+	if _, err := processGroup(context.Background(), m, []Event{withID(resolvedEv(t0, nil), 2)}, now); err == nil {
 		t.Fatal("update error swallowed")
 	}
 }
@@ -372,10 +417,9 @@ func TestProcessGroupStopsOnStoreError(t *testing.T) {
 func TestProcessGroupIgnoredOlderEventIsUnlinked(t *testing.T) {
 	end := at(5 * time.Minute)
 	m := newMemState()
-	m.run(t,
-		[]Event{withID(firing(t0), 1), withID(resolvedEv(t0, &end), 2)},
-		[]Event{withID(firing(end.Add(time.Hour)), 3), withID(resolvedEv(end.Add(time.Hour), ptr(end.Add(2*time.Hour))), 6)},
-	)
+	m.run(t, []Event{withID(firing(t0), 1), withID(resolvedEv(t0, &end), 2)})
+	m.incidents[0].TriageState = TriageClosed
+	m.run(t, []Event{withID(firing(end.Add(time.Hour)), 3), withID(resolvedEv(end.Add(time.Hour), ptr(end.Add(2*time.Hour))), 6)})
 	if len(m.incidents) != 2 {
 		t.Fatalf("incidents = %d, want 2", len(m.incidents))
 	}

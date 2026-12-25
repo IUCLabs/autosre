@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/config"
 	"github.com/IUCLabs/autosre/internal/pgfake"
 	"github.com/IUCLabs/autosre/internal/server"
@@ -82,13 +83,48 @@ func apiStatus(srv *server.Server) int {
 	return rec.Code
 }
 
+func tokensFor(t *testing.T, cfg config.Config) *auth.Tokens {
+	t.Helper()
+	tok, err := auth.NewTokens(cfg.APITokens())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
+func TestNewIncidentAPI(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	get := func(srv *server.Server) int {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/incidents", nil))
+		return rec.Code
+	}
+	srv := server.New(server.Options{Log: log})
+	if err := newIncidentAPI(tokensFor(t, config.Default()), &pgfake.DB{}, srv, log); err != nil {
+		t.Fatal(err)
+	}
+	if code := get(srv); code != http.StatusNotFound {
+		t.Fatalf("incident api mounted with no tokens: %d", code)
+	}
+	cfg := config.Default()
+	cfg.APIActors = []config.APIActor{{Name: "ben", Class: "human", Approver: true}}
+	cfg.APIActorTokens = map[string]string{"ben": "0123456789abcdef-ben"}
+	srv = server.New(server.Options{Log: log})
+	if err := newIncidentAPI(tokensFor(t, cfg), &pgfake.DB{}, srv, log); err != nil {
+		t.Fatal(err)
+	}
+	if code := get(srv); code != http.StatusUnauthorized {
+		t.Fatalf("incident api not mounted with a token: %d", code)
+	}
+}
+
 func TestNewIssues(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	newSrv := func() *server.Server { return server.New(server.Options{Log: log}) }
 	cfg := config.Default()
 	cfg.APIToken = "0123456789abcdef-api"
 	srv := newSrv()
-	if w, err := newIssues(cfg, &pgfake.DB{}, srv, log); w != nil || err != nil {
+	if w, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w != nil || err != nil {
 		t.Fatalf("disabled writer built: %v %v", w, err)
 	}
 	if code := apiStatus(srv); code != http.StatusNotFound {
@@ -101,7 +137,7 @@ func TestNewIssues(t *testing.T) {
 	cfg.GitHubAppID, cfg.GitHubInstallationID = "123", 9
 	cfg.GitHubPrivateKey = string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}))
 	srv = newSrv()
-	if w, err := newIssues(cfg, &pgfake.DB{}, srv, log); w == nil || err != nil {
+	if w, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w == nil || err != nil {
 		t.Fatalf("env key: %v", err)
 	}
 	if code := apiStatus(srv); code != http.StatusUnauthorized {
@@ -109,7 +145,7 @@ func TestNewIssues(t *testing.T) {
 	}
 	cfg.APIToken = ""
 	srv = newSrv()
-	if w, err := newIssues(cfg, &pgfake.DB{}, srv, log); w == nil || err != nil {
+	if w, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w == nil || err != nil {
 		t.Fatalf("writer without api token: %v", err)
 	}
 	if code := apiStatus(srv); code != http.StatusNotFound {
@@ -117,13 +153,13 @@ func TestNewIssues(t *testing.T) {
 	}
 	cfg.APIToken = "0123456789abcdef-api"
 	cfg.IssueAllowedRepos = map[string][]string{"github": {"not-a-repo"}}
-	if _, err := newIssues(cfg, &pgfake.DB{}, newSrv(), log); err == nil {
+	if _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil {
 		t.Fatal("invalid github target accepted")
 	}
 	cfg.IssueAllowedRepos = nil
 	cfg.GitHubPrivateKey = ""
 	cfg.GitHubPrivateKeyFile = filepath.Join(t.TempDir(), "absent.pem")
-	if _, err := newIssues(cfg, &pgfake.DB{}, newSrv(), log); err == nil {
+	if _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil {
 		t.Fatal("missing key file accepted")
 	}
 	p := filepath.Join(t.TempDir(), "bad.pem")
@@ -131,7 +167,7 @@ func TestNewIssues(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.GitHubPrivateKeyFile = p
-	if _, err := newIssues(cfg, &pgfake.DB{}, newSrv(), log); err == nil || strings.Contains(err.Error(), "MIIsecret") {
+	if _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil || strings.Contains(err.Error(), "MIIsecret") {
 		t.Fatalf("bad key: %v", err)
 	}
 }

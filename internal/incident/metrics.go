@@ -22,7 +22,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	m := &Metrics{
 		open: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "autosre_incidents_open",
-			Help: "Incidents in state open, read from the database after each processing pass.",
+			Help: "Incidents whose triage state is not closed, read from the database after each processing pass.",
 		}),
 		opened: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "autosre_incidents_opened_total",
@@ -30,11 +30,11 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}),
 		reopened: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "autosre_incidents_reopened_total",
-			Help: "Resolved incidents reopened by a refire within the cooldown.",
+			Help: "Resolved, not closed incidents whose alert fired again.",
 		}),
 		resolved: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "autosre_incidents_resolved_total",
-			Help: "Incidents moved to resolved.",
+			Help: "Incidents whose alert resolved.",
 		}),
 		errors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "autosre_incidents_processing_errors_total",

@@ -1,5 +1,5 @@
-// Package incident folds inbox alert rows into incidents: one open incident
-// per fingerprint, reopened when an alert refires within the cooldown.
+// Package incident folds inbox alert rows into incidents, one open (not
+// closed) incident per fingerprint, and holds the incident triage rules.
 package incident
 
 import (
@@ -9,6 +9,7 @@ import (
 	"time"
 )
 
+// Alert status, stored in incidents.state; it is independent of the triage state.
 const (
 	StateOpen     = "open"
 	StateResolved = "resolved"
@@ -28,6 +29,8 @@ type Incident struct {
 	EpisodeStartsAt time.Time
 	ResolvedAt      *time.Time
 	ReopenCount     int
+	TriageState     string
+	WontFixRefires  int
 }
 
 // Event is one unprocessed inbox row.
@@ -47,14 +50,14 @@ type Outcome int
 const (
 	// Ignored events are older than the incident's state, such as a late firing for an already resolved episode.
 	Ignored Outcome = iota
-	// Attached events belong to the open incident and leave it open.
+	// Attached events belong to the firing incident and leave it firing.
 	Attached
 	Opened
 	Reopened
 	Resolved
 	// OpenedResolved records an episode whose resolve arrived with no incident to resolve.
 	OpenedResolved
-	// ReopenedResolved folds an unseen episode that both fired and resolved within the cooldown into the last incident.
+	// ReopenedResolved folds an unseen episode that both fired and resolved into the open incident.
 	ReopenedResolved
 )
 
@@ -79,41 +82,44 @@ func (o Outcome) String() string {
 
 // Apply returns the incident after ev and what happened; cur is the fingerprint's latest incident or nil.
 // It returns cur itself when nothing changed and an incident with ID 0 when one must be created; cur is never modified.
-func Apply(cur *Incident, ev Event, cooldown time.Duration, now time.Time) (*Incident, Outcome) {
+// Until cur is closed every new episode attaches to it; once closed, a new episode opens a new incident.
+func Apply(cur *Incident, ev Event, now time.Time) (*Incident, Outcome) {
 	if ev.Status == statusFiring {
-		return applyFiring(cur, ev, cooldown)
+		return applyFiring(cur, ev)
 	}
-	return applyResolved(cur, ev, cooldown, now)
+	return applyResolved(cur, ev, now)
 }
 
-func applyFiring(cur *Incident, ev Event, cooldown time.Duration) (*Incident, Outcome) {
+func applyFiring(cur *Incident, ev Event) (*Incident, Outcome) {
 	switch {
 	case cur == nil:
 		return newIncident(ev, StateOpen, nil), Opened
-	case cur.State == StateOpen:
+	case cur.State == StateOpen && !cur.Closed():
 		if !ev.StartsAt.After(cur.EpisodeStartsAt) {
 			return cur, Attached
 		}
 		next := cur.clone()
 		next.EpisodeStartsAt = ev.StartsAt
 		next.setAlert(ev)
+		next.refired()
 		return next, Attached
 	case !ev.StartsAt.After(cur.EpisodeStartsAt):
 		return cur, Ignored
-	case withinCooldown(cur, ev, cooldown):
+	case !cur.Closed():
 		next := cur.clone()
 		next.State = StateOpen
 		next.ResolvedAt = nil
 		next.EpisodeStartsAt = ev.StartsAt
 		next.ReopenCount++
 		next.setAlert(ev)
+		next.refired()
 		return next, Reopened
 	default:
 		return newIncident(ev, StateOpen, nil), Opened
 	}
 }
 
-func applyResolved(cur *Incident, ev Event, cooldown time.Duration, now time.Time) (*Incident, Outcome) {
+func applyResolved(cur *Incident, ev Event, now time.Time) (*Incident, Outcome) {
 	end := now.UTC()
 	if ev.EndsAt != nil {
 		end = ev.EndsAt.UTC()
@@ -123,7 +129,7 @@ func applyResolved(cur *Incident, ev Event, cooldown time.Duration, now time.Tim
 		return newIncident(ev, StateResolved, &end), OpenedResolved
 	case ev.StartsAt.Before(cur.EpisodeStartsAt):
 		return cur, Ignored
-	case cur.State == StateOpen:
+	case cur.State == StateOpen && (!cur.Closed() || !ev.StartsAt.After(cur.EpisodeStartsAt)):
 		next := cur.clone()
 		next.State = StateResolved
 		next.ResolvedAt = &end
@@ -131,27 +137,35 @@ func applyResolved(cur *Incident, ev Event, cooldown time.Duration, now time.Tim
 		return next, Resolved
 	case !ev.StartsAt.After(cur.EpisodeStartsAt):
 		return cur, Ignored
-	case withinCooldown(cur, ev, cooldown):
+	case !cur.Closed():
 		next := cur.clone()
+		next.State = StateResolved
 		next.ResolvedAt = &end
 		next.EpisodeStartsAt = ev.StartsAt
 		next.ReopenCount++
 		next.setAlert(ev)
+		next.refired()
 		return next, ReopenedResolved
 	default:
 		return newIncident(ev, StateResolved, &end), OpenedResolved
 	}
 }
 
-// withinCooldown measures from the alert's own endsAt to the refire's startsAt, so processing lag cannot split an incident.
-func withinCooldown(cur *Incident, ev Event, cooldown time.Duration) bool {
-	return cooldown > 0 && cur.ResolvedAt != nil && ev.StartsAt.Before(cur.ResolvedAt.Add(cooldown))
+// Closed reports whether the incident is out of triage, so a new episode needs a new incident.
+func (i *Incident) Closed() bool { return i.TriageState == TriageClosed }
+
+// refired counts a new episode on a wont_fix incident, which raises nothing but is kept for review.
+func (i *Incident) refired() {
+	if i.TriageState == TriageWontFix {
+		i.WontFixRefires++
+	}
 }
 
 func newIncident(ev Event, state string, resolvedAt *time.Time) *Incident {
 	inc := &Incident{
 		Fingerprint:     ev.Fingerprint,
 		State:           state,
+		TriageState:     TriageNew,
 		FirstStartsAt:   ev.StartsAt,
 		EpisodeStartsAt: ev.StartsAt,
 		ResolvedAt:      resolvedAt,

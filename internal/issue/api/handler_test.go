@@ -20,12 +20,22 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/issue"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/issue/provider/providertest"
 )
 
 const testToken = "0123456789abcdef-api"
+
+func testTokens(t *testing.T) *auth.Tokens {
+	t.Helper()
+	tok, err := auth.NewTokens(map[string]auth.Actor{testToken: {Name: "investigator", Class: auth.ClassLLM}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
 
 // memDB stores requests and issue rows together, serving both the API and the writer, as the two tables do.
 type memDB struct {
@@ -171,7 +181,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f.metrics = NewMetrics(prometheus.NewRegistry())
 	h, err := NewHandler(Options{
-		Token: testToken, Targets: targets, Labels: []string{"bug", "Enhancement", "priority/high"}, Store: f.db, Metrics: f.metrics,
+		Tokens: testTokens(t), Targets: targets, Labels: []string{"bug", "Enhancement", "priority/high"}, Store: f.db, Metrics: f.metrics,
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		NewRef: func() (string, error) {
 			f.refs++
