@@ -41,9 +41,11 @@ var (
 	agents    = []auth.Class{auth.ClassLLM, auth.ClassHuman}
 	people    = []auth.Class{auth.ClassHuman}
 	mechanics = []auth.Class{auth.ClassSystem, auth.ClassHuman}
+	system    = []auth.Class{auth.ClassSystem}
 )
 
-// transitions is the state table: the LLM only makes moves with no outward effect, and will_fix and wont_fix, in and out, need a human approver.
+// transitions is the state table: the LLM only makes moves with no outward effect, and a person moving into or out of
+// will_fix or wont_fix must be an approver; autosre may still move will_fix to fixed when the fix merges.
 var transitions = map[string][]rule{
 	TriageInvestigating: {
 		{from: []string{TriageNew, TriageNeedsInfo}, who: anyone},
@@ -55,8 +57,11 @@ var transitions = map[string][]rule{
 	TriageWillFix:   {{from: undecided, who: people, approver: true}},
 	TriageWontFix:   {{from: undecided, who: people, approver: true}},
 	TriageDuplicate: {{from: undecided, who: agents}},
-	TriageFixed:     {{from: []string{TriageWillFix}, who: mechanics}},
-	TriageClosed:    {{from: []string{TriageFixed, TriageDuplicate}, who: mechanics}},
+	TriageFixed: {
+		{from: []string{TriageWillFix}, who: system},
+		{from: []string{TriageWillFix}, who: people, approver: true},
+	},
+	TriageClosed: {{from: []string{TriageFixed, TriageDuplicate}, who: mechanics}},
 }
 
 var needsReason = []string{TriageWontFix, TriageDuplicate, TriageNeedsInfo}
@@ -92,13 +97,17 @@ func CheckTransition(from, to string, a auth.Actor, reason string) error {
 	if reason == "" && ReasonRequired(to) {
 		return ErrReasonRequired
 	}
+	reachable := false
 	for _, r := range transitions[to] {
 		if slices.Contains(r.from, from) {
 			if r.permits(a) {
 				return nil
 			}
-			return ErrForbidden
+			reachable = true
 		}
+	}
+	if reachable {
+		return ErrForbidden
 	}
 	return ErrInvalidTransition
 }

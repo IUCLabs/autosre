@@ -10,7 +10,6 @@ alertmanager_urls:
 poll_interval: 1m
 poll_timeout: 10s
 poll_receiver: ""
-incident_cooldown: 30m
 incident_interval: 10s
 # Issue writer and API: the GitHub provider is off until github_app_id is set; the key comes from a file or AUTOSRE_GITHUB_PRIVATE_KEY.
 # The issue and triage APIs need at least one api_actors entry (token in AUTOSRE_API_TOKEN_<NAME>).

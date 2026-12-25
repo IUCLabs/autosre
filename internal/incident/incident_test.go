@@ -73,9 +73,11 @@ func TestApplyTransitions(t *testing.T) {
 		{name: "duplicate resolve is ignored", cur: resolvedInc(t0, end), ev: resolvedEv(t0, &end), want: Ignored, wantSame: true},
 		{name: "older resolve on resolved is ignored", cur: resolvedInc(at(time.Minute), end), ev: resolvedEv(t0, &end), want: Ignored, wantSame: true},
 		{name: "unseen episode resolved folds into the open incident", cur: resolvedInc(t0, end), ev: resolvedEv(end.Add(month), ptr(end.Add(month+time.Minute))), want: ReopenedResolved, wantState: StateResolved, wantEpisode: end.Add(month), wantResolved: ptr(end.Add(month + time.Minute)), wantReopens: 1},
-		{name: "wont_fix refire is counted", cur: triaged(resolvedInc(t0, end), TriageWontFix), ev: firing(end.Add(month)), want: RefiredWontFix, wantState: StateOpen, wantEpisode: end.Add(month), wantReopens: 1, wantRefires: 1},
-		{name: "wont_fix missed-resolve refire is counted", cur: triaged(openInc(t0), TriageWontFix), ev: firing(at(time.Hour)), want: Attached, wantState: StateOpen, wantEpisode: at(time.Hour), wantRefires: 1},
-		{name: "wont_fix unseen resolved episode is counted", cur: triaged(resolvedInc(t0, end), TriageWontFix), ev: resolvedEv(at(time.Hour), ptr(at(2*time.Hour))), want: RefiredWontFixResolved, wantState: StateResolved, wantEpisode: at(time.Hour), wantResolved: ptr(at(2 * time.Hour)), wantReopens: 1, wantRefires: 1},
+		{name: "wont_fix refire is counted", cur: triaged(resolvedInc(t0, end), TriageWontFix), ev: firing(end.Add(month)), want: RefiredWontFix, wantState: StateOpen, wantEpisode: end.Add(month), wantRefires: 1},
+		{name: "wont_fix missed-resolve refire is counted", cur: triaged(openInc(t0), TriageWontFix), ev: firing(at(time.Hour)), want: RefiredWontFix, wantState: StateOpen, wantEpisode: at(time.Hour), wantRefires: 1},
+		{name: "wont_fix resolve of a newer episode is counted", cur: triaged(openInc(t0), TriageWontFix), ev: resolvedEv(at(time.Hour), ptr(at(2*time.Hour))), want: RefiredWontFixResolved, wantState: StateResolved, wantEpisode: at(time.Hour), wantResolved: ptr(at(2 * time.Hour)), wantRefires: 1},
+		{name: "wont_fix resolve of its own episode is not a refire", cur: triaged(openInc(t0), TriageWontFix), ev: resolvedEv(t0, &end), want: Resolved, wantState: StateResolved, wantEpisode: t0, wantResolved: &end},
+		{name: "wont_fix unseen resolved episode is counted", cur: triaged(resolvedInc(t0, end), TriageWontFix), ev: resolvedEv(at(time.Hour), ptr(at(2*time.Hour))), want: RefiredWontFixResolved, wantState: StateResolved, wantEpisode: at(time.Hour), wantResolved: ptr(at(2 * time.Hour)), wantRefires: 1},
 		{name: "wont_fix repeat of the same episode is not a refire", cur: triaged(openInc(t0), TriageWontFix), ev: firing(t0), want: Attached, wantSame: true},
 		{name: "refire on another state is not counted as wont_fix", cur: triaged(resolvedInc(t0, end), TriageInvestigating), ev: firing(at(time.Hour)), want: Reopened, wantState: StateOpen, wantEpisode: at(time.Hour), wantReopens: 1},
 	}
@@ -225,7 +227,7 @@ func (m *memState) healCreated(_ context.Context, id int64) error {
 	return m.fail("heal")
 }
 
-func (m *memState) closeDuplicate(_ context.Context, id int64, reason string, at time.Time) error {
+func (m *memState) closeDuplicate(_ context.Context, id int64, reason string) error {
 	if err := m.fail("close"); err != nil {
 		return err
 	}
@@ -234,9 +236,6 @@ func (m *memState) closeDuplicate(_ context.Context, id int64, reason string, at
 		return errors.New("closed an incident that is not a duplicate")
 	}
 	inc.TriageState = TriageClosed
-	if inc.State == StateOpen {
-		inc.State, inc.ResolvedAt = StateResolved, &at
-	}
 	m.closures = append(m.closures, fmt.Sprintf("%d %s->%s %s", id, TriageDuplicate, TriageClosed, reason))
 	return nil
 }
@@ -389,6 +388,32 @@ func TestProcessGroupClosedAndReopened(t *testing.T) {
 	}
 }
 
+// An incident closed while its alert still fires is resolved at the next episode's start, since that episode's incident
+// would make the old episode's late resolve an ignored event.
+func TestProcessGroupResolvesClosedFiringOnNewEpisode(t *testing.T) {
+	for _, next := range []Event{firing(at(time.Hour)), resolvedEv(at(time.Hour), ptr(at(2*time.Hour)))} {
+		t.Run(next.Status, func(t *testing.T) {
+			m := newMemState()
+			m.run(t, []Event{withID(firing(t0), 1)})
+			m.incidents[0].TriageState = TriageClosed
+			if same := m.run(t, []Event{withID(firing(t0), 2)}); same[Ignored] != 1 || m.incidents[0].State != StateOpen {
+				t.Fatalf("repeat of the closed episode changed it: %v %+v", same, m.incidents[0])
+			}
+			m.run(t, []Event{withID(next, 3)})
+			if len(m.incidents) != 2 || m.incidents[1].TriageState != TriageNew || *m.marked[3] != 2 {
+				t.Fatalf("new episode: %+v", m.incidents)
+			}
+			old := m.incidents[0]
+			if old.State != StateResolved || old.ResolvedAt == nil || !old.ResolvedAt.Equal(at(time.Hour)) || old.TriageState != TriageClosed {
+				t.Fatalf("closed firing incident not resolved at the new episode's start: %+v", old)
+			}
+			if late := m.run(t, []Event{withID(resolvedEv(t0, ptr(at(3*time.Hour))), 4)}); late[Ignored] != 1 || !m.incidents[0].ResolvedAt.Equal(at(time.Hour)) {
+				t.Fatalf("late resolve: %v %+v", late, m.incidents[0])
+			}
+		})
+	}
+}
+
 // A wont_fix incident counts every refire and stays wont_fix; nothing new is opened.
 func TestProcessGroupWontFixCountsRefires(t *testing.T) {
 	m := newMemState()
@@ -398,7 +423,7 @@ func TestProcessGroupWontFixCountsRefires(t *testing.T) {
 		start := at(time.Duration(i+1) * 24 * time.Hour)
 		m.run(t, []Event{withID(firing(start), int64(10+2*i)), withID(resolvedEv(start, ptr(start.Add(time.Minute))), int64(11+2*i))})
 	}
-	if len(m.incidents) != 1 || m.incidents[0].WontFixRefires != 3 || m.incidents[0].TriageState != TriageWontFix {
+	if len(m.incidents) != 1 || m.incidents[0].WontFixRefires != 3 || m.incidents[0].ReopenCount != 0 || m.incidents[0].TriageState != TriageWontFix {
 		t.Fatalf("incidents = %+v", m.incidents)
 	}
 }

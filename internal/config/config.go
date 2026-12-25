@@ -46,7 +46,7 @@ type Config struct {
 	PollTimeout         time.Duration `yaml:"poll_timeout"`
 	PollReceiver        string        `yaml:"poll_receiver"`
 
-	// IncidentCooldown is how long a fixed incident's alert must stay resolved before it closes; a refire before closed always attaches.
+	// IncidentCooldown is unused; it is still accepted so configs written for earlier releases load.
 	IncidentCooldown time.Duration `yaml:"incident_cooldown"`
 	IncidentInterval time.Duration `yaml:"incident_interval"`
 
@@ -127,7 +127,6 @@ func Default() Config {
 		PollInterval:        time.Minute,
 		PollTimeout:         10 * time.Second,
 
-		IncidentCooldown: 30 * time.Minute,
 		IncidentInterval: 10 * time.Second,
 
 		GitHubAPIURL:      "https://api.github.com",
@@ -217,7 +216,6 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		"SHUTDOWN_TIMEOUT":  &cfg.ShutdownTimeout,
 		"POLL_INTERVAL":     &cfg.PollInterval,
 		"POLL_TIMEOUT":      &cfg.PollTimeout,
-		"INCIDENT_COOLDOWN": &cfg.IncidentCooldown,
 		"INCIDENT_INTERVAL": &cfg.IncidentInterval,
 		"GITHUB_TIMEOUT":    &cfg.GitHubTimeout,
 		"ISSUE_INTERVAL":    &cfg.IssueInterval,
@@ -485,13 +483,7 @@ func (c Config) validateActors() error {
 	return nil
 }
 
-// maxIncidentCooldown catches unit slips such as 30h meant as 30m, which would hold fixed incidents open for days.
-const maxIncidentCooldown = 7 * 24 * time.Hour
-
 func (c Config) validateIncidents() error {
-	if c.IncidentCooldown != 0 && (c.IncidentCooldown < minDuration || c.IncidentCooldown > maxIncidentCooldown) {
-		return fmt.Errorf("incident_cooldown must be 0 or between %s and %s, got %s", minDuration, maxIncidentCooldown, c.IncidentCooldown)
-	}
 	if c.IncidentInterval < minDuration {
 		return fmt.Errorf("incident_interval must be at least %s, got %s", minDuration, c.IncidentInterval)
 	}

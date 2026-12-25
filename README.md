@@ -44,7 +44,7 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `poll_interval` | `AUTOSRE_POLL_INTERVAL` | `1m` (at least `1s`) |
 | `poll_timeout` | `AUTOSRE_POLL_TIMEOUT` | `10s` (at least `1s`, at most `poll_interval`) |
 | `poll_receiver` | `AUTOSRE_POLL_RECEIVER` | empty (all receivers); regexp passed as the v2 API `receiver` filter |
-| `incident_cooldown` | `AUTOSRE_INCIDENT_COOLDOWN` | `30m` (`0`, or `1s` to `168h`); how long a `fixed` incident's alert must stay resolved before it closes. Not yet acted on: a refire attaches to any incident that is not `closed`. |
+| `incident_cooldown` | - | unused; still accepted (any duration) so configs from earlier releases load |
 | `incident_interval` | `AUTOSRE_INCIDENT_INTERVAL` | `10s` (at least `1s`) |
 | `github_app_id` | `AUTOSRE_GITHUB_APP_ID` | empty (GitHub provider off; with no provider the writer and API are off); the App's numeric ID or client ID |
 | `github_installation_id` | `AUTOSRE_GITHUB_INSTALLATION_ID` | unset; required with `github_app_id` |
@@ -122,8 +122,9 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 - Rows are replayed per fingerprint in alert time (`starts_at`, firing before resolved), not arrival order. An incident remembers the newest episode (`episode_starts_at`) it has seen, so a late firing for an already resolved episode, or a late resolve of an older episode, changes nothing.
 - Firing with no incident opens one; firing while firing attaches. A resolve sets the alert status to `resolved` with the alert's `endsAt` as `resolved_at`; it never changes the triage state.
 - A refire on an incident that is not `closed` attaches to it however long ago it resolved, and bumps `reopen_count`. Once the incident is `closed`, a new episode opens a new incident.
-- A refire on a `wont_fix` incident also bumps `wont_fix_refires` and raises nothing; it is recorded as outcome `refired_wont_fix` (or `refired_wont_fix_resolved`), not as a reopen.
-- A `duplicate` incident keeps its own episode's events but takes no new episode: the next one makes `autosre` close it (with an `incident_events` row, reason `new alert episode after duplicate`) and opens a new incident. If the duplicate's alert was still `firing` (its resolve never arrived), it is also set `resolved` with the new episode's start as `resolved_at`, since nothing else would resolve it.
+- A new episode on a `wont_fix` incident (a refire, or a newer episode seen only while it was still firing or only by its resolve) bumps `wont_fix_refires` instead of `reopen_count` and raises nothing; it is recorded as outcome `refired_wont_fix` (or `refired_wont_fix_resolved`), not as a reopen.
+- A `duplicate` incident keeps its own episode's events but takes no new episode: the next one makes `autosre` close it (with an `incident_events` row, reason `new alert episode after duplicate`) and opens a new incident.
+- An incident `closed` while its alert is still `firing` (closed through the API, or a duplicate closed as above) is set `resolved` with the new episode's start as `resolved_at` when the alert's next episode arrives, in the same transaction that opens the new incident and with no extra `incident_events` row; once the new incident exists the old episode's late resolve is ignored, so nothing else would resolve it.
 - A resolve with no incident (its firing was missed or has not been processed yet) records an incident that is already resolved.
 - An event older than the latest incident's first alert, ignored because it belongs to an earlier incident, is marked processed with no `incident_id`.
 - Fingerprints are locked in advisory-lock-key order (then fingerprint), so two replicas never take two colliding keys in opposite orders.
@@ -151,10 +152,10 @@ Both endpoints take any API token (`Authorization: Bearer <token>`); the token's
 | `will_fix` | Accepted; issues will be raised | `new`, `investigating`, `needs_info` | `human` approver only |
 | `wont_fix` | Declined | `new`, `investigating`, `needs_info` | `human` approver only |
 | `duplicate` | Same cause as another incident | `new`, `investigating`, `needs_info` | `llm`, `human` |
-| `fixed` | Every issue raised from it is closed | `will_fix` | `human` |
+| `fixed` | Every issue raised from it is closed | `will_fix` | `human` approver only; autosre |
 | `closed` | Done; the next refire opens a new incident | `fixed`, `duplicate` | `human`; autosre closes a `duplicate` when its alert starts a new episode |
 
-`wont_fix`, `duplicate` and `needs_info` need a `reason`. autosre itself (actor `autosre`, class `system`) may make the same `investigating`, `fixed` and `closed` moves as a person but never `will_fix` or `wont_fix`; nothing sets `will_fix` automatically.
+`wont_fix`, `duplicate` and `needs_info` need a `reason`. autosre itself (actor `autosre`, class `system`) may make the same `investigating`, `fixed` and `closed` moves as a person, and `will_fix` to `fixed` without approval, but never `will_fix` or `wont_fix`; nothing sets `will_fix` automatically.
 
 `POST /api/v1/incidents/{ref}/triage` with `Content-Type: application/json`:
 

@@ -124,10 +124,6 @@ func TestLoadErrors(t *testing.T) {
 		"timeout > poll":          {file: "poll_interval: 5s\npoll_timeout: 10s\n", want: "poll_timeout"},
 		"bad poll env":            {env: map[string]string{"AUTOSRE_POLL_TIMEOUT": "soon"}, want: "AUTOSRE_POLL_TIMEOUT"},
 		"bad receiver":            {file: "poll_receiver: \"(\"\n", want: "poll_receiver"},
-		"sub-second cooldown":     {file: "incident_cooldown: 500ms\n", want: "incident_cooldown"},
-		"negative cooldown":       {file: "incident_cooldown: -1m\n", want: "incident_cooldown"},
-		"huge cooldown":           {env: map[string]string{"AUTOSRE_INCIDENT_COOLDOWN": "300h"}, want: "incident_cooldown"},
-		"bad cooldown env":        {env: map[string]string{"AUTOSRE_INCIDENT_COOLDOWN": "soon"}, want: "AUTOSRE_INCIDENT_COOLDOWN"},
 		"sub-second interval":     {file: "incident_interval: 100ms\n", want: "incident_interval"},
 		"bare int interval":       {file: "incident_interval: 10\n", want: "parse config"},
 		"padded short token":      {env: map[string]string{"AUTOSRE_WEBHOOK_TOKEN": "  short-token  \n"}, want: "AUTOSRE_WEBHOOK_TOKEN"},
@@ -238,19 +234,21 @@ func TestShortTokenErrorDoesNotEchoToken(t *testing.T) {
 }
 
 func TestIncidentSettings(t *testing.T) {
-	cfg, err := Load(writeFile(t, "incident_cooldown: 1h\nincident_interval: 30s\n"), env(map[string]string{"AUTOSRE_INCIDENT_INTERVAL": "5s"}))
+	cfg, err := Load(writeFile(t, "incident_interval: 30s\n"), env(map[string]string{"AUTOSRE_INCIDENT_INTERVAL": "5s"}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.IncidentCooldown != time.Hour || cfg.IncidentInterval != 5*time.Second {
-		t.Fatalf("incident durations = %s/%s", cfg.IncidentCooldown, cfg.IncidentInterval)
+	if cfg.IncidentInterval != 5*time.Second {
+		t.Fatalf("incident_interval = %s", cfg.IncidentInterval)
 	}
-	cfg, err = Load(writeFile(t, "incident_cooldown: 0s\n"), env(nil))
-	if err != nil || cfg.IncidentCooldown != 0 {
-		t.Fatalf("zero cooldown must be allowed to disable reopening: %v %s", err, cfg.IncidentCooldown)
-	}
-	if _, err := Load(writeFile(t, "incident_cooldown: 168h\n"), env(nil)); err != nil {
-		t.Fatalf("cooldown at the ceiling rejected: %v", err)
+}
+
+// incident_cooldown is unused but configs from earlier releases still set it, so it must load with any value.
+func TestIncidentCooldownIsAcceptedAndIgnored(t *testing.T) {
+	for _, v := range []string{"30m", "0s", "500ms", "300h"} {
+		if _, err := Load(writeFile(t, "incident_cooldown: "+v+"\n"), env(map[string]string{"AUTOSRE_INCIDENT_COOLDOWN": "soon"})); err != nil {
+			t.Fatalf("incident_cooldown %s rejected: %v", v, err)
+		}
 	}
 }
 

@@ -117,6 +117,16 @@ func seed(t *testing.T, db *pgxpool.Pool, fp, state string, start time.Time, res
 	return scalar[int64](t, db, seedSQL, fp, state, start, nullTime(resolvedAt), ref)
 }
 
+const seedTriagedSQL = `INSERT INTO incidents (fingerprint, state, labels, annotations, first_starts_at, episode_starts_at, resolved_at, created_at, ref, triage_state)
+VALUES ($1, $2, '{"alertname":"X"}', '{}', $3, $3, $4, $3, $5, $6)
+RETURNING id`
+
+// seedTriaged inserts an incident already in triage state triage, so a fingerprint can hold closed incidents beside its one active one.
+func seedTriaged(t *testing.T, db *pgxpool.Pool, fp, state, triage string, start time.Time, resolvedAt *time.Time, ref string) int64 {
+	t.Helper()
+	return scalar[int64](t, db, seedTriagedSQL, fp, state, start, nullTime(resolvedAt), ref, triage)
+}
+
 type triageSnapshot struct {
 	ID     int64
 	State  string
@@ -176,9 +186,8 @@ func TestIntegrationTriage(t *testing.T) {
 	t.Run("reopen while another is active conflicts", func(t *testing.T) {
 		db := srv.db(t, allMigrations...)
 		start := time.Now().UTC().Add(-48 * time.Hour)
-		oldID := seed(t, db, "fp-conflict", StateResolved, start, ptr(start.Add(time.Hour)), "inc-0000000000000011")
+		oldID := seedTriaged(t, db, "fp-conflict", StateResolved, TriageClosed, start, ptr(start.Add(time.Hour)), "inc-0000000000000011")
 		seed(t, db, "fp-conflict", StateOpen, start.Add(24*time.Hour), nil, "inc-0000000000000012")
-		exec(t, db, `UPDATE incidents SET triage_state = 'closed' WHERE id = $1`, oldID)
 		_, _, err := NewTriageStore(db).Triage(ctx, Transition{Ref: "inc-0000000000000011", To: TriageInvestigating, Actor: human})
 		if !errors.Is(err, ErrConflict) {
 			t.Fatalf("err = %v, want conflict", err)
@@ -268,7 +277,7 @@ func TestIntegrationTriage(t *testing.T) {
 		if counts := runGroup(t, db, ev); counts[RefiredWontFix] != 1 || len(counts) != 1 {
 			t.Fatalf("outcomes = %v", counts)
 		}
-		if got := scalar[string](t, db, `SELECT format('%s:%s:%s:%s', triage_state, state, wont_fix_refires, reopen_count) FROM incidents WHERE id = $1`, id); got != "wont_fix:open:1:1" {
+		if got := scalar[string](t, db, `SELECT format('%s:%s:%s:%s', triage_state, state, wont_fix_refires, reopen_count) FROM incidents WHERE id = $1`, id); got != "wont_fix:open:1:0" {
 			t.Fatalf("incident = %s", got)
 		}
 		if n := scalar[int](t, db, `SELECT count(*) FROM incidents WHERE fingerprint = 'fp-wf'`); n != 1 {
@@ -279,9 +288,8 @@ func TestIntegrationTriage(t *testing.T) {
 	t.Run("refire goes to a reopened older incident over a newer closed one", func(t *testing.T) {
 		db := srv.db(t, allMigrations...)
 		start := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Millisecond)
-		older := seed(t, db, "fp-reopen", StateResolved, start, ptr(start.Add(time.Hour)), "inc-0000000000000041")
-		newer := seed(t, db, "fp-reopen", StateResolved, start.Add(24*time.Hour), ptr(start.Add(25*time.Hour)), "inc-0000000000000042")
-		exec(t, db, `UPDATE incidents SET triage_state = 'closed' WHERE fingerprint = 'fp-reopen'`)
+		older := seedTriaged(t, db, "fp-reopen", StateResolved, TriageClosed, start, ptr(start.Add(time.Hour)), "inc-0000000000000041")
+		newer := seedTriaged(t, db, "fp-reopen", StateResolved, TriageClosed, start.Add(24*time.Hour), ptr(start.Add(25*time.Hour)), "inc-0000000000000042")
 		if _, _, err := NewTriageStore(db).Triage(ctx, Transition{Ref: "inc-0000000000000041", To: TriageInvestigating, Actor: human}); err != nil {
 			t.Fatal(err)
 		}
@@ -291,6 +299,87 @@ func TestIntegrationTriage(t *testing.T) {
 		}
 		if got := scalar[string](t, db, `SELECT string_agg(id || ':' || triage_state || ':' || state, ',' ORDER BY id) FROM incidents WHERE fingerprint = 'fp-reopen'`); got != fmt.Sprintf("%d:investigating:open,%d:closed:resolved", older, newer) {
 			t.Fatalf("incidents = %s", got)
+		}
+	})
+
+	t.Run("closed while firing is resolved by the next episode", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		start := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Millisecond)
+		id := seedTriaged(t, db, "fp-closed-firing", StateOpen, TriageClosed, start, nil, "inc-0000000000000051")
+		next := start.Add(time.Hour)
+		ev := Event{Fingerprint: "fp-closed-firing", Status: statusFiring, StartsAt: next, Labels: map[string]string{"alertname": "X"}, Annotations: map[string]string{}}
+		if counts := runGroup(t, db, ev); counts[Opened] != 1 || len(counts) != 1 {
+			t.Fatalf("outcomes = %v", counts)
+		}
+		if got := scalar[string](t, db, `SELECT triage_state || ':' || state FROM incidents WHERE id = $1`, id); got != TriageClosed+":"+StateResolved {
+			t.Fatalf("closed incident left %s", got)
+		}
+		if got := scalar[time.Time](t, db, `SELECT resolved_at FROM incidents WHERE id = $1`, id); !got.Equal(next) {
+			t.Fatalf("resolved_at = %v, want the new episode's start %v", got, next)
+		}
+		if n := scalar[int](t, db, `SELECT count(*) FROM incident_events WHERE incident_id = $1`, id); n != 1 {
+			t.Fatalf("resolving the closed incident wrote %d events, want only the healed creation event", n)
+		}
+		late := Event{Fingerprint: "fp-closed-firing", Status: statusResolved, StartsAt: start, EndsAt: ptr(next.Add(time.Hour)), Labels: map[string]string{"alertname": "X"}, Annotations: map[string]string{}}
+		if counts := runGroup(t, db, late); counts[Ignored] != 1 {
+			t.Fatalf("late resolve outcomes = %v", counts)
+		}
+		if got := scalar[string](t, db, `SELECT string_agg(triage_state || ':' || state, ',' ORDER BY id) FROM incidents WHERE fingerprint = 'fp-closed-firing'`); got != "closed:resolved,new:open" {
+			t.Fatalf("incidents = %s", got)
+		}
+		if n := scalar[int](t, db, `SELECT count(*) FROM incidents WHERE state = 'open' AND triage_state = 'closed'`); n != 0 {
+			t.Fatalf("%d closed incidents still counted firing", n)
+		}
+	})
+
+	t.Run("concurrent triage and processing on one alert serialise", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		s := NewTriageStore(db)
+		start := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Millisecond)
+		for i := range 20 {
+			fp := fmt.Sprintf("fp-race-%d", i)
+			ref := fmt.Sprintf("inc-%016x", 0x100+i)
+			id := seedTriaged(t, db, fp, StateOpen, TriageDuplicate, start, nil, ref)
+			exec(t, db, `INSERT INTO incident_events (incident_id, from_state, to_state, actor, actor_class) VALUES ($1, NULL, 'new', 'autosre', 'system')`, id)
+			ev := Event{Fingerprint: fp, Status: statusFiring, StartsAt: start.Add(time.Hour), Labels: map[string]string{"alertname": "X"}, Annotations: map[string]string{}}
+			var changed bool
+			errs := make(chan error, 2)
+			gate := make(chan struct{})
+			go func() {
+				<-gate
+				var err error
+				_, changed, err = s.Triage(ctx, Transition{Ref: ref, To: TriageClosed, Actor: human})
+				errs <- err
+			}()
+			go func() {
+				<-gate
+				errs <- pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+					_, err := processGroup(ctx, pgState{tx: tx}, []Event{ev}, time.Now())
+					return err
+				})
+			}()
+			close(gate)
+			for range 2 {
+				if err := <-errs; err != nil {
+					t.Fatalf("%s: %v", fp, err)
+				}
+			}
+			if row := scalar[string](t, db, `SELECT triage_state || ':' || state FROM incidents WHERE id = $1`, id); row != TriageClosed+":"+StateResolved {
+				t.Fatalf("%s: incident = %s", fp, row)
+			}
+			if got := scalar[time.Time](t, db, `SELECT resolved_at FROM incidents WHERE id = $1`, id); !got.Equal(ev.StartsAt) {
+				t.Fatalf("%s: resolved_at = %v, want %v", fp, got, ev.StartsAt)
+			}
+			want := "->new:system,duplicate>closed:system"
+			if changed {
+				want = "->new:system,duplicate>closed:human"
+			}
+			if trail := scalar[string](t, db, `SELECT string_agg(coalesce(from_state, '-') || '>' || to_state || ':' || actor_class, ',' ORDER BY id) FROM incident_events WHERE incident_id = $1`, id); trail != want {
+				t.Fatalf("%s: trail %s, want %s (triage changed=%v)", fp, trail, want, changed)
+			}
+			if got := scalar[string](t, db, `SELECT string_agg(triage_state || ':' || state, ',' ORDER BY id) FROM incidents WHERE fingerprint = $1`, fp); got != "closed:resolved,new:open" {
+				t.Fatalf("%s: incidents = %s", fp, got)
+			}
 		}
 	})
 }

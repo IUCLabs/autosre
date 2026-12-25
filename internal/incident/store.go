@@ -48,12 +48,10 @@ SELECT i.id, NULL, 'new', $2, $3, i.created_at
 FROM incidents i
 WHERE i.id = $1 AND NOT EXISTS (SELECT 1 FROM incident_events e WHERE e.incident_id = i.id AND e.from_state IS NULL)`
 
-// closeDuplicateSQL closes a duplicate incident and records the event in one statement; a duplicate whose resolve never
-// arrived is resolved at the new episode's start, since nothing will ever resolve a closed incident's older episode.
+// closeDuplicateSQL closes a duplicate incident and records the event in one statement.
 const closeDuplicateSQL = `WITH closed AS (
     UPDATE incidents
-    SET triage_state = 'closed', triage_reason = $2, triage_actor = $3, triage_actor_class = $4, triage_at = now(), updated_at = now(),
-        state = 'resolved', resolved_at = CASE WHEN state = 'open' THEN $5::timestamptz ELSE resolved_at END
+    SET triage_state = 'closed', triage_reason = $2, triage_actor = $3, triage_actor_class = $4, triage_at = now(), updated_at = now()
     WHERE id = $1 AND triage_state = 'duplicate'
     RETURNING id, triage_at
 )
@@ -87,7 +85,7 @@ type stateTx interface {
 	insert(ctx context.Context, inc *Incident) (int64, error)
 	update(ctx context.Context, inc *Incident) error
 	healCreated(ctx context.Context, id int64) error
-	closeDuplicate(ctx context.Context, id int64, reason string, at time.Time) error
+	closeDuplicate(ctx context.Context, id int64, reason string) error
 	markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error
 }
 
@@ -178,8 +176,8 @@ func (s pgState) healCreated(ctx context.Context, id int64) error {
 	return err
 }
 
-func (s pgState) closeDuplicate(ctx context.Context, id int64, reason string, at time.Time) error {
-	tag, err := s.tx.Exec(ctx, closeDuplicateSQL, id, reason, auth.System.Name, string(auth.System.Class), at.UTC())
+func (s pgState) closeDuplicate(ctx context.Context, id int64, reason string) error {
+	tag, err := s.tx.Exec(ctx, closeDuplicateSQL, id, reason, auth.System.Name, string(auth.System.Class))
 	if err != nil {
 		return err
 	}
@@ -241,15 +239,18 @@ func processGroup(ctx context.Context, st stateTx, events []Event, now time.Time
 			if err := CheckTransition(cur.TriageState, TriageClosed, auth.System, DuplicateRefireReason); err != nil {
 				return nil, err
 			}
-			if err := st.closeDuplicate(ctx, cur.ID, DuplicateRefireReason, ev.StartsAt); err != nil {
+			if err := st.closeDuplicate(ctx, cur.ID, DuplicateRefireReason); err != nil {
 				return nil, err
 			}
 			cur = cur.clone()
 			cur.TriageState = TriageClosed
-			if cur.State == StateOpen {
-				at := ev.StartsAt
-				cur.State, cur.ResolvedAt = StateResolved, &at
+		}
+		if cur != nil && cur.Unresolved(ev) {
+			next := cur.resolvedAt(ev.StartsAt)
+			if err := st.update(ctx, next); err != nil {
+				return nil, err
 			}
+			cur = next
 		}
 		next, out := Apply(cur, ev, now)
 		if next != cur {
