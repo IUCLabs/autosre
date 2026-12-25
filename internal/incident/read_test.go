@@ -43,8 +43,9 @@ func TestGetReadsIncidentLinksAndTimeline(t *testing.T) {
 	later := t0.Add(time.Hour)
 	db, eventArgs := readDB(t, viewRow(StateOpen, TriageInvestigating, "looking"),
 		[][]any{
-			{TriageNew, TriageInvestigating, "sam", "human", "looking", later},
-			{nil, TriageNew, "autosre", "system", nil, t0},
+			{TriageInvestigating, TriageNeedsInfo, "alice", "human", "logs?", "wiki", "sub-alice", later.Add(time.Minute)},
+			{TriageNew, TriageInvestigating, "sam", "human", "looking", nil, nil, later},
+			{nil, TriageNew, "autosre", "system", nil, nil, nil, t0},
 		},
 		[][]any{{int64(9), int64(7), LinkRecurrenceOf, targetRef, testRef, "autosre", "system", t0}})
 	d, err := NewTriageStore(db).Get(context.Background(), testRef, nil)
@@ -57,6 +58,7 @@ func TestGetReadsIncidentLinksAndTimeline(t *testing.T) {
 	wantEvents := []TimelineEvent{
 		{To: TriageNew, Actor: "autosre", ActorClass: "system", CreatedAt: t0},
 		{From: TriageNew, To: TriageInvestigating, Actor: "sam", ActorClass: "human", Reason: "looking", CreatedAt: later},
+		{From: TriageInvestigating, To: TriageNeedsInfo, Actor: "alice", ActorClass: "human", Reason: "logs?", Via: "wiki", Subject: "sub-alice", CreatedAt: later.Add(time.Minute)},
 	}
 	if !reflect.DeepEqual(d.Events, wantEvents) || d.EventsTruncated {
 		t.Fatalf("events = %+v truncated=%v", d.Events, d.EventsTruncated)
@@ -76,7 +78,7 @@ func TestGetReadsIncidentLinksAndTimeline(t *testing.T) {
 func TestGetTruncatesOldestEvents(t *testing.T) {
 	events := make([][]any, MaxEvents+1)
 	for i := range events {
-		events[i] = []any{TriageInvestigating, TriageNeedsInfo, "sam", "human", nil, now.Add(-time.Duration(i) * time.Minute)}
+		events[i] = []any{TriageInvestigating, TriageNeedsInfo, "sam", "human", nil, nil, nil, now.Add(-time.Duration(i) * time.Minute)}
 	}
 	db, _ := readDB(t, viewRow(StateOpen, TriageNeedsInfo, nil), events, nil)
 	d, err := NewTriageStore(db).Get(context.Background(), testRef, nil)

@@ -52,7 +52,7 @@
 {{range .Events}}<li>
 <span class="when">{{ts .CreatedAt}}</span>
 {{with .From}}<span class="badge triage-{{.}}">{{.}}</span> →{{end}} <span class="badge triage-{{.To}}">{{.To}}</span>
-<span class="who">{{.Actor}} ({{.ActorClass}})</span>
+<span class="who">{{.Actor}} ({{.ActorClass}}{{with .Via}} via {{.}}{{end}})</span>
 {{with .Reason}}<p class="text">{{.}}</p>{{end}}
 </li>{{end}}
 </ol>

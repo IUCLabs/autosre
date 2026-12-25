@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/incident"
@@ -71,20 +72,21 @@ func jsonReply(status int, v any) func(http.ResponseWriter, *http.Request) {
 }
 
 type fixture struct {
-	api  *fakeAPI
-	wiki http.Handler
+	api     *fakeAPI
+	wiki    http.Handler
+	metrics *Metrics
 }
 
 func newFixture(t *testing.T, timeout time.Duration, reply func(http.ResponseWriter, *http.Request)) *fixture {
 	t.Helper()
-	f := &fixture{api: &fakeAPI{reply: reply}}
+	f := &fixture{api: &fakeAPI{reply: reply}, metrics: NewMetrics(prometheus.NewRegistry())}
 	srv := httptest.NewServer(f.api)
 	t.Cleanup(srv.Close)
 	c, err := NewClient(srv.URL+"/", delegateTok, timeout)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := NewHandler(Options{Client: c, Metrics: NewMetrics(prometheus.NewRegistry()), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	h, err := NewHandler(Options{Client: c, Metrics: f.metrics, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,6 +179,7 @@ func TestIncidentPageRendersEverythingEscaped(t *testing.T) {
 		Events: []incident.TimelineEvent{
 			{To: "new", Actor: "autosre", ActorClass: "system", CreatedAt: t0},
 			{From: "new", To: "investigating", Actor: "sam", ActorClass: "human", Reason: "looking <b>now</b>", CreatedAt: t0.Add(time.Minute)},
+			{From: "investigating", To: "needs_info", Actor: "alice", ActorClass: "human", Via: "wiki-<i>", Subject: "sub-alice", CreatedAt: t0.Add(2 * time.Minute)},
 		},
 		Issues: []issue.Summary{
 			{Ref: "iss-00000000000000a1", State: "created", Provider: "github", Repo: "IUCLabs/argocd-apps", Target: "github:IUCLabs/argocd-apps", Number: 42, Title: "bug: " + evil, IncidentRef: ref, ClosedAt: &closed, CloseReason: "completed", CreatedAt: t0, UpdatedAt: t0},
@@ -207,6 +210,7 @@ func TestIncidentPageRendersEverythingEscaped(t *testing.T) {
 		`<span class="badge ok">allowed</span>`,
 		`href="/issues?incident=` + ref + `"`,
 		"via wiki",
+		"alice (human via wiki-&lt;i&gt;)",
 		"2026-12-25 10:00:00 UTC (completed)",
 		"javascript:alert(1)",
 	} {
@@ -284,8 +288,8 @@ func TestAPIErrorsMapToPages(t *testing.T) {
 			w.Header().Set("Retry-After", "86400")
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}, http.StatusServiceUnavailable, "60", "Retrying in 60s"},
-		{"delegate refused", jsonReply(http.StatusUnauthorized, map[string]string{"error": "unauthorized"}), http.StatusBadGateway, "", "Wiki misconfigured"},
-		{"forbidden", jsonReply(http.StatusForbidden, map[string]string{"error": "no"}), http.StatusForbidden, "", "Not permitted"},
+		{"user or delegate token refused", jsonReply(http.StatusUnauthorized, map[string]string{"error": "unauthorized"}), http.StatusUnauthorized, "", "Sign-in not accepted"},
+		{"user outside group", jsonReply(http.StatusForbidden, map[string]string{"error": "a verified user token from a permitted user is required"}), http.StatusForbidden, "", "not in the group"},
 		{"not found", jsonReply(http.StatusNotFound, map[string]string{"error": "not found"}), http.StatusNotFound, "", "no such record"},
 		{"bad search", jsonReply(http.StatusBadRequest, map[string]string{"error": "must be 1 to 200 characters " + evil, "field": "q"}), http.StatusBadRequest, "", "q: must be 1 to 200 characters &lt;script&gt;"},
 		{"server error", jsonReply(http.StatusInternalServerError, map[string]string{"error": "boom"}), http.StatusBadGateway, "", "autosre error"},
@@ -340,6 +344,9 @@ func TestInvalidRefNeverReachesTheAPI(t *testing.T) {
 	if f.api.count() != 0 {
 		t.Fatal("api called for an invalid ref")
 	}
+	if n := testutil.CollectAndCount(f.metrics.calls); n != 0 {
+		t.Fatalf("%d api call outcomes counted with no call made", n)
+	}
 }
 
 func TestRedirectsAreNotFollowed(t *testing.T) {
@@ -374,6 +381,11 @@ func TestStaticRootAndUnknownPaths(t *testing.T) {
 	if w := f.get(t, "/", userTok); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/incidents" {
 		t.Fatalf("root: %d %q", w.Code, w.Header().Get("Location"))
 	}
+	for _, p := range []string{"/static/", "/static/x.css", "/static/style.css/"} {
+		if w := f.get(t, p, ""); w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), `href="style.css"`) {
+			t.Fatalf("%s: %d\n%s", p, w.Code, w.Body)
+		}
+	}
 	w = f.get(t, "/nope", userTok)
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unknown: %d", w.Code)
@@ -404,7 +416,7 @@ func TestNewClientRejectsBadSettings(t *testing.T) {
 
 func TestErrorMessageShapes(t *testing.T) {
 	for body, want := range map[string]string{
-		`{"error":"must be true or false","field":"open"}`: "open: must be true or false",
+		`{"error":"must be true or false","field":"open"}`:                                                                       "open: must be true or false",
 		`{"error":"invalid request","fields":[{"field":"before","message":"names no issue"},{"field":"state","message":"bad"}]}`: "before: names no issue; state: bad",
 		`{"error":"store failed"}`: "store failed",
 		`not json`:                 "",

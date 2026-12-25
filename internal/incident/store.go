@@ -67,7 +67,8 @@ SELECT id, 'duplicate', 'closed', $3, $4, $2, triage_at FROM closed`
 // reopenFixedSQL moves a fixed incident back to investigating and records the event in one statement.
 const reopenFixedSQL = `WITH moved AS (
     UPDATE incidents
-    SET triage_state = 'investigating', triage_reason = $2, triage_actor = $3, triage_actor_class = $4, triage_at = now(), updated_at = now()
+    SET triage_state = 'investigating', triage_reason = $2, triage_actor = $3, triage_actor_class = $4, triage_via = NULL, triage_subject = NULL,
+        triage_at = now(), updated_at = now()
     WHERE id = $1 AND triage_state = 'fixed'
     RETURNING id, triage_at
 )

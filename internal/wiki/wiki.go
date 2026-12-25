@@ -8,7 +8,6 @@ import (
 	"embed"
 	"errors"
 	"html/template"
-	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -27,7 +26,7 @@ import (
 //go:embed templates/*.html
 var templateFS embed.FS
 
-//go:embed static
+//go:embed static/style.css
 var staticFS embed.FS
 
 // SecurityHeaders go on every wiki response: no scripts, no framing, no third-party anything.
@@ -103,9 +102,10 @@ func NewHandler(o Options) (*Handler, error) {
 
 // Register mounts the pages on anything with a ServeMux-style Handle.
 func (h *Handler) Register(handle func(pattern string, handler http.Handler)) {
-	static, _ := fs.Sub(staticFS, "static")
 	handle("GET /{$}", secure(http.RedirectHandler("/incidents", http.StatusSeeOther)))
-	handle("GET /static/", secure(http.StripPrefix("/static/", http.FileServerFS(static))))
+	handle("GET /static/style.css", secure(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, staticFS, "static/style.css")
+	})))
 	handle("GET /incidents", secure(http.HandlerFunc(h.incidents)))
 	handle("GET /incidents/{ref}", secure(http.HandlerFunc(h.incident)))
 	handle("GET /issues", secure(http.HandlerFunc(h.issues)))
@@ -246,7 +246,6 @@ func (h *Handler) incident(w http.ResponseWriter, r *http.Request) {
 	}
 	ref := r.PathValue("ref")
 	if !incident.RefRE.MatchString(ref) {
-		h.o.Metrics.calls.WithLabelValues("incident", "not_found").Inc()
 		h.fail(w, http.StatusNotFound, "Not found", "There is no incident with that reference.", "", 0)
 		return
 	}
@@ -301,7 +300,7 @@ func cloneWithLimit(q url.Values) url.Values {
 	return out
 }
 
-// requireUser refuses a request with no ID token rather than reading anonymously as the delegate.
+// requireUser refuses a request with no ID token before calling autosre, which would refuse a delegate read without one.
 func (h *Handler) requireUser(w http.ResponseWriter, r *http.Request) (string, bool) {
 	tok := userToken(r)
 	if tok == "" {
@@ -343,12 +342,15 @@ func (h *Handler) apiError(w http.ResponseWriter, page string, ae *APIError) {
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		h.fail(w, http.StatusServiceUnavailable, "autosre is busy", "autosre is busy right now; this page retries by itself.", "", retry)
 	case http.StatusUnauthorized:
+		// autosre answers 401 alike for an expired or invalid user token and a wrong delegate token.
 		h.o.Metrics.calls.WithLabelValues(page, "unauthorized").Inc()
-		h.o.Log.Error("autosre api refused the wiki's delegate token", "page", page)
-		h.fail(w, http.StatusBadGateway, "Wiki misconfigured", "autosre refused the wiki's credentials.", "", 0)
+		h.o.Log.Warn("autosre api refused the user token or the wiki's delegate token", "page", page)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="autosre-wiki"`)
+		h.fail(w, http.StatusUnauthorized, "Sign-in not accepted",
+			"autosre did not accept your sign-in. Sign in again; if this keeps happening, the wiki's own credentials are wrong.", "", 0)
 	case http.StatusForbidden:
 		h.o.Metrics.calls.WithLabelValues(page, "forbidden").Inc()
-		h.fail(w, http.StatusForbidden, "Not permitted", "autosre refused this request for your account.", ae.Message, 0)
+		h.fail(w, http.StatusForbidden, "Not permitted", "autosre verified your sign-in but your account is not in the group that may use autosre.", ae.Message, 0)
 	case http.StatusNotFound:
 		h.o.Metrics.calls.WithLabelValues(page, "not_found").Inc()
 		h.fail(w, http.StatusNotFound, "Not found", "autosre has no such record.", "", 0)

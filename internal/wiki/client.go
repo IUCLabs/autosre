@@ -59,10 +59,18 @@ func NewClient(base string, token string, timeout time.Duration) (*Client, error
 		token:   token,
 		timeout: timeout,
 		http: &http.Client{
+			Transport: transport(),
 			// A redirect would carry the user token header to wherever it points.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}, nil
+}
+
+// transport ignores HTTP(S)_PROXY so the user token goes only to the API host.
+func transport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	return t
 }
 
 // ListIncidents is GET /api/v1/incidents with q as given.
