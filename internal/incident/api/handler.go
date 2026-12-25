@@ -155,6 +155,27 @@ func (h *Handler) actor(w http.ResponseWriter, r *http.Request) (auth.Actor, boo
 	return a, ok
 }
 
+// writer authenticates a triage call; a delegate needs a verified user token and acts as that person.
+func (h *Handler) writer(w http.ResponseWriter, r *http.Request) (auth.Actor, bool) {
+	a, err := h.o.Tokens.ForWrite(r)
+	switch {
+	case err == nil:
+		return a, true
+	case errors.Is(err, auth.ErrForbidden):
+		h.o.Log.Info("triage refused: user token", "err", err)
+		h.reject(w, http.StatusForbidden, OutcomeForbidden, "a verified user token in "+auth.UserTokenHeader+" from a permitted user is required", "")
+	case errors.Is(err, auth.ErrUnavailable):
+		h.o.Log.Warn("triage refused: identity provider unavailable")
+		h.o.Log.Debug("identity provider error", "err", err)
+		h.reject(w, http.StatusServiceUnavailable, OutcomeError, "identity provider unavailable", "")
+	default:
+		h.o.Log.Debug("triage unauthorized", "err", err)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="autosre"`)
+		h.reject(w, http.StatusUnauthorized, OutcomeUnauthorized, "unauthorized", "")
+	}
+	return auth.Actor{}, false
+}
+
 var listParams = []string{"state", "open", "alert_status", "stale_wont_fix", "before", "limit"}
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
@@ -251,9 +272,8 @@ func (h *Handler) reject(w http.ResponseWriter, code int, outcome, msg, field st
 }
 
 func (h *Handler) triage(w http.ResponseWriter, r *http.Request) {
-	a, ok := h.actor(w, r)
+	a, ok := h.writer(w, r)
 	if !ok {
-		h.o.Metrics.requests.WithLabelValues(OutcomeUnauthorized).Inc()
 		return
 	}
 	ref := r.PathValue("ref")
@@ -275,7 +295,7 @@ func (h *Handler) triage(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, incident.ErrNotFound):
 		h.reject(w, http.StatusNotFound, OutcomeNotFound, "not found", "")
 	case errors.Is(err, incident.ErrForbidden):
-		h.o.Log.Info("triage refused", "ref", ref, "to", req.State, "actor", a.Name, "actor_class", a.Class)
+		h.o.Log.Info("triage refused", "ref", ref, "to", req.State, "actor", a.Name, "actor_class", a.Class, "via", a.Via)
 		h.reject(w, http.StatusForbidden, OutcomeForbidden, "actor class "+string(a.Class)+" may not set "+req.State, "state")
 	case errors.Is(err, incident.ErrReasonRequired):
 		h.reject(w, http.StatusBadRequest, OutcomeInvalid, req.State+" requires a reason", "reason")
@@ -295,7 +315,7 @@ func (h *Handler) triage(w http.ResponseWriter, r *http.Request) {
 	default:
 		h.o.Metrics.requests.WithLabelValues(OutcomeChanged).Inc()
 		h.o.Metrics.transitions.WithLabelValues(req.State, string(a.Class)).Inc()
-		h.o.Log.Info("incident triaged", "ref", ref, "to", req.State, "actor", a.Name, "actor_class", a.Class,
+		h.o.Log.Info("incident triaged", "ref", ref, "to", req.State, "actor", a.Name, "actor_class", a.Class, "via", a.Via,
 			"issues_released", v.IssuesReleased, "issues_cancelled", v.IssuesCancelled)
 		writeJSON(w, http.StatusOK, TriageResponse{Incident: v, Changed: true, IssuesReleased: v.IssuesReleased, IssuesCancelled: v.IssuesCancelled})
 	}

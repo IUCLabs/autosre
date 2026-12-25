@@ -25,6 +25,7 @@ import (
 	"github.com/IUCLabs/autosre/internal/issue/api"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/issue/provider/github"
+	"github.com/IUCLabs/autosre/internal/oidc"
 	"github.com/IUCLabs/autosre/internal/server"
 	"github.com/IUCLabs/autosre/migrations"
 )
@@ -161,7 +162,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	tokens, err := auth.NewTokens(cfg.APITokens())
+	tokens, err := newTokens(cfg)
 	if err != nil {
 		return err
 	}
@@ -187,6 +188,27 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	defer wg.Wait()
 	defer stopBg()
 	return srv.Serve(ctx, ln)
+}
+
+// newTokens builds the API actors and, when oidc is configured, the verifier delegates' user tokens go through.
+func newTokens(cfg config.Config) (*auth.Tokens, error) {
+	tokens, err := auth.NewTokens(cfg.APITokens())
+	if err != nil || !cfg.OIDCEnabled() {
+		return tokens, err
+	}
+	v, err := oidc.New(oidc.Config{
+		IssuerURL:     cfg.OIDCIssuerURL,
+		Audience:      cfg.OIDCAudience,
+		GroupsClaim:   cfg.OIDCGroupsClaim,
+		UserGroup:     cfg.OIDCUserGroup,
+		ApproverGroup: cfg.OIDCApproverGroup,
+		CAFile:        cfg.OIDCCAFile,
+	})
+	if err != nil {
+		return nil, err
+	}
+	tokens.SetUserVerifier(v)
+	return tokens, nil
 }
 
 // newIncidentAPI mounts the incident list and triage endpoints when any api token is set.

@@ -26,6 +26,7 @@ const (
 	approverTok = "0123456789abcdef-ben"
 	humanTok    = "0123456789abcdef-sam"
 	llmTok      = "0123456789abcdef-llm"
+	wikiTok     = "0123456789abcdef-wiki"
 	ref         = "inc-00000000000000aa"
 )
 
@@ -105,13 +106,22 @@ type fixture struct {
 
 func newFixture(t *testing.T, state string) *fixture {
 	t.Helper()
+	return newFixtureWith(t, state, nil)
+}
+
+func newFixtureWith(t *testing.T, state string, users auth.UserVerifier) *fixture {
+	t.Helper()
 	tokens, err := auth.NewTokens(map[string]auth.Actor{
 		approverTok: {Name: "ben", Class: auth.ClassHuman, Approver: true},
 		humanTok:    {Name: "sam", Class: auth.ClassHuman},
 		llmTok:      {Name: "investigator", Class: auth.ClassLLM},
+		wikiTok:     {Name: "wiki", Class: auth.ClassDelegate},
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if users != nil {
+		tokens.SetUserVerifier(users)
 	}
 	f := &fixture{
 		store:   &memStore{byRef: map[string]*incident.View{ref: {Ref: ref, AlertStatus: "firing", TriageState: state, TriageActor: "autosre", TriageActorClass: "system"}}},
@@ -140,6 +150,11 @@ type reply struct {
 
 func (f *fixture) do(t *testing.T, method, path, token string, body any) reply {
 	t.Helper()
+	return f.doAs(t, method, path, token, "", body)
+}
+
+func (f *fixture) doAs(t *testing.T, method, path, token, userTok string, body any) reply {
+	t.Helper()
 	var rd io.Reader
 	switch b := body.(type) {
 	case nil:
@@ -159,6 +174,9 @@ func (f *fixture) do(t *testing.T, method, path, token string, body any) reply {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	if userTok != "" {
+		req.Header.Set(auth.UserTokenHeader, userTok)
+	}
 	resp, err := f.srv.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +188,12 @@ func (f *fixture) do(t *testing.T, method, path, token string, body any) reply {
 
 func (f *fixture) triage(t *testing.T, token string, req TriageRequest) (reply, TriageResponse) {
 	t.Helper()
-	r := f.do(t, http.MethodPost, "/api/v1/incidents/"+ref+"/triage", token, req)
+	return f.triageAs(t, token, "", req)
+}
+
+func (f *fixture) triageAs(t *testing.T, token, userTok string, req TriageRequest) (reply, TriageResponse) {
+	t.Helper()
+	r := f.doAs(t, http.MethodPost, "/api/v1/incidents/"+ref+"/triage", token, userTok, req)
 	var tr TriageResponse
 	if r.code == http.StatusOK {
 		if err := json.Unmarshal(r.body, &tr); err != nil {

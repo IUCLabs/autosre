@@ -3,8 +3,10 @@
 package auth
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -18,7 +20,24 @@ const (
 	ClassSystem Class = "system"
 	ClassLLM    Class = "llm"
 	ClassHuman  Class = "human"
+	// ClassDelegate is a service acting for people, such as the wiki: alone it may only read.
+	ClassDelegate Class = "delegate"
 )
+
+// UserTokenHeader carries the person's OIDC ID token on a delegate's request.
+const UserTokenHeader = "X-Autosre-User-Token"
+
+// Authentication failures; handlers map them to 401, 403 and 503.
+var (
+	ErrUnauthorized = errors.New("unauthorized")
+	ErrForbidden    = errors.New("forbidden")
+	ErrUnavailable  = errors.New("identity provider unavailable")
+)
+
+// UserVerifier turns a verified user token into a human actor; its errors wrap ErrForbidden or ErrUnavailable, anything else is an invalid token.
+type UserVerifier interface {
+	Verify(ctx context.Context, rawIDToken string) (Actor, error)
+}
 
 // Actor is an authenticated caller.
 type Actor struct {
@@ -26,6 +45,8 @@ type Actor struct {
 	Class Class
 	// Approver may set will_fix and wont_fix; only a human may hold it.
 	Approver bool
+	// Via names the delegate a human acted through; empty for direct callers.
+	Via string
 }
 
 // System is autosre acting on its own, as in the incident processor.
@@ -40,10 +61,10 @@ var NameRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 // ParseClass accepts the classes an API token may carry; system is autosre's alone.
 func ParseClass(s string) (Class, error) {
 	switch c := Class(s); c {
-	case ClassLLM, ClassHuman:
+	case ClassLLM, ClassHuman, ClassDelegate:
 		return c, nil
 	}
-	return "", fmt.Errorf("actor class must be human or llm, got %q", s)
+	return "", fmt.Errorf("actor class must be human, llm or delegate, got %q", s)
 }
 
 // Validate checks an API actor's name, class and approver flag.
@@ -56,6 +77,9 @@ func (a Actor) Validate() error {
 	}
 	if _, err := ParseClass(string(a.Class)); err != nil {
 		return err
+	}
+	if a.Via != "" {
+		return fmt.Errorf("actor %s: a configured actor has no via", a.Name)
 	}
 	if a.Approver && a.Class != ClassHuman {
 		return fmt.Errorf("actor %s: only a human may be an approver", a.Name)
@@ -71,6 +95,7 @@ type entry struct {
 // Tokens authenticates bearer tokens against a fixed set of actors.
 type Tokens struct {
 	entries []entry
+	users   UserVerifier
 }
 
 // NewTokens builds the set from token to actor; every token must be long enough and every actor valid.
@@ -117,11 +142,53 @@ func (t *Tokens) Lookup(token string) (Actor, bool) {
 	return found, ok == 1
 }
 
-// FromRequest authenticates the request's bearer token.
+// SetUserVerifier lets delegates write on behalf of a verified user; call it before serving.
+func (t *Tokens) SetUserVerifier(v UserVerifier) { t.users = v }
+
+// HasDelegate reports whether any token belongs to a delegate.
+func (t *Tokens) HasDelegate() bool {
+	if t == nil {
+		return false
+	}
+	for _, e := range t.entries {
+		if e.actor.Class == ClassDelegate {
+			return true
+		}
+	}
+	return false
+}
+
+// FromRequest authenticates the request's bearer token for a read; a delegate reads as itself and the user token is not consulted.
 func (t *Tokens) FromRequest(r *http.Request) (Actor, bool) {
 	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok {
 		return Actor{}, false
 	}
 	return t.Lookup(strings.TrimSpace(got))
+}
+
+// ForWrite authenticates a state-changing request: a delegate must carry a user token, which becomes the actor; other callers' user token headers are ignored.
+func (t *Tokens) ForWrite(r *http.Request) (Actor, error) {
+	a, ok := t.FromRequest(r)
+	if !ok {
+		return Actor{}, ErrUnauthorized
+	}
+	if a.Class != ClassDelegate {
+		return a, nil
+	}
+	raw := strings.TrimSpace(r.Header.Get(UserTokenHeader))
+	if raw == "" || t.users == nil {
+		return Actor{}, fmt.Errorf("%w: delegate %s needs a user token to write", ErrForbidden, a.Name)
+	}
+	u, err := t.users.Verify(r.Context(), raw)
+	switch {
+	case errors.Is(err, ErrForbidden), errors.Is(err, ErrUnavailable):
+		return Actor{}, err
+	case err != nil:
+		return Actor{}, fmt.Errorf("%w: %w", ErrUnauthorized, err)
+	case u.Class != ClassHuman:
+		return Actor{}, fmt.Errorf("%w: user token did not yield a human", ErrForbidden)
+	}
+	u.Via = a.Name
+	return u, nil
 }
