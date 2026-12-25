@@ -358,7 +358,7 @@ func TestTriageStoreList(t *testing.T) {
 			t.Fatalf("view %d links = %+v\nwant %+v", i, v.Links, wantLinks[i])
 		}
 	}
-	want := []any{[]string{TriageWontFix}, true, StateOpen, true, now.Add(-WontFixReview), WontFixReview.Seconds(), int64(7), 50}
+	want := []any{[]string{TriageWontFix}, true, StateOpen, true, now.Add(-WontFixReview), WontFixReview.Seconds(), int64(7), 50, nil, nil}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("args = %v\nwant %v", args, want)
 	}
@@ -367,7 +367,7 @@ func TestTriageStoreList(t *testing.T) {
 	if _, err := NewTriageStore(db).List(context.Background(), Filter{Limit: 10, Now: now}); err != nil {
 		t.Fatal(err)
 	}
-	if args[0] != nil || args[1] != nil || args[2] != nil || args[3] != false || args[6] != nil {
+	if args[0] != nil || args[1] != nil || args[2] != nil || args[3] != false || args[6] != nil || args[8] != nil || args[9] != nil {
 		t.Fatalf("empty filter args = %v", args)
 	}
 

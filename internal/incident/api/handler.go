@@ -1,6 +1,6 @@
 // Package api serves incidents and their triage over HTTP: a list with
-// filters, and a triage endpoint whose transitions are checked against the
-// caller's actor class and audited.
+// filters and search, a detail read, and a triage endpoint whose transitions
+// are checked against the caller's actor class and audited.
 package api
 
 import (
@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,12 +25,21 @@ import (
 
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/incident"
+	"github.com/IUCLabs/autosre/internal/issue"
+	"github.com/IUCLabs/autosre/internal/issue/provider"
 )
 
 // Paths the handler serves.
 const (
 	ListPath   = "/api/v1/incidents"
+	DetailPath = "/api/v1/incidents/{ref}"
 	TriagePath = "/api/v1/incidents/{ref}/triage"
+)
+
+// Rule annotations a detail read turns into a suggested issue target and public summary.
+const (
+	IssueRepoAnnotation     = "sre_issue_repo"
+	PublicSummaryAnnotation = "sre_public_summary"
 )
 
 // Limits on requests.
@@ -37,8 +47,17 @@ const (
 	MaxReason    = 2000
 	DefaultLimit = 100
 	MaxLimit     = 500
+	// MaxQuery bounds the q search text, in characters.
+	MaxQuery = 200
+	// MaxLabelFilters bounds the label search terms.
+	MaxLabelFilters = 10
+	MaxLabelValue   = 1024
+	// DetailIssues bounds the issues a detail read lists; page the rest through the issue list's incident filter.
+	DetailIssues = 100
 	maxBody      = 16 << 10
 )
+
+var labelNameRE = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
 // Triage request outcomes, also the values of the requests metric's outcome label.
 const (
@@ -82,13 +101,22 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 // Store is the incident persistence the handler needs.
 type Store interface {
 	List(ctx context.Context, f incident.Filter) ([]incident.View, error)
+	Get(ctx context.Context, ref string) (incident.Detail, error)
 	Triage(ctx context.Context, t incident.Transition) (incident.View, bool, error)
+}
+
+// Issues lists the issues a detail read shows.
+type Issues interface {
+	List(ctx context.Context, f issue.ListFilter) ([]issue.Summary, error)
 }
 
 // Options configures a Handler.
 type Options struct {
-	Tokens  *auth.Tokens
-	Store   Store
+	Tokens *auth.Tokens
+	Store  Store
+	Issues Issues
+	// Targets, when set, says whether a suggested target is in the issue allowlist; nil when no provider is configured.
+	Targets *issue.Targets
 	Metrics *Metrics
 	Log     *slog.Logger
 	Now     func() time.Time
@@ -102,8 +130,8 @@ func NewHandler(o Options) (*Handler, error) {
 	if o.Tokens.Len() == 0 {
 		return nil, errors.New("incident api has no tokens")
 	}
-	if o.Store == nil || o.Metrics == nil {
-		return nil, errors.New("incident api needs a store and metrics")
+	if o.Store == nil || o.Issues == nil || o.Metrics == nil {
+		return nil, errors.New("incident api needs a store, issues and metrics")
 	}
 	if o.Log == nil {
 		o.Log = slog.Default()
@@ -117,6 +145,7 @@ func NewHandler(o Options) (*Handler, error) {
 // Register mounts the endpoints on anything with a ServeMux-style Handle.
 func (h *Handler) Register(handle func(pattern string, handler http.Handler)) {
 	handle("GET "+ListPath, http.HandlerFunc(h.list))
+	handle("GET "+DetailPath, http.HandlerFunc(h.detail))
 	handle("POST "+TriagePath, http.HandlerFunc(h.triage))
 }
 
@@ -129,6 +158,27 @@ type errorBody struct {
 type ListResponse struct {
 	Incidents []incident.View `json:"incidents"`
 	Next      string          `json:"next,omitempty"`
+}
+
+// DetailResponse is the body of GET /api/v1/incidents/{ref}: the incident, its timeline oldest first, its issues newest
+// first and what its rule suggests for an issue.
+type DetailResponse struct {
+	Incident        incident.View            `json:"incident"`
+	Events          []incident.TimelineEvent `json:"events"`
+	EventsTruncated bool                     `json:"events_truncated"`
+	Issues          []issue.Summary          `json:"issues"`
+	IssuesTruncated bool                     `json:"issues_truncated"`
+	Suggested       Suggestion               `json:"suggested"`
+}
+
+// Suggestion pre-fills an issue from the firing rule's annotations; the issue API still checks everything when it is submitted.
+type Suggestion struct {
+	// Target is sre_issue_repo in canonical provider:path form, in the allowlist's spelling when listed; empty when it does not parse.
+	Target string `json:"target,omitempty"`
+	// TargetAllowed is whether the issue API would accept Target.
+	TargetAllowed bool `json:"target_allowed"`
+	// Summary is sre_public_summary as the rule wrote it.
+	Summary string `json:"summary,omitempty"`
 }
 
 // TriageRequest is the body of POST /api/v1/incidents/{ref}/triage.
@@ -157,7 +207,10 @@ func (h *Handler) actor(w http.ResponseWriter, r *http.Request) (auth.Actor, boo
 	return a, ok
 }
 
-var listParams = []string{"state", "open", "alert_status", "stale_wont_fix", "before", "limit"}
+var listParams = []string{"state", "open", "alert_status", "stale_wont_fix", "q", "label", "before", "limit"}
+
+// repeatable are the list parameters that may be given more than once.
+var repeatable = []string{"state", "label"}
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 	if _, ok := h.actor(w, r); !ok {
@@ -199,7 +252,7 @@ func parseFilter(q url.Values) (incident.Filter, string, string) {
 		if !slices.Contains(listParams, k) {
 			return f, k, "is not a known parameter"
 		}
-		if k != "state" && len(vs) > 1 {
+		if !slices.Contains(repeatable, k) && len(vs) > 1 {
 			return f, k, "may be given once"
 		}
 	}
@@ -231,6 +284,16 @@ func parseFilter(q url.Values) (incident.Filter, string, string) {
 		}
 		f.StaleWontFix = b
 	}
+	if v, ok := q["q"]; ok {
+		s := strings.TrimSpace(v[0])
+		if s == "" || utf8.RuneCountInString(s) > MaxQuery || strings.ContainsAny(s, "\n\t") || !cleanText(s) {
+			return f, "q", "must be 1 to " + strconv.Itoa(MaxQuery) + " characters on one line"
+		}
+		f.Query = s
+	}
+	if field, msg := parseLabels(q["label"], &f); field != "" {
+		return f, field, msg
+	}
 	if v := q.Get("before"); v != "" {
 		if !incident.RefRE.MatchString(v) {
 			return f, "before", "must be an incident ref"
@@ -245,6 +308,85 @@ func parseFilter(q url.Values) (incident.Filter, string, string) {
 		f.Limit = n
 	}
 	return f, "", ""
+}
+
+// parseLabels reads label=name=value search terms; every term must match exactly.
+func parseLabels(vs []string, f *incident.Filter) (string, string) {
+	if len(vs) == 0 {
+		return "", ""
+	}
+	if len(vs) > MaxLabelFilters {
+		return "label", "may be given at most " + strconv.Itoa(MaxLabelFilters) + " times"
+	}
+	f.Labels = map[string]string{}
+	for _, v := range vs {
+		name, value, ok := strings.Cut(v, "=")
+		switch {
+		case !ok || !labelNameRE.MatchString(name):
+			return "label", "must be name=value with a label name"
+		case utf8.RuneCountInString(value) > MaxLabelValue || !cleanText(value):
+			return "label", "value must be at most " + strconv.Itoa(MaxLabelValue) + " characters with no control characters"
+		}
+		if _, dup := f.Labels[name]; dup {
+			return "label", "names " + name + " more than once"
+		}
+		f.Labels[name] = value
+	}
+	return "", ""
+}
+
+func (h *Handler) detail(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.actor(w, r); !ok {
+		return
+	}
+	ref := r.PathValue("ref")
+	if !incident.RefRE.MatchString(ref) {
+		writeJSON(w, http.StatusNotFound, errorBody{Error: "not found"})
+		return
+	}
+	d, err := h.o.Store.Get(r.Context(), ref)
+	if errors.Is(err, incident.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, errorBody{Error: "not found"})
+		return
+	}
+	if err != nil {
+		h.o.Log.Warn("incident read failed")
+		h.o.Log.Debug("incident read error", "err", err)
+		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "store failed"})
+		return
+	}
+	issues, err := h.o.Issues.List(r.Context(), issue.ListFilter{IncidentRef: ref, Limit: DetailIssues + 1})
+	if err != nil {
+		h.o.Log.Warn("incident issues read failed")
+		h.o.Log.Debug("incident issues read error", "err", err)
+		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "store failed"})
+		return
+	}
+	resp := DetailResponse{Incident: d.View, Events: d.Events, EventsTruncated: d.EventsTruncated, Issues: issues, Suggested: h.suggest(d.Annotations)}
+	if len(issues) > DetailIssues {
+		resp.Issues, resp.IssuesTruncated = issues[:DetailIssues], true
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// suggest reads the rule's issue annotations; a target outside the allowlist is still shown, marked not allowed.
+func (h *Handler) suggest(annotations map[string]string) Suggestion {
+	s := Suggestion{Summary: strings.TrimSpace(annotations[PublicSummaryAnnotation])}
+	raw := strings.TrimSpace(annotations[IssueRepoAnnotation])
+	if raw == "" {
+		return s
+	}
+	t, err := provider.ParseTarget(raw)
+	if err != nil {
+		return s
+	}
+	s.Target = t.String()
+	if h.o.Targets != nil {
+		if c, _, err := h.o.Targets.Resolve(t); err == nil {
+			s.Target, s.TargetAllowed = c.String(), true
+		}
+	}
+	return s
 }
 
 func (h *Handler) reject(w http.ResponseWriter, code int, outcome, msg, field string) {

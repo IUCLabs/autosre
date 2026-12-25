@@ -166,11 +166,17 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := newIncidentAPI(tokens, pool, srv, log); err != nil {
-		return err
-	}
 	writer, reg, err := newIssues(cfg, tokens, pool, srv, log)
 	if err != nil {
+		return err
+	}
+	var targets *issue.Targets
+	if reg != nil {
+		if targets, err = issue.NewTargets(reg, cfg.AllowedTargets(), cfg.PrivateTargets()); err != nil {
+			return err
+		}
+	}
+	if err := newIncidentAPI(tokens, pool, targets, srv, log); err != nil {
 		return err
 	}
 	if writer == nil {
@@ -203,8 +209,8 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	return srv.Serve(ctx, ln)
 }
 
-// newIncidentAPI mounts the incident list and triage endpoints when any api token is set.
-func newIncidentAPI(tokens *auth.Tokens, db incident.Beginner, srv *server.Server, log *slog.Logger) error {
+// newIncidentAPI mounts the incident list, detail and triage endpoints when any api token is set; targets is nil with no provider.
+func newIncidentAPI(tokens *auth.Tokens, db incident.Beginner, targets *issue.Targets, srv *server.Server, log *slog.Logger) error {
 	if tokens.Len() == 0 {
 		log.Warn("incident api disabled: no api tokens are set")
 		return nil
@@ -212,6 +218,8 @@ func newIncidentAPI(tokens *auth.Tokens, db incident.Beginner, srv *server.Serve
 	h, err := incidentapi.NewHandler(incidentapi.Options{
 		Tokens:  tokens,
 		Store:   incident.NewTriageStore(db),
+		Issues:  issue.NewPGStore(db),
+		Targets: targets,
 		Metrics: incidentapi.NewMetrics(srv.Registry()),
 		Log:     log,
 	})

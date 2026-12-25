@@ -96,12 +96,22 @@ func tokensFor(t *testing.T, cfg config.Config) *auth.Tokens {
 func TestNewIncidentAPI(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	get := func(srv *server.Server) int {
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/incidents", nil))
-		return rec.Code
+		codes := map[int]bool{}
+		for _, p := range []string{"/api/v1/incidents", "/api/v1/incidents/inc-00000000000000aa"} {
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+			codes[rec.Code] = true
+		}
+		if len(codes) != 1 {
+			t.Fatalf("list and detail mounted differently: %v", codes)
+		}
+		for c := range codes {
+			return c
+		}
+		return 0
 	}
 	srv := server.New(server.Options{Log: log})
-	if err := newIncidentAPI(tokensFor(t, config.Default()), &pgfake.DB{}, srv, log); err != nil {
+	if err := newIncidentAPI(tokensFor(t, config.Default()), &pgfake.DB{}, nil, srv, log); err != nil {
 		t.Fatal(err)
 	}
 	if code := get(srv); code != http.StatusNotFound {
@@ -111,7 +121,7 @@ func TestNewIncidentAPI(t *testing.T) {
 	cfg.APIActors = []config.APIActor{{Name: "ben", Class: "human", Approver: true}}
 	cfg.APIActorTokens = map[string]string{"ben": "0123456789abcdef-ben"}
 	srv = server.New(server.Options{Log: log})
-	if err := newIncidentAPI(tokensFor(t, cfg), &pgfake.DB{}, srv, log); err != nil {
+	if err := newIncidentAPI(tokensFor(t, cfg), &pgfake.DB{}, nil, srv, log); err != nil {
 		t.Fatal(err)
 	}
 	if code := get(srv); code != http.StatusUnauthorized {

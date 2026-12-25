@@ -104,6 +104,10 @@ type Filter struct {
 	AlertStatus string
 	// StaleWontFix selects wont_fix incidents set at least WontFixReview ago whose alert is firing or fired after that.
 	StaleWontFix bool
+	// Query matches, case-insensitively, the ref, the triage reason, or part of any label or annotation value.
+	Query string
+	// Labels must all be present with exactly these values.
+	Labels map[string]string
 	// Before is the ref of the last incident on the previous page.
 	Before string
 	Limit  int
@@ -136,6 +140,10 @@ WHERE ($1::text[] IS NULL OR triage_state = ANY ($1))
   AND (NOT $4::boolean OR (triage_state = 'wont_fix' AND triage_at <= $5
        AND (state = 'open' OR episode_starts_at >= triage_at + make_interval(secs => $6))))
   AND ($7::bigint IS NULL OR id < $7)
+  AND ($9::text IS NULL OR ref = lower($9) OR strpos(lower(coalesce(triage_reason, '')), lower($9)) > 0
+       OR EXISTS (SELECT 1 FROM jsonb_each_text(labels) l WHERE strpos(lower(l.value), lower($9)) > 0)
+       OR EXISTS (SELECT 1 FROM jsonb_each_text(annotations) a WHERE strpos(lower(a.value), lower($9)) > 0))
+  AND ($10::jsonb IS NULL OR labels @> $10)
 ORDER BY id DESC
 LIMIT $8`
 
@@ -273,6 +281,10 @@ func (s *TriageStore) List(ctx context.Context, f Filter) ([]View, error) {
 	case statusResolved:
 		alert = StateResolved
 	}
+	var labels any
+	if len(f.Labels) > 0 {
+		labels = f.Labels
+	}
 	out := []View{}
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var before any
@@ -288,7 +300,7 @@ func (s *TriageStore) List(ctx context.Context, f Filter) ([]View, error) {
 			before = id
 		}
 		rows, err := tx.Query(ctx, listSQL, states, open, alert, f.StaleWontFix, f.Now.Add(-WontFixReview).UTC(),
-			WontFixReview.Seconds(), before, f.Limit)
+			WontFixReview.Seconds(), before, f.Limit, nullString(f.Query), labels)
 		if err != nil {
 			return err
 		}

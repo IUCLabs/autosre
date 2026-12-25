@@ -11,6 +11,10 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -28,6 +32,12 @@ const (
 )
 
 const readTimeout = 30 * time.Second
+
+// List limits.
+const (
+	DefaultLimit = 100
+	MaxLimit     = 500
+)
 
 // Request outcomes, also the values of the requests metric's outcome label.
 const (
@@ -110,6 +120,7 @@ func NewRef() (string, error) {
 func (h *Handler) Register(handle func(pattern string, handler http.Handler)) {
 	handle("POST "+CreatePath, http.HandlerFunc(h.create))
 	handle("GET "+StatusPath, http.HandlerFunc(h.status))
+	handle("GET "+CreatePath, http.HandlerFunc(h.list))
 }
 
 type errorBody struct {
@@ -281,6 +292,103 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusOK, st)
 	}
+}
+
+// ListResponse is the body of GET /api/v1/issues; Next is the before value for the following page.
+type ListResponse struct {
+	Issues []issue.Summary `json:"issues"`
+	Next   string          `json:"next,omitempty"`
+}
+
+type paramError struct {
+	Error string `json:"error"`
+	Field string `json:"field"`
+}
+
+func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
+	if !h.authorized(w, r) {
+		return
+	}
+	f, field, msg := parseList(r.URL.Query())
+	if field != "" {
+		writeJSON(w, http.StatusBadRequest, paramError{Error: msg, Field: field})
+		return
+	}
+	out, err := h.o.Store.List(r.Context(), f)
+	if errors.Is(err, issue.ErrUnknownCursor) {
+		writeJSON(w, http.StatusBadRequest, paramError{Error: "names no issue", Field: "before"})
+		return
+	}
+	if err != nil {
+		h.o.Log.Warn("issue list failed")
+		h.o.Log.Debug("issue list error", "err", err)
+		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "store failed"})
+		return
+	}
+	resp := ListResponse{Issues: out}
+	if len(out) == f.Limit {
+		resp.Next = out[len(out)-1].Ref
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+var (
+	listParams = []string{"state", "incident", "provider", "closed", "before", "limit"}
+	providerRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
+)
+
+// parseList rejects unknown and repeated parameters so a typo cannot silently widen the list.
+func parseList(q url.Values) (issue.ListFilter, string, string) {
+	f := issue.ListFilter{Limit: DefaultLimit}
+	for k, vs := range q {
+		if !slices.Contains(listParams, k) {
+			return f, k, "is not a known parameter"
+		}
+		if k != "state" && len(vs) > 1 {
+			return f, k, "may be given once"
+		}
+	}
+	for _, v := range q["state"] {
+		for s := range strings.SplitSeq(v, ",") {
+			if s = strings.TrimSpace(s); !issue.ValidState(s) {
+				return f, "state", "must be one of " + strings.Join(issue.States, ", ")
+			}
+			f.States = append(f.States, s)
+		}
+	}
+	if v := q.Get("incident"); v != "" {
+		if !issue.IncidentRefRE.MatchString(v) {
+			return f, "incident", "must be an incident ref"
+		}
+		f.IncidentRef = v
+	}
+	if v := q.Get("provider"); v != "" {
+		if !providerRE.MatchString(v) {
+			return f, "provider", "must be a provider name"
+		}
+		f.Provider = v
+	}
+	if v := q.Get("closed"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return f, "closed", "must be true or false"
+		}
+		f.Closed = &b
+	}
+	if v := q.Get("before"); v != "" {
+		if !issue.RefRE.MatchString(v) {
+			return f, "before", "must be an issue ref"
+		}
+		f.Before = v
+	}
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > MaxLimit {
+			return f, "limit", "must be 1 to " + strconv.Itoa(MaxLimit)
+		}
+		f.Limit = n
+	}
+	return f, "", ""
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

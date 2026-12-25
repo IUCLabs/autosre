@@ -20,7 +20,9 @@ AUTOSRE_DATABASE_URL=postgres://autosre:...@localhost:5432/autosre?sslmode=disab
 | `POST /api/v1/alertmanager` | Alertmanager webhook intake (payload version 4); only mounted when `AUTOSRE_WEBHOOK_TOKEN` is set. |
 | `POST /api/v1/issues` | Queue an issue ([Issue API](#issue-api)); only mounted when a provider is configured and an [API token](#api-actors) is set. |
 | `GET /api/v1/issues/{ref}` | Read an issue's state back. |
-| `GET /api/v1/incidents` | List incidents ([Triage API](#triage-api)); mounted when an API token is set. |
+| `GET /api/v1/issues` | List issues ([Issue list](#issue-list)). |
+| `GET /api/v1/incidents` | List and search incidents ([Triage API](#triage-api)); mounted when an API token is set. |
+| `GET /api/v1/incidents/{ref}` | One incident with its timeline, links, issues and suggested issue target ([Incident detail](#incident-detail)). |
 | `POST /api/v1/incidents/{ref}/triage` | Move an incident to a triage state. |
 
 On SIGTERM the server fails readiness but keeps serving for `shutdown_delay`, so probes see the 503 and the Service drops the pod before the listener closes; it then drains in-flight requests for up to `shutdown_timeout`. A second SIGTERM or SIGINT exits immediately. Set the pod's `terminationGracePeriodSeconds` above `shutdown_delay` + `shutdown_timeout`.
@@ -188,10 +190,42 @@ Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_acto
 | `open` | `true`: not `closed`; `false`: `closed` |
 | `alert_status` | `firing` or `resolved` |
 | `stale_wont_fix` | `true`: `wont_fix` incidents set at least 30 days ago whose alert is firing now or fired again after those 30 days, for review |
+| `q` | search text, 1 to 200 characters on one line: matches the incident ref exactly, or appears (case-insensitive, literally; `%` and `_` are not wildcards) in the triage reason or any label or annotation value; keys are not searched |
+| `label` | `name=value`, repeated up to 10 times; every one must be a label with exactly that value |
 | `limit` | 1 to 500, default 100 |
 | `before` | the `next` value of the previous page (an `inc-` ref; one that names no incident is a 400) |
 
-The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields, `created_at` and `links`.
+The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields, `created_at` and `links`. Filters combine with AND, and a search pages like any other list. `q` has no index behind it, so a rare term walks the table back from `before` until the page fills.
+
+### Incident detail
+
+`GET /api/v1/incidents/{ref}` takes any API token, as the list does; it takes no locks and writes nothing (one `REPEATABLE READ, READ ONLY` transaction for the incident, links and timeline, then the issue read).
+
+```json
+{
+  "incident": {"ref": "inc-3f6c...", "alert_status": "firing", "labels": {...}, "annotations": {...}, "triage_state": "investigating", "links": [...], ...},
+  "events": [
+    {"to_state": "new", "actor": "autosre", "actor_class": "system", "created_at": "..."},
+    {"from_state": "new", "to_state": "investigating", "actor": "sam", "actor_class": "human", "reason": "...", "created_at": "..."}
+  ],
+  "events_truncated": false,
+  "issues": [{"ref": "iss-91c2...", "state": "held", "title": "bug: ...", "target": "github:IUCLabs/argocd-apps", ...}],
+  "issues_truncated": false,
+  "suggested": {"target": "github:IUCLabs/argocd-apps", "target_allowed": true, "summary": "Pods restart in a loop"}
+}
+```
+
+- `incident` is the same object the list returns.
+- `events` is the `incident_events` timeline oldest first; the creation event has no `from_state`. Past 1000 events only the newest 1000 are returned and `events_truncated` is `true`.
+- `issues` are the incident's issues newest first, as in the [issue list](#issue-list), at most 100; past that `issues_truncated` is `true` and `GET /api/v1/issues?incident=<ref>` pages the rest.
+- `suggested` comes from the firing rule's annotations: `target` is `sre_issue_repo` in `provider:path` form (a bare `owner/repo` means `github`), spelt as in `issue_allowed_repos` when listed there; `target_allowed` says whether the issue API would accept it (`false` when no provider is configured, the target is not allowlisted, or the annotation does not parse, in which case `target` is absent). `summary` is `sre_public_summary`, trimmed. Both only pre-fill: a submitted issue is checked and scrubbed like any other.
+
+| Response | When |
+| --- | --- |
+| `200` | the body above |
+| `401` | missing or unknown token |
+| `404` | not an `inc-` ref, or no such incident |
+| `503` | the store failed |
 
 ### Incident links
 
@@ -257,6 +291,21 @@ No field may hold control or invisible format characters, an HTML comment (`<!--
 | `503` | database unavailable |
 
 `GET /api/v1/issues/{ref}` returns `{"ref", "state", "target", "provider", "repo", "external_id", "number"}`: `state` is `held`, `pending`, `created`, `failed` or `cancelled`, and `external_id` is the provider's id (for GitHub the issue number, also in `number`). The body is never returned.
+
+### Issue list
+
+`GET /api/v1/issues` takes any API token and lists issues newest first; it is mounted with the rest of the issue API, so only when a provider is configured. Query parameters, all optional; unknown or repeated ones (other than `state`) are a 400:
+
+| Parameter | Meaning |
+| --- | --- |
+| `state` | `held`, `pending`, `created`, `failed`, `cancelled`, `skipped`; comma-separated or repeated |
+| `incident` | an `inc-` ref: that incident's issues |
+| `provider` | a provider name, such as `github` |
+| `closed` | `true`: the issue poller recorded the issue closed; `false`: it did not |
+| `limit` | 1 to 500, default 100 |
+| `before` | the `next` value of the previous page (an `iss-` ref; one that names no issue is a 400) |
+
+The response is `{"issues": [...], "next": "<ref>"}`; `next` is present when the page is full. Each issue shows `ref`, `state`, `target`, `provider`, `repo`, `external_id`, `number`, the rendered `title`, `incident_ref`, `attempts`, `last_error_stage`, `closed_at`, `close_reason`, `created_at` and `updated_at`; never the body. Only issues filed through the API are listed; rows left from the removed alert path have no request to show.
 
 ```sh
 curl -sS -X POST https://autosre.example/api/v1/issues \
