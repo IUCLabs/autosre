@@ -88,10 +88,11 @@ func TestIntegrationIssuePoller(t *testing.T) {
 		if again, err := issues.ClaimPoll(ctx, 100, time.Hour, []string{"github"}); err != nil || len(again) != 0 {
 			t.Fatalf("issues polled within the min age were claimed: %v %v", again, err)
 		}
-		if ok, err := issues.RecordClosed(ctx, ids[0], time.Now(), "completed"); !ok || err != nil {
+		closedAt := time.Now()
+		if ok, err := issues.RecordClosed(ctx, ids[0], closedAt, "completed"); !ok || err != nil {
 			t.Fatalf("record closed: %v %v", ok, err)
 		}
-		if ok, err := issues.RecordClosed(ctx, ids[0], time.Now(), "completed"); ok || err != nil {
+		if ok, err := issues.RecordClosed(ctx, ids[0], closedAt, "completed"); ok || err != nil {
 			t.Fatalf("second record of the same close: %v %v", ok, err)
 		}
 		if refs, err := s.ReadyToFix(ctx, 10); err != nil || len(refs) != 0 {
@@ -296,7 +297,7 @@ func TestIntegrationIssuePoller(t *testing.T) {
 		const ref = "inc-0000000000000f07"
 		id := accept(t, db, "fp-poll-reclose", ref, 1)
 		ids := writeIssues(t, db, id)
-		first := time.Now().Add(-time.Minute).UTC().Truncate(time.Microsecond)
+		first := scalar[time.Time](t, db, `SELECT now()`).UTC().Truncate(time.Microsecond)
 		if _, err := issues.RecordClosed(ctx, ids[0], first, "completed"); err != nil {
 			t.Fatal(err)
 		}

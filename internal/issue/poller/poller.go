@@ -201,9 +201,9 @@ func (p *Poller) pollOne(ctx context.Context, st *Stats, r provider.StatusReader
 }
 
 // reclosed reports a close later than the recorded one: the issue was reopened and closed again between polls. A
-// deleted issue reports the read time as its close, so a recorded deletion is never moved forward.
+// deleted issue reports the read time as its close, so a deletion never moves a recorded close forward.
 func reclosed(t issue.Tracked, s provider.Status) bool {
-	return s.ClosedAt.After(t.ClosedAt) && (s.Reason != provider.ReasonDeleted || t.Reason != provider.ReasonDeleted)
+	return s.Reason != provider.ReasonDeleted && s.ClosedAt.After(t.ClosedAt)
 }
 
 // sweep moves every listed incident under its own locks; one that changed state since the listing is skipped quietly.
