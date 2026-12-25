@@ -15,6 +15,9 @@ import (
 	"syscall"
 
 	"github.com/IUCLabs/golib/pg"
+	"github.com/prometheus/client_golang/prometheus"
+	"k8s.io/client-go/rest"
+	"k8s.io/klog/v2"
 
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/config"
@@ -25,6 +28,7 @@ import (
 	"github.com/IUCLabs/autosre/internal/issue/api"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/issue/provider/github"
+	"github.com/IUCLabs/autosre/internal/leader"
 	"github.com/IUCLabs/autosre/internal/server"
 	"github.com/IUCLabs/autosre/migrations"
 )
@@ -176,17 +180,45 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 		log.Warn("issue writer and api disabled: no issue provider is configured (github_app_id is not set)")
 	}
 
-	// Leader election (phase 2.11) will gate the poller and writer; until then every replica runs both. The processor and writer are replica-safe as is.
+	elector, err := newElector(cfg, srv.Registry(), log, rest.InClusterConfig)
+	if err != nil {
+		return err
+	}
+	// Only the leader polls and writes; intake, the processor and the APIs run on every replica.
+	elector.Add("alertmanager-poller", poller.Run)
+	if writer != nil {
+		elector.Add("issue-writer", writer.Run)
+	}
 	bgCtx, stopBg := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	wg.Go(func() { poller.Run(bgCtx) })
+	wg.Go(func() { elector.Run(bgCtx) })
 	wg.Go(func() { processor.Run(bgCtx) })
-	if writer != nil {
-		wg.Go(func() { writer.Run(bgCtx) })
-	}
 	defer wg.Wait()
 	defer stopBg()
 	return srv.Serve(ctx, ln)
+}
+
+// newElector builds the Lease elector, or a pass-through one when election is off or auto mode runs outside a cluster.
+func newElector(cfg config.Config, reg prometheus.Registerer, log *slog.Logger, inCluster func() (*rest.Config, error)) (*leader.Elector, error) {
+	opts := leader.Options{Metrics: leader.NewMetrics(reg), Log: log}
+	client, err := leader.Client(cfg.LeaderElection, inCluster)
+	if err != nil {
+		return nil, err
+	}
+	if client == nil {
+		log.Info("leader election off; this replica runs the leader-only tasks", "mode", cfg.LeaderElection)
+		return leader.New(opts)
+	}
+	klog.SetSlogLogger(log.With("component", "client-go"))
+	if opts.Namespace, err = leader.Namespace(cfg.LeaderElectionNamespace, os.ReadFile); err != nil {
+		return nil, err
+	}
+	if opts.Identity, err = leader.Identity(cfg.PodName, os.Hostname); err != nil {
+		return nil, err
+	}
+	opts.Client = client
+	opts.Name = cfg.LeaderElectionLease
+	return leader.New(opts)
 }
 
 // newIncidentAPI mounts the incident list and triage endpoints when any api token is set.
