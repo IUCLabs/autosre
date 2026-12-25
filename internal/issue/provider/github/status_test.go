@@ -122,15 +122,22 @@ func TestIssueStatusGoneOnlyWhenDeleted(t *testing.T) {
 	}
 }
 
-// A 401 from GET /app drops the cached token under the token lock; reading the slug must not hold that lock meanwhile.
-func TestIssueStatusAppUnauthorizedDoesNotDeadlock(t *testing.T) {
+// A 401 from GET /app rejects the App JWT, not the installation token: the cached token is kept, and the slug read
+// holds no lock across the request.
+func TestIssueStatusAppUnauthorizedKeepsToken(t *testing.T) {
 	c := newClock()
 	gh := newFakeGitHub(t, c)
 	gh.add("o/r", fakeIssue{Title: "by a bot", ClosedBy: "renovate[bot]", ClosedByType: "Bot", StateReason: "completed", ClosedAt: c.Now()})
+	cl := gh.client(t, nil)
+	lockFree := make(chan bool, 8)
 	gh.appHook = func(int) *fakeResponse {
+		ok := cl.botMu.TryLock()
+		if ok {
+			cl.botMu.Unlock()
+		}
+		lockFree <- ok
 		return &fakeResponse{status: http.StatusUnauthorized, body: `{"message":"Bad credentials"}`}
 	}
-	cl := gh.client(t, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
@@ -147,7 +154,53 @@ func TestIssueStatusAppUnauthorizedDoesNotDeadlock(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("IssueStatus deadlocked after GET /app answered 401")
 	}
+	if !<-lockFree {
+		t.Fatal("botMu held across GET /app")
+	}
 	if _, err := cl.installationToken(ctx); err != nil {
 		t.Fatalf("token lock left held: %v", err)
+	}
+	if n := gh.count(&gh.tokenCalls); n != 1 {
+		t.Fatalf("token minted %d times, want the cached one kept after an App JWT 401", n)
+	}
+}
+
+// A 401 on an installation-token request drops that token so the next call mints a fresh one.
+func TestIssueStatusTokenUnauthorizedDropsToken(t *testing.T) {
+	c := newClock()
+	gh := newFakeGitHub(t, c)
+	gh.add("o/r", fakeIssue{Title: "t"})
+	gh.getHook = func(n int) *fakeResponse {
+		if n == 1 {
+			return &fakeResponse{status: http.StatusUnauthorized, body: `{"message":"Bad credentials"}`}
+		}
+		return nil
+	}
+	cl := gh.client(t, nil)
+	ctx := context.Background()
+	if _, err := cl.IssueStatus(ctx, "o/r", "1"); err == nil {
+		t.Fatal("401 read succeeded")
+	}
+	if _, err := cl.IssueStatus(ctx, "o/r", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if n := gh.count(&gh.tokenCalls); n != 2 {
+		t.Fatalf("token minted %d times, want a fresh one after the 401", n)
+	}
+}
+
+// A 200 with a state other than open or closed is a retried error, never read as open.
+func TestIssueStatusUnknownState(t *testing.T) {
+	c := newClock()
+	gh := newFakeGitHub(t, c)
+	gh.add("o/r", fakeIssue{Title: "t"})
+	gh.getHook = func(int) *fakeResponse {
+		return &fakeResponse{status: http.StatusOK, body: `{"number":1,"state":"locked"}`}
+	}
+	cl := gh.client(t, nil)
+	got, err := cl.IssueStatus(context.Background(), "o/r", "1")
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Permanent || apiErr.Stage != StagePoll || apiErr.RetryAfter != 0 || got != (provider.Status{}) {
+		t.Fatalf("status %+v err %v, want a retried poll error", got, err)
 	}
 }

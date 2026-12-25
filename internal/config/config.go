@@ -115,8 +115,9 @@ const minWebhookTokenLen = 16
 // minDuration catches unit typos such as 30ns or 30ms meant as seconds.
 const minDuration = time.Second
 
-// minIssuePollInterval keeps one replica's issue reads, up to 50 a pass, at most 3000 an hour of GitHub's 5000.
-const minIssuePollInterval = time.Minute
+// minIssuePollInterval keeps each replica's issue reads, up to 50 a pass, at most 1500 an hour, so two replicas stay
+// within GitHub's 5000 until leader election gates the poller to one.
+const minIssuePollInterval = 2 * time.Minute
 
 // Default returns the configuration used when neither file nor environment
 // sets a field.

@@ -174,7 +174,7 @@ func (p *Poller) pollOne(ctx context.Context, st *Stats, r provider.StatusReader
 		p.o.Metrics.ignored.WithLabelValues(t.Target.Provider).Inc()
 		st.Ignored++
 		log.Debug("issue close by autosre's own app ignored")
-	case s.Closed && !t.Closed:
+	case s.Closed && (!t.Closed || reclosed(t, s)):
 		ok, err := p.o.Store.RecordClosed(dctx, t.ID, s.ClosedAt, s.Reason)
 		if err != nil {
 			p.fail(ctx, st, StageRecord, "issue close not recorded", err)
@@ -198,6 +198,12 @@ func (p *Poller) pollOne(ctx context.Context, st *Stats, r provider.StatusReader
 		}
 	}
 	return false
+}
+
+// reclosed reports a close later than the recorded one: the issue was reopened and closed again between polls. A
+// deleted issue reports the read time as its close, so a recorded deletion is never moved forward.
+func reclosed(t issue.Tracked, s provider.Status) bool {
+	return s.ClosedAt.After(t.ClosedAt) && (s.Reason != provider.ReasonDeleted || t.Reason != provider.ReasonDeleted)
 }
 
 // sweep moves every listed incident under its own locks; one that changed state since the listing is skipped quietly.

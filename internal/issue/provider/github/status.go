@@ -49,8 +49,12 @@ func (c *Client) IssueStatus(ctx context.Context, repo, id string) (provider.Sta
 		}
 		return provider.Status{}, err
 	}
-	if out.State != "closed" {
+	switch out.State {
+	case "open":
 		return provider.Status{}, nil
+	case "closed":
+	default:
+		return provider.Status{}, &APIError{Stage: StagePoll, Err: errUnknownState}
 	}
 	st := provider.Status{Closed: true, ClosedAt: c.now().UTC()}
 	if out.ClosedAt != nil {
@@ -69,12 +73,16 @@ func (c *Client) IssueStatus(ctx context.Context, repo, id string) (provider.Sta
 	return st, nil
 }
 
-// botLogin is the login GitHub shows for this App's own actions, <slug>[bot]; it is read once from GET /app.
+var errUnknownState = errors.New("issue state is neither open nor closed")
+
+// botLogin is the login GitHub shows for this App's own actions, <slug>[bot]; it is read from GET /app until one read
+// succeeds. The lock is not held across the request, so concurrent first reads may each send one.
 func (c *Client) botLogin(ctx context.Context) (string, error) {
 	c.botMu.Lock()
-	defer c.botMu.Unlock()
-	if c.bot != "" {
-		return c.bot, nil
+	bot := c.bot
+	c.botMu.Unlock()
+	if bot != "" {
+		return bot, nil
 	}
 	jwt, err := c.appJWT()
 	if err != nil {
@@ -89,6 +97,9 @@ func (c *Client) botLogin(ctx context.Context) (string, error) {
 	if out.Slug == "" {
 		return "", &APIError{Stage: StagePoll, Err: errors.New("app response has no slug")}
 	}
-	c.bot = out.Slug + "[bot]"
-	return c.bot, nil
+	bot = out.Slug + "[bot]"
+	c.botMu.Lock()
+	c.bot = bot
+	c.botMu.Unlock()
+	return bot, nil
 }

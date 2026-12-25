@@ -274,17 +274,17 @@ func TestIssuePollInterval(t *testing.T) {
 	if d := Default().IssuePollInterval; d != 5*time.Minute {
 		t.Fatalf("default issue_poll_interval = %s", d)
 	}
-	cfg, err := Load(writeFile(t, "issue_poll_interval: 2m\n"), env(map[string]string{"AUTOSRE_ISSUE_POLL_INTERVAL": "90s"}))
-	if err != nil || cfg.IssuePollInterval != 90*time.Second {
+	cfg, err := Load(writeFile(t, "issue_poll_interval: 3m\n"), env(map[string]string{"AUTOSRE_ISSUE_POLL_INTERVAL": "150s"}))
+	if err != nil || cfg.IssuePollInterval != 150*time.Second {
 		t.Fatalf("issue_poll_interval = %s, %v", cfg.IssuePollInterval, err)
 	}
-	for _, d := range []string{"100ms", "1s", "59s"} {
-		if _, err := Load(writeFile(t, "issue_poll_interval: "+d+"\n"), env(nil)); err == nil || !strings.Contains(err.Error(), "at least 1m0s") {
+	for _, d := range []string{"100ms", "1s", "1m", "119s"} {
+		if _, err := Load(writeFile(t, "issue_poll_interval: "+d+"\n"), env(nil)); err == nil || !strings.Contains(err.Error(), "at least 2m0s") {
 			t.Fatalf("poll interval %s: %v", d, err)
 		}
 	}
-	if cfg, err := Load(writeFile(t, "issue_poll_interval: 1m\n"), env(nil)); err != nil || cfg.IssuePollInterval != time.Minute {
-		t.Fatalf("one minute poll interval: %s, %v", cfg.IssuePollInterval, err)
+	if cfg, err := Load(writeFile(t, "issue_poll_interval: 2m\n"), env(nil)); err != nil || cfg.IssuePollInterval != 2*time.Minute {
+		t.Fatalf("two minute poll interval: %s, %v", cfg.IssuePollInterval, err)
 	}
 }
 

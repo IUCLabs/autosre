@@ -14,12 +14,13 @@ import (
 
 func TestPGStoreClaimPoll(t *testing.T) {
 	var args []any
+	closed := time.Date(2026, 12, 24, 10, 0, 0, 0, time.FixedZone("x", 3600))
 	db := &pgfake.DB{Handler: func(sql string, a []any) ([][]any, error) {
 		if sql != claimPollSQL {
 			t.Fatalf("unexpected %s", sql)
 		}
 		args = a
-		return [][]any{{int64(3), "github", "o/r", "12", false}, {int64(4), "github", "o/r", "13", true}}, nil
+		return [][]any{{int64(3), "github", "o/r", "12", nil, nil}, {int64(4), "github", "o/r", "13", closed, "completed"}}, nil
 	}}
 	got, err := NewPGStore(db).ClaimPoll(context.Background(), 50, 2*time.Minute, nil)
 	if err != nil {
@@ -27,7 +28,7 @@ func TestPGStoreClaimPoll(t *testing.T) {
 	}
 	want := []Tracked{
 		{ID: 3, Target: provider.Target{Provider: "github", Path: "o/r"}, ExternalID: "12"},
-		{ID: 4, Target: provider.Target{Provider: "github", Path: "o/r"}, ExternalID: "13", Closed: true},
+		{ID: 4, Target: provider.Target{Provider: "github", Path: "o/r"}, ExternalID: "13", Closed: true, ClosedAt: closed.UTC(), Reason: "completed"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("tracked = %+v", got)
@@ -69,7 +70,7 @@ func TestPollSQLMatchesMigration(t *testing.T) {
 			t.Errorf("claimPollSQL lacks %q", want)
 		}
 	}
-	if !strings.Contains(recordClosedSQL, "closed_at IS NULL") || !strings.Contains(recordOpenSQL, "closed_at IS NOT NULL") {
+	if !strings.Contains(recordClosedSQL, "closed_at IS NULL OR closed_at < $2") || !strings.Contains(recordOpenSQL, "closed_at IS NOT NULL") {
 		t.Error("record statements are not idempotent")
 	}
 	b, err := migrations.FS.ReadFile("0009_issue_poller.sql")

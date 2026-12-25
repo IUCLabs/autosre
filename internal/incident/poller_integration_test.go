@@ -290,6 +290,45 @@ func TestIntegrationIssuePoller(t *testing.T) {
 		}
 	})
 
+	t.Run("reclosed without an observed reopen", func(t *testing.T) {
+		db := srv.db(t, pollerMigrations...)
+		s, issues := NewTriageStore(db), issue.NewPGStore(db)
+		const ref = "inc-0000000000000f07"
+		id := accept(t, db, "fp-poll-reclose", ref, 1)
+		ids := writeIssues(t, db, id)
+		first := time.Now().Add(-time.Minute).UTC().Truncate(time.Microsecond)
+		if _, err := issues.RecordClosed(ctx, ids[0], first, "completed"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.MarkFixed(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		for _, to := range []string{TriageInvestigating, TriageWillFix} {
+			if _, _, err := s.Triage(ctx, Transition{Ref: ref, To: to, Actor: approver}); err != nil {
+				t.Fatalf("move to %s: %v", to, err)
+			}
+		}
+		rows, err := issues.ClaimPoll(ctx, 100, 0, []string{"github"})
+		if err != nil || len(rows) != 1 || !rows[0].Closed || !rows[0].ClosedAt.Equal(first) || rows[0].Reason != "completed" {
+			t.Fatalf("claim = %+v %v, want the recorded close", rows, err)
+		}
+		if ok, err := issues.RecordClosed(ctx, ids[0], first, "completed"); ok || err != nil {
+			t.Fatalf("same close recorded again: %v %v", ok, err)
+		}
+		if refs, _ := s.ReadyToFix(ctx, 10); len(refs) != 0 {
+			t.Fatalf("ready on the earlier cycle's close: %v", refs)
+		}
+		if ok, err := issues.RecordClosed(ctx, ids[0], time.Now(), "not_planned"); !ok || err != nil {
+			t.Fatalf("later close not recorded: %v %v", ok, err)
+		}
+		if reason := scalar[string](t, db, `SELECT close_reason FROM issues WHERE id = $1`, ids[0]); reason != "not_planned" {
+			t.Fatalf("close_reason = %q", reason)
+		}
+		if _, changed, err := s.MarkFixed(ctx, ref); err != nil || !changed {
+			t.Fatalf("fix after the issue closed again: %v %v", changed, err)
+		}
+	})
+
 	t.Run("0009 is rerunnable", func(t *testing.T) {
 		db := srv.db(t, pollerMigrations...)
 		applyMigrations(t, db, "0009_issue_poller.sql")

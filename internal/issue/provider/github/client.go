@@ -102,7 +102,7 @@ type Client struct {
 	token    string
 	tokenExp time.Time
 
-	// botMu guards bot and is held across GET /app, never with mu, since a 401 there takes mu to drop the token.
+	// botMu guards bot only; it is never held across a request.
 	botMu sync.Mutex
 	bot   string
 
@@ -358,7 +358,7 @@ func (c *Client) do(ctx context.Context, stage, method, path string, q url.Value
 			return nil
 		}
 		if status == http.StatusUnauthorized && stage != StageToken {
-			c.dropToken()
+			c.dropToken(bearer)
 		}
 		last := attempt >= c.maxRetries || ctx.Err() != nil
 		switch {
@@ -393,11 +393,14 @@ func transportErr(status int, err error) error {
 	return err
 }
 
-// dropToken forgets a token GitHub rejected, so the next call mints a fresh one.
-func (c *Client) dropToken() {
+// dropToken forgets the cached installation token when GitHub rejected it, so the next call mints a fresh one; a
+// rejected App JWT, or a token already replaced, leaves the cache alone.
+func (c *Client) dropToken(rejected string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.token = ""
+	if c.token == rejected {
+		c.token = ""
+	}
 }
 
 var (

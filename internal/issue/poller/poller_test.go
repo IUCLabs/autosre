@@ -84,10 +84,11 @@ func (m *memStore) RecordClosed(_ context.Context, id int64, at time.Time, reaso
 		return false, m.recErr
 	}
 	r := m.rows[id-1]
-	if r.Closed {
+	if r.Closed && !r.closedAt.Before(at) {
 		return false, nil
 	}
 	r.Closed, r.closedAt, r.reason = true, at, reason
+	r.ClosedAt, r.Reason = at, reason
 	return true, nil
 }
 
@@ -102,6 +103,7 @@ func (m *memStore) RecordOpen(_ context.Context, id int64) (bool, error) {
 		return false, nil
 	}
 	r.Closed, r.closedAt, r.reason = false, time.Time{}, ""
+	r.ClosedAt, r.Reason = time.Time{}, ""
 	return true, nil
 }
 
@@ -208,6 +210,38 @@ func TestRecordsClosesAndReopens(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(r.m.polls.WithLabelValues("github")); got != 9 {
 		t.Fatalf("polls metric = %v", got)
+	}
+}
+
+// An issue reopened and closed again between two polls is never seen open; its later close replaces the recorded one so
+// the incident's current cycle can count it. A deleted issue, whose close time is the read time, is recorded once.
+func TestRecordsCloseAgainWithoutSeenReopen(t *testing.T) {
+	r := newRig(t, 10)
+	reclosed := r.store.add("github", "o/r", "1")
+	deleted := r.store.add("github", "o/r", "2")
+	first := t0.Add(-time.Hour)
+	r.gh.SetStatus("o/r", "1", provider.Status{Closed: true, ClosedAt: first, Reason: "completed"})
+	r.gh.SetStatus("o/r", "2", provider.Status{Closed: true, ClosedAt: t0, Reason: provider.ReasonDeleted})
+	if st := r.p.RunOnce(context.Background()); st.Closed != 2 {
+		t.Fatalf("first poll: %+v", st)
+	}
+
+	if st := r.p.RunOnce(context.Background()); st.Closed != 0 || st.Reopened != 0 {
+		t.Fatalf("unchanged closes recorded again: %+v", st)
+	}
+
+	second := t0.Add(-time.Minute)
+	r.gh.SetStatus("o/r", "1", provider.Status{Closed: true, ClosedAt: second, Reason: "not_planned"})
+	r.gh.SetStatus("o/r", "2", provider.Status{Closed: true, ClosedAt: t0.Add(time.Minute), Reason: provider.ReasonDeleted})
+	st := r.p.RunOnce(context.Background())
+	if st.Closed != 1 || st.Reopened != 0 || st.Errors != 0 {
+		t.Fatalf("close again: %+v", st)
+	}
+	if got := r.store.get(reclosed); !got.Closed || !got.closedAt.Equal(second) || got.reason != "not_planned" {
+		t.Fatalf("reclosed issue = %+v, want the later close", got)
+	}
+	if got := r.store.get(deleted); !got.closedAt.Equal(t0) {
+		t.Fatalf("deleted issue close moved to %v", got.closedAt)
 	}
 }
 
