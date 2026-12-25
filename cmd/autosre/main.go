@@ -18,6 +18,7 @@ import (
 
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/config"
+	"github.com/IUCLabs/autosre/internal/dbread"
 	"github.com/IUCLabs/autosre/internal/inbox"
 	"github.com/IUCLabs/autosre/internal/incident"
 	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
@@ -166,17 +167,16 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	writer, reg, err := newIssues(cfg, tokens, pool, srv, log)
+	reg, targets, err := newTargets(cfg)
 	if err != nil {
 		return err
 	}
-	var targets *issue.Targets
-	if reg != nil {
-		if targets, err = issue.NewTargets(reg, cfg.AllowedTargets(), cfg.PrivateTargets()); err != nil {
-			return err
-		}
+	reads := dbread.NewGate(readSlots(pool.Config().MaxConns), dbread.DefaultTimeout)
+	writer, err := newIssues(cfg, tokens, pool, reg, targets, reads, srv, log)
+	if err != nil {
+		return err
 	}
-	if err := newIncidentAPI(tokens, pool, targets, srv, log); err != nil {
+	if err := newIncidentAPI(tokens, pool, targets, reads, srv, log); err != nil {
 		return err
 	}
 	if writer == nil {
@@ -210,7 +210,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 }
 
 // newIncidentAPI mounts the incident list, detail and triage endpoints when any api token is set; targets is nil with no provider.
-func newIncidentAPI(tokens *auth.Tokens, db incident.Beginner, targets *issue.Targets, srv *server.Server, log *slog.Logger) error {
+func newIncidentAPI(tokens *auth.Tokens, db incident.Beginner, targets *issue.Targets, reads *dbread.Gate, srv *server.Server, log *slog.Logger) error {
 	if tokens.Len() == 0 {
 		log.Warn("incident api disabled: no api tokens are set")
 		return nil
@@ -220,6 +220,7 @@ func newIncidentAPI(tokens *auth.Tokens, db incident.Beginner, targets *issue.Ta
 		Store:   incident.NewTriageStore(db),
 		Issues:  issue.NewPGStore(db),
 		Targets: targets,
+		Reads:   reads,
 		Metrics: incidentapi.NewMetrics(srv.Registry()),
 		Log:     log,
 	})
@@ -230,11 +231,29 @@ func newIncidentAPI(tokens *auth.Tokens, db incident.Beginner, targets *issue.Ta
 	return nil
 }
 
-// newIssues builds the providers, the writer and, when a token is set, the issue API; it returns nils when no provider is configured.
-func newIssues(cfg config.Config, tokens *auth.Tokens, db issue.Beginner, srv *server.Server, log *slog.Logger) (*issue.Writer, *provider.Registry, error) {
+// newTargets builds the providers and the one allowlist both APIs check against; both are nil with no provider configured.
+func newTargets(cfg config.Config) (*provider.Registry, *issue.Targets, error) {
 	reg, err := newProviders(cfg)
 	if err != nil || reg == nil {
 		return nil, nil, err
+	}
+	targets, err := issue.NewTargets(reg, cfg.AllowedTargets(), cfg.PrivateTargets())
+	if err != nil {
+		return nil, nil, err
+	}
+	return reg, targets, nil
+}
+
+// readSlots caps API reads at half the pool, so the processor, triage and the issue writer always keep connections.
+func readSlots(maxConns int32) int {
+	return max(1, int(maxConns)/2)
+}
+
+// newIssues builds the writer and, when a token is set, the issue API; it returns nil when no provider is configured.
+func newIssues(cfg config.Config, tokens *auth.Tokens, db issue.Beginner, reg *provider.Registry, targets *issue.Targets, reads *dbread.Gate,
+	srv *server.Server, log *slog.Logger) (*issue.Writer, error) {
+	if reg == nil {
+		return nil, nil
 	}
 	writer, err := issue.NewWriter(issue.Options{
 		Store:       issue.NewPGStore(db),
@@ -246,29 +265,26 @@ func newIssues(cfg config.Config, tokens *auth.Tokens, db issue.Beginner, srv *s
 		Log:         log,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if tokens.Len() == 0 {
 		log.Warn("issue api disabled: no api tokens are set")
-		return writer, reg, nil
-	}
-	targets, err := issue.NewTargets(reg, cfg.AllowedTargets(), cfg.PrivateTargets())
-	if err != nil {
-		return nil, nil, err
+		return writer, nil
 	}
 	h, err := api.NewHandler(api.Options{
 		Tokens:  tokens,
 		Targets: targets,
 		Labels:  cfg.IssueAPILabels,
 		Store:   api.NewPGStore(db),
+		Reads:   reads,
 		Metrics: api.NewMetrics(srv.Registry()),
 		Log:     log,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	h.Register(srv.Handle)
-	return writer, reg, nil
+	return writer, nil
 }
 
 // newProviders registers every configured issue provider; key errors never quote the key.

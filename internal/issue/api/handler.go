@@ -22,6 +22,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/IUCLabs/autosre/internal/auth"
+	"github.com/IUCLabs/autosre/internal/dbread"
 	"github.com/IUCLabs/autosre/internal/issue"
 )
 
@@ -73,8 +74,10 @@ type Options struct {
 	Tokens  *auth.Tokens
 	Targets *issue.Targets
 	// Labels are the labels callers may ask for, in their configured spelling.
-	Labels  []string
-	Store   Store
+	Labels []string
+	Store  Store
+	// Reads bounds the list read; share one gate with every other API read.
+	Reads   *dbread.Gate
 	Metrics *Metrics
 	Log     *slog.Logger
 	NewRef  func() (string, error)
@@ -99,6 +102,9 @@ func NewHandler(o Options) (*Handler, error) {
 	}
 	if o.NewRef == nil {
 		o.NewRef = NewRef
+	}
+	if o.Reads == nil {
+		o.Reads = dbread.NewGate(0, 0)
 	}
 	h := &Handler{o: o, labels: map[string]string{}}
 	for _, l := range o.Labels {
@@ -300,26 +306,31 @@ type ListResponse struct {
 	Next   string          `json:"next,omitempty"`
 }
 
-type paramError struct {
-	Error string `json:"error"`
-	Field string `json:"field"`
-}
-
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 	if !h.authorized(w, r) {
 		return
 	}
 	f, field, msg := parseList(r.URL.Query())
 	if field != "" {
-		writeJSON(w, http.StatusBadRequest, paramError{Error: msg, Field: field})
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "invalid request", Fields: []FieldError{{Field: field, Message: msg}}})
 		return
 	}
-	out, err := h.o.Store.List(r.Context(), f)
-	if errors.Is(err, issue.ErrUnknownCursor) {
-		writeJSON(w, http.StatusBadRequest, paramError{Error: "names no issue", Field: "before"})
-		return
+	ctx, done, err := h.o.Reads.Enter(r.Context())
+	var out []issue.Summary
+	if err == nil {
+		out, err = h.o.Store.List(ctx, f)
 	}
-	if err != nil {
+	done()
+	switch {
+	case errors.Is(err, issue.ErrUnknownCursor):
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "invalid request", Fields: []FieldError{{Field: "before", Message: "names no issue"}}})
+		return
+	case dbread.TimedOut(err):
+		h.o.Log.Warn("issue list timed out")
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "read timed out or too many reads; retry"})
+		return
+	case err != nil:
 		h.o.Log.Warn("issue list failed")
 		h.o.Log.Debug("issue list error", "err", err)
 		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "store failed"})

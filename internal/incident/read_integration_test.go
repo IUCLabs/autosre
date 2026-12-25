@@ -54,7 +54,7 @@ func TestIntegrationRead(t *testing.T) {
 			t.Fatal(err)
 		}
 		before := snapshot(t, db)
-		d, err := s.Get(ctx, ref)
+		d, err := s.Get(ctx, ref, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -74,7 +74,7 @@ func TestIntegrationRead(t *testing.T) {
 		if !reflect.DeepEqual(snapshot(t, db), before) {
 			t.Fatal("a detail read changed incidents or events")
 		}
-		if _, err := s.Get(ctx, "inc-0000000000000fff"); !errors.Is(err, ErrNotFound) {
+		if _, err := s.Get(ctx, "inc-0000000000000fff", nil); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("unknown ref: %v", err)
 		}
 	})

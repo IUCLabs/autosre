@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
+	"github.com/IUCLabs/autosre/internal/dbread"
 	"github.com/IUCLabs/autosre/internal/pgfake"
 )
 
@@ -16,14 +20,14 @@ func readDB(t *testing.T, row []any, events [][]any, links [][]any) (*pgfake.DB,
 	var eventArgs []any
 	return &pgfake.DB{Handler: func(sql string, a []any) ([][]any, error) {
 		switch sql {
-		case readOnlySQL:
+		case dbread.ReadOnlySQL, dbread.TimeoutSQL:
 			return nil, nil
 		case getSQL:
 			if a[0] != testRef || row == nil {
 				return nil, nil
 			}
 			return [][]any{row}, nil
-		case linksSQL:
+		case detailLinksSQL:
 			return links, nil
 		case eventsSQL:
 			eventArgs = a
@@ -43,7 +47,7 @@ func TestGetReadsIncidentLinksAndTimeline(t *testing.T) {
 			{nil, TriageNew, "autosre", "system", nil, t0},
 		},
 		[][]any{{int64(9), int64(7), LinkRecurrenceOf, targetRef, testRef, "autosre", "system", t0}})
-	d, err := NewTriageStore(db).Get(context.Background(), testRef)
+	d, err := NewTriageStore(db).Get(context.Background(), testRef, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +67,7 @@ func TestGetReadsIncidentLinksAndTimeline(t *testing.T) {
 	if !reflect.DeepEqual(*eventArgs, []any{int64(7), MaxEvents + 1}) {
 		t.Fatalf("event args = %v", *eventArgs)
 	}
-	if want := []string{"begin", readOnlySQL, getSQL, linksSQL, eventsSQL, "commit"}; !reflect.DeepEqual(db.Log(), want) {
+	if want := []string{"begin", dbread.ReadOnlySQL, dbread.TimeoutSQL, getSQL, detailLinksSQL, eventsSQL, "commit"}; !reflect.DeepEqual(db.Log(), want) {
 		t.Fatalf("log = %q", db.Log())
 	}
 }
@@ -75,7 +79,7 @@ func TestGetTruncatesOldestEvents(t *testing.T) {
 		events[i] = []any{TriageInvestigating, TriageNeedsInfo, "sam", "human", nil, now.Add(-time.Duration(i) * time.Minute)}
 	}
 	db, _ := readDB(t, viewRow(StateOpen, TriageNeedsInfo, nil), events, nil)
-	d, err := NewTriageStore(db).Get(context.Background(), testRef)
+	d, err := NewTriageStore(db).Get(context.Background(), testRef, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,23 +93,104 @@ func TestGetTruncatesOldestEvents(t *testing.T) {
 
 func TestGetNotFound(t *testing.T) {
 	db, _ := readDB(t, nil, nil, nil)
-	if _, err := NewTriageStore(db).Get(context.Background(), testRef); !errors.Is(err, ErrNotFound) {
+	if _, err := NewTriageStore(db).Get(context.Background(), testRef, nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("err = %v", err)
 	}
-	if want := []string{"begin", readOnlySQL, getSQL, "rollback"}; !reflect.DeepEqual(db.Log(), want) {
+	if want := []string{"begin", dbread.ReadOnlySQL, dbread.TimeoutSQL, getSQL, "rollback"}; !reflect.DeepEqual(db.Log(), want) {
 		t.Fatalf("log = %q", db.Log())
 	}
 }
 
 // Reads take no row lock, so a detail view never waits on or blocks triage and the processor.
 func TestReadSQLTakesNoLocks(t *testing.T) {
-	for name, sql := range map[string]string{"getSQL": getSQL, "eventsSQL": eventsSQL, "listSQL": listSQL} {
+	for name, sql := range map[string]string{"getSQL": getSQL, "eventsSQL": eventsSQL, "listSQL": listSQL, "detailLinksSQL": detailLinksSQL} {
 		if strings.Contains(sql, " FOR ") {
 			t.Errorf("%s locks rows", name)
 		}
 	}
-	if !strings.Contains(readOnlySQL, "READ ONLY") {
-		t.Error("detail reads must run read-only")
+}
+
+// Past MaxInboundLinks the newest inbound links are kept; outbound links are never dropped.
+func TestGetTruncatesOldestInboundLinks(t *testing.T) {
+	links := [][]any{{int64(7), int64(99), LinkDuplicateOf, testRef, "inc-00000000000000cc", "ben", "human", t0}}
+	for i := range MaxInboundLinks + 1 {
+		links = append(links, []any{int64(100 + i), int64(7), LinkDuplicateOf, "inc-00000000000000dd", testRef, "ben", "human", t0.Add(time.Duration(i) * time.Second)})
+	}
+	var linkArgs []any
+	db := &pgfake.DB{Handler: func(sql string, a []any) ([][]any, error) {
+		switch sql {
+		case getSQL:
+			return [][]any{viewRow(StateOpen, TriageNew, nil)}, nil
+		case detailLinksSQL:
+			linkArgs = a
+			return links, nil
+		}
+		return nil, nil
+	}}
+	d, err := NewTriageStore(db).Get(context.Background(), testRef, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(linkArgs, []any{int64(7), MaxInboundLinks + 1}) {
+		t.Fatalf("link args = %v", linkArgs)
+	}
+	if !d.LinksTruncated || len(d.Links) != MaxInboundLinks+1 || d.Links[0].Direction != LinkOutbound || !d.Links[1].CreatedAt.Equal(t0.Add(time.Second)) {
+		t.Fatalf("truncated=%v len=%d first=%+v second=%+v", d.LinksTruncated, len(d.Links), d.Links[0], d.Links[1])
+	}
+	db, _ = readDB(t, viewRow(StateOpen, TriageNew, nil), nil, links[:2])
+	if d, err := NewTriageStore(db).Get(context.Background(), testRef, nil); err != nil || d.LinksTruncated || len(d.Links) != 2 {
+		t.Fatalf("under the cap: truncated=%v links=%d err=%v", d.LinksTruncated, len(d.Links), err)
+	}
+}
+
+// also runs inside the detail's read-only transaction, after the timeline, and its error rolls the read back.
+func TestGetRunsAlsoInTheSnapshot(t *testing.T) {
+	db, _ := readDB(t, viewRow(StateOpen, TriageNew, nil), nil, nil)
+	var got pgx.Tx
+	_, err := NewTriageStore(db).Get(context.Background(), testRef, func(_ context.Context, tx pgx.Tx) error {
+		got = tx
+		return errors.New("issues failed")
+	})
+	if err == nil || got == nil {
+		t.Fatalf("err=%v tx=%v", err, got)
+	}
+	if want := []string{"begin", dbread.ReadOnlySQL, dbread.TimeoutSQL, getSQL, detailLinksSQL, eventsSQL, "rollback"}; !reflect.DeepEqual(db.Log(), want) {
+		t.Fatalf("log = %q", db.Log())
+	}
+}
+
+// The store bounds each statement by the caller's deadline, so a cancelled request cannot leave a query running.
+func TestReadsSetStatementTimeoutFromDeadline(t *testing.T) {
+	var timeouts []any
+	db := &pgfake.DB{Handler: func(sql string, a []any) ([][]any, error) {
+		switch sql {
+		case dbread.TimeoutSQL:
+			timeouts = append(timeouts, a[0])
+		case getSQL:
+			return [][]any{viewRow(StateOpen, TriageNew, nil)}, nil
+		}
+		return nil, nil
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	s := NewTriageStore(db)
+	if _, err := s.Get(ctx, testRef, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.List(ctx, Filter{Limit: 10, Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	if len(timeouts) != 2 {
+		t.Fatalf("statement timeouts = %v", timeouts)
+	}
+	for _, v := range timeouts {
+		ms, err := strconv.Atoi(v.(string))
+		if err != nil || ms <= 0 || ms > 2000 {
+			t.Fatalf("statement_timeout %v is not bounded by the 2s deadline", v)
+		}
+	}
+	if log := db.Log(); log[1] != dbread.ReadOnlySQL {
+		t.Fatalf("list is not read-only: %q", log)
 	}
 }
 

@@ -7,10 +7,15 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/IUCLabs/autosre/internal/dbread"
 )
 
 // MaxEvents bounds the timeline a detail read returns; the newest are kept.
 const MaxEvents = 1000
+
+// MaxInboundLinks bounds the inbound links a detail read returns; the newest are kept.
+const MaxInboundLinks = 1000
 
 // TimelineEvent is one incident_events row: a triage transition, or the creation when From is empty.
 type TimelineEvent struct {
@@ -28,10 +33,9 @@ type Detail struct {
 	Events []TimelineEvent
 	// EventsTruncated means older events than MaxEvents were left out.
 	EventsTruncated bool
+	// LinksTruncated means older inbound links than MaxInboundLinks were left out.
+	LinksTruncated bool
 }
-
-// readOnlySQL makes a detail read one consistent snapshot that cannot write; it must be the transaction's first statement.
-const readOnlySQL = `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`
 
 const getSQL = `SELECT ` + viewCols + `
 FROM incidents
@@ -43,11 +47,26 @@ WHERE incident_id = $1
 ORDER BY id DESC
 LIMIT $2`
 
-// Get reads one incident with its links and timeline in one snapshot; it takes no locks and writes nothing.
-func (s *TriageStore) Get(ctx context.Context, ref string) (Detail, error) {
+// detailLinksSQL returns an incident's active outbound links and its newest $2 active inbound links, oldest first.
+const detailLinksSQL = `SELECT from_incident_id, to_incident_id, kind, from_ref, to_ref, actor, actor_class, created_at FROM (
+    (SELECT l.id, l.from_incident_id, l.to_incident_id, l.kind, f.ref AS from_ref, t.ref AS to_ref, l.actor, l.actor_class, l.created_at
+     FROM incident_links l JOIN incidents f ON f.id = l.from_incident_id JOIN incidents t ON t.id = l.to_incident_id
+     WHERE l.retired_at IS NULL AND l.from_incident_id = $1)
+    UNION ALL
+    (SELECT l.id, l.from_incident_id, l.to_incident_id, l.kind, f.ref, t.ref, l.actor, l.actor_class, l.created_at
+     FROM incident_links l JOIN incidents f ON f.id = l.from_incident_id JOIN incidents t ON t.id = l.to_incident_id
+     WHERE l.retired_at IS NULL AND l.to_incident_id = $1
+     ORDER BY l.id DESC
+     LIMIT $2)
+) x
+ORDER BY id`
+
+// Get reads one incident with its links and timeline in one read-only snapshot, then runs also, when set, in that
+// snapshot; it takes no locks and writes nothing.
+func (s *TriageStore) Get(ctx context.Context, ref string, also func(context.Context, pgx.Tx) error) (Detail, error) {
 	var d Detail
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, readOnlySQL); err != nil {
+		if err := dbread.Begin(ctx, tx); err != nil {
 			return err
 		}
 		v, err := scanView(tx.QueryRow(ctx, getSQL, ref))
@@ -57,11 +76,10 @@ func (s *TriageStore) Get(ctx context.Context, ref string) (Detail, error) {
 		if err != nil {
 			return err
 		}
-		views := []View{v}
-		if err := loadLinks(ctx, tx, views); err != nil {
+		d = Detail{View: v, Events: []TimelineEvent{}}
+		if d.LinksTruncated, err = loadDetailLinks(ctx, tx, &d.View); err != nil {
 			return err
 		}
-		d = Detail{View: views[0], Events: []TimelineEvent{}}
 		rows, err := tx.Query(ctx, eventsSQL, v.ID, MaxEvents+1)
 		if err != nil {
 			return err
@@ -89,7 +107,36 @@ func (s *TriageStore) Get(ctx context.Context, ref string) (Detail, error) {
 			d.Events, d.EventsTruncated = d.Events[:MaxEvents], true
 		}
 		slices.Reverse(d.Events)
+		rows.Close()
+		if also != nil {
+			return also(ctx, tx)
+		}
 		return nil
 	})
 	return d, err
+}
+
+// loadDetailLinks fills v's links, keeping the newest MaxInboundLinks inbound ones, and says whether any were left out.
+func loadDetailLinks(ctx context.Context, tx pgx.Tx, v *View) (bool, error) {
+	views := []View{*v}
+	rows, err := tx.Query(ctx, detailLinksSQL, v.ID, MaxInboundLinks+1)
+	if err != nil {
+		return false, err
+	}
+	if err := scanLinks(rows, views); err != nil {
+		return false, err
+	}
+	*v = views[0]
+	inbound := 0
+	for _, l := range v.Links {
+		if l.Direction == LinkInbound {
+			inbound++
+		}
+	}
+	if inbound <= MaxInboundLinks {
+		return false, nil
+	}
+	i := slices.IndexFunc(v.Links, func(l Link) bool { return l.Direction == LinkInbound })
+	v.Links = slices.Delete(v.Links, i, i+1)
+	return true, nil
 }

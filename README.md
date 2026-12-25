@@ -197,13 +197,16 @@ Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_acto
 
 The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields, `created_at` and `links`. Filters combine with AND, and a search pages like any other list. `q` has no index behind it, so a rare term walks the table back from `before` until the page fills.
 
+Reads are bounded so they never starve the processor, triage or the issue writer, which share the database pool: the incident list, incident detail and issue list run read-only, each with a 5 s deadline that is also set as the transaction's `statement_timeout`, and at most half the pool's connections (at least one) serve them at once. A read that waits past its deadline for a slot, or runs past it, gets `503` with `Retry-After: 1`.
+
 ### Incident detail
 
-`GET /api/v1/incidents/{ref}` takes any API token, as the list does; it takes no locks and writes nothing (one `REPEATABLE READ, READ ONLY` transaction for the incident, links and timeline, then the issue read).
+`GET /api/v1/incidents/{ref}` takes any API token, as the list does; it takes no locks and writes nothing (one `REPEATABLE READ, READ ONLY` transaction for the incident, links, timeline and issues).
 
 ```json
 {
   "incident": {"ref": "inc-3f6c...", "alert_status": "firing", "labels": {...}, "annotations": {...}, "triage_state": "investigating", "links": [...], ...},
+  "links_truncated": false,
   "events": [
     {"to_state": "new", "actor": "autosre", "actor_class": "system", "created_at": "..."},
     {"from_state": "new", "to_state": "investigating", "actor": "sam", "actor_class": "human", "reason": "...", "created_at": "..."}
@@ -215,7 +218,7 @@ The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when 
 }
 ```
 
-- `incident` is the same object the list returns.
+- `incident` is the same object the list returns. Its `links` hold every outbound link and the newest 1000 inbound ones; past that `links_truncated` is `true`.
 - `events` is the `incident_events` timeline oldest first; the creation event has no `from_state`. Past 1000 events only the newest 1000 are returned and `events_truncated` is `true`.
 - `issues` are the incident's issues newest first, as in the [issue list](#issue-list), at most 100; past that `issues_truncated` is `true` and `GET /api/v1/issues?incident=<ref>` pages the rest.
 - `suggested` comes from the firing rule's annotations: `target` is `sre_issue_repo` in `provider:path` form (a bare `owner/repo` means `github`), spelt as in `issue_allowed_repos` when listed there; `target_allowed` says whether the issue API would accept it (`false` when no provider is configured, the target is not allowlisted, or the annotation does not parse, in which case `target` is absent). `summary` is `sre_public_summary`, trimmed. Both only pre-fill: a submitted issue is checked and scrubbed like any other.
@@ -225,7 +228,7 @@ The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when 
 | `200` | the body above |
 | `401` | missing or unknown token |
 | `404` | not an `inc-` ref, or no such incident |
-| `503` | the store failed |
+| `503` | the store failed, or the read timed out (with `Retry-After`) |
 
 ### Incident links
 
@@ -298,14 +301,14 @@ No field may hold control or invisible format characters, an HTML comment (`<!--
 
 | Parameter | Meaning |
 | --- | --- |
-| `state` | `held`, `pending`, `created`, `failed`, `cancelled`, `skipped`; comma-separated or repeated |
+| `state` | `held`, `pending`, `created`, `failed`, `cancelled`; comma-separated or repeated |
 | `incident` | an `inc-` ref: that incident's issues |
 | `provider` | a provider name, such as `github` |
 | `closed` | `true`: the issue poller recorded the issue closed; `false`: it did not |
 | `limit` | 1 to 500, default 100 |
 | `before` | the `next` value of the previous page (an `iss-` ref; one that names no issue is a 400) |
 
-The response is `{"issues": [...], "next": "<ref>"}`; `next` is present when the page is full. Each issue shows `ref`, `state`, `target`, `provider`, `repo`, `external_id`, `number`, the rendered `title`, `incident_ref`, `attempts`, `last_error_stage`, `closed_at`, `close_reason`, `created_at` and `updated_at`; never the body. Only issues filed through the API are listed; rows left from the removed alert path have no request to show.
+The response is `{"issues": [...], "next": "<ref>"}`; `next` is present when the page is full. Each issue shows `ref`, `state`, `target`, `provider`, `repo`, `external_id`, `number`, the rendered `title`, `incident_ref`, `attempts`, `last_error_stage`, `closed_at`, `close_reason`, `created_at` and `updated_at`; never the body. Only issues filed through the API are listed; rows left from the removed alert path have no request to show. A bad parameter is `400` `{"error", "fields": [{"field", "message"}]}`, as for a submission; a read that times out is `503` with `Retry-After` (see [Triage API](#triage-api) on bounded reads).
 
 ```sh
 curl -sS -X POST https://autosre.example/api/v1/issues \

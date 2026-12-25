@@ -71,9 +71,9 @@ func TestListRejectsBadParameters(t *testing.T) {
 		"?limit=501":                     "limit",
 	} {
 		r, _ := f.list(q)
-		var pe paramError
-		_ = json.Unmarshal([]byte(r.raw), &pe)
-		if r.code != http.StatusBadRequest || pe.Field != field {
+		var e errorBody
+		_ = json.Unmarshal([]byte(r.raw), &e)
+		if r.code != http.StatusBadRequest || len(e.Fields) != 1 || e.Fields[0].Field != field || e.Fields[0].Message == "" {
 			t.Errorf("%s: %d %s", q, r.code, r.raw)
 		}
 	}

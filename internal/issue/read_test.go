@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/IUCLabs/autosre/internal/dbread"
 	"github.com/IUCLabs/autosre/internal/pgfake"
 )
 
@@ -16,6 +17,8 @@ func TestPGStoreList(t *testing.T) {
 	at := time.Date(2026, 12, 24, 10, 0, 0, 0, time.FixedZone("x", 3600))
 	db := &pgfake.DB{Handler: func(sql string, a []any) ([][]any, error) {
 		switch sql {
+		case dbread.ReadOnlySQL, dbread.TimeoutSQL:
+			return nil, nil
 		case issueIDByRefSQL:
 			return [][]any{{int64(40)}}, nil
 		case listSQL:
@@ -53,10 +56,14 @@ func TestPGStoreList(t *testing.T) {
 func TestPGStoreListNoFilters(t *testing.T) {
 	var args []any
 	db := &pgfake.DB{Handler: func(sql string, a []any) ([][]any, error) {
-		if sql != listSQL {
-			t.Fatalf("unexpected %s", sql)
+		switch sql {
+		case dbread.ReadOnlySQL, dbread.TimeoutSQL:
+			return nil, nil
+		case listSQL:
+			args = a
+			return nil, nil
 		}
-		args = a
+		t.Fatalf("unexpected %s", sql)
 		return nil, nil
 	}}
 	got, err := NewPGStore(db).List(context.Background(), ListFilter{Limit: 100})
@@ -66,14 +73,14 @@ func TestPGStoreListNoFilters(t *testing.T) {
 	if !reflect.DeepEqual(args, []any{nil, nil, nil, nil, nil, 100}) {
 		t.Fatalf("args = %v", args)
 	}
-	if want := []string{"begin", listSQL, "commit"}; !reflect.DeepEqual(db.Log(), want) {
+	if want := []string{"begin", dbread.ReadOnlySQL, dbread.TimeoutSQL, listSQL, "commit"}; !reflect.DeepEqual(db.Log(), want) {
 		t.Fatalf("log = %q", db.Log())
 	}
 }
 
 func TestPGStoreListUnknownCursor(t *testing.T) {
 	db := &pgfake.DB{Handler: func(sql string, _ []any) ([][]any, error) {
-		if sql != issueIDByRefSQL {
+		if sql != issueIDByRefSQL && sql != dbread.ReadOnlySQL && sql != dbread.TimeoutSQL {
 			t.Fatalf("listed after an unknown cursor: %s", sql)
 		}
 		return nil, nil
@@ -97,5 +104,8 @@ func TestListSQLIsAPlainRead(t *testing.T) {
 	}
 	if ValidState("open") {
 		t.Error("open is not an issue state")
+	}
+	if ValidState("skipped") {
+		t.Error("skipped rows have no request, so the list can never show one")
 	}
 }

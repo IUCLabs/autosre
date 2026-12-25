@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/IUCLabs/autosre/internal/auth"
+	"github.com/IUCLabs/autosre/internal/dbread"
 )
 
 // WontFixReview is how long a wont_fix incident may keep firing before it is listed for review.
@@ -264,7 +265,7 @@ func nullString(s string) any {
 	return s
 }
 
-// List returns incidents newest first.
+// List returns incidents newest first, in one read-only snapshot.
 func (s *TriageStore) List(ctx context.Context, f Filter) ([]View, error) {
 	var states any
 	if len(f.States) > 0 {
@@ -287,6 +288,9 @@ func (s *TriageStore) List(ctx context.Context, f Filter) ([]View, error) {
 	}
 	out := []View{}
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if err := dbread.Begin(ctx, tx); err != nil {
+			return err
+		}
 		var before any
 		if f.Before != "" {
 			var id int64
@@ -327,17 +331,24 @@ func loadLinks(ctx context.Context, tx pgx.Tx, views []View) error {
 		return nil
 	}
 	ids := make([]int64, len(views))
-	byID := make(map[int64]*View, len(views))
 	for i := range views {
-		views[i].Links = []Link{}
 		ids[i] = views[i].ID
-		byID[views[i].ID] = &views[i]
 	}
 	rows, err := tx.Query(ctx, linksSQL, ids)
 	if err != nil {
 		return err
 	}
+	return scanLinks(rows, views)
+}
+
+// scanLinks adds each link row to the views it touches, once per direction.
+func scanLinks(rows pgx.Rows, views []View) error {
 	defer rows.Close()
+	byID := make(map[int64]*View, len(views))
+	for i := range views {
+		views[i].Links = []Link{}
+		byID[views[i].ID] = &views[i]
+	}
 	for rows.Next() {
 		var from, to int64
 		var l Link

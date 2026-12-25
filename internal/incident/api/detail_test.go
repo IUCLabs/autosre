@@ -11,24 +11,34 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/IUCLabs/autosre/internal/incident"
 	"github.com/IUCLabs/autosre/internal/issue"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/issue/provider/providertest"
 )
 
-// Get serves a detail with a fixed timeline; Detail.View is the stored incident.
-func (m *memStore) Get(_ context.Context, r string) (incident.Detail, error) {
+// Get serves a detail with a fixed timeline; Detail.View is the stored incident; also runs in the same call, as in one transaction.
+func (m *memStore) Get(ctx context.Context, r string, also func(context.Context, pgx.Tx) error) (incident.Detail, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.err != nil {
+		m.mu.Unlock()
 		return incident.Detail{}, m.err
 	}
 	v, ok := m.byRef[r]
 	if !ok {
+		m.mu.Unlock()
 		return incident.Detail{}, incident.ErrNotFound
 	}
-	return incident.Detail{View: *v, Events: []incident.TimelineEvent{{To: incident.TriageNew, Actor: "autosre", ActorClass: "system", CreatedAt: clock}}}, nil
+	d := incident.Detail{View: *v, Events: []incident.TimelineEvent{{To: incident.TriageNew, Actor: "autosre", ActorClass: "system", CreatedAt: clock}}}
+	m.mu.Unlock()
+	if also != nil {
+		if err := also(ctx, nil); err != nil {
+			return incident.Detail{}, err
+		}
+	}
+	return d, nil
 }
 
 type memIssues struct {
@@ -38,7 +48,7 @@ type memIssues struct {
 	err     error
 }
 
-func (m *memIssues) List(_ context.Context, f issue.ListFilter) ([]issue.Summary, error) {
+func (m *memIssues) ListIn(_ context.Context, _ pgx.Tx, f issue.ListFilter) ([]issue.Summary, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.filters = append(m.filters, f)

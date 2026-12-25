@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/IUCLabs/autosre/internal/dbread"
 	"github.com/IUCLabs/autosre/internal/pgfake"
 	"github.com/IUCLabs/autosre/migrations"
 )
@@ -318,6 +319,9 @@ func TestTriageStoreList(t *testing.T) {
 				{int64(8), int64(7), LinkRecurrenceOf, targetRef, testRef, "autosre", "system", t0},
 				{int64(7), int64(99), LinkDuplicateOf, testRef, "inc-00000000000000cc", "ben", "human", now},
 			}, nil
+		}
+		if sql == dbread.ReadOnlySQL || sql == dbread.TimeoutSQL {
+			return nil, nil
 		}
 		if sql == idByRefSQL {
 			if a[0] != testRef {

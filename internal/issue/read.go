@@ -9,13 +9,14 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/IUCLabs/autosre/internal/dbread"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 )
 
-// States lists every issue row state.
-var States = []string{"held", "pending", "created", "failed", "cancelled", "skipped"}
+// States lists the states a listed issue can be in; skipped rows predate the API and are never listed.
+var States = []string{"held", "pending", "created", "failed", "cancelled"}
 
-// ValidState reports whether s is an issue row state.
+// ValidState reports whether s is a listable issue state.
 func ValidState(s string) bool { return slices.Contains(States, s) }
 
 // ErrUnknownCursor means the list's before ref names no issue.
@@ -75,63 +76,72 @@ func nullText(s string) any {
 	return s
 }
 
-// List returns issues newest first.
+// List returns issues newest first, in one read-only snapshot.
 func (s *PGStore) List(ctx context.Context, f ListFilter) ([]Summary, error) {
-	var states, closed any
+	var out []Summary
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if err := dbread.Begin(ctx, tx); err != nil {
+			return err
+		}
+		var err error
+		out, err = s.ListIn(ctx, tx, f)
+		return err
+	})
+	return out, err
+}
+
+// ListIn returns issues newest first within the caller's transaction.
+func (s *PGStore) ListIn(ctx context.Context, tx pgx.Tx, f ListFilter) ([]Summary, error) {
+	var states, closed, before any
 	if len(f.States) > 0 {
 		states = f.States
 	}
 	if f.Closed != nil {
 		closed = *f.Closed
 	}
-	var out []Summary
-	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		out = []Summary{}
-		var before any
-		if f.Before != "" {
-			var id int64
-			err := tx.QueryRow(ctx, issueIDByRefSQL, f.Before).Scan(&id)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrUnknownCursor
-			}
-			if err != nil {
-				return err
-			}
-			before = id
+	if f.Before != "" {
+		var id int64
+		err := tx.QueryRow(ctx, issueIDByRefSQL, f.Before).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrUnknownCursor
 		}
-		rows, err := tx.Query(ctx, listSQL, states, nullText(f.IncidentRef), nullText(f.Provider), closed, before, f.Limit)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var v Summary
-			var prov, target, ext, incident, stage, reason *string
-			if err := rows.Scan(&v.Ref, &v.State, &prov, &target, &ext, &v.Title, &incident, &v.Attempts, &stage,
-				&v.ClosedAt, &reason, &v.CreatedAt, &v.UpdatedAt); err != nil {
-				return err
-			}
-			if prov != nil && target != nil {
-				v.Provider, v.Repo = *prov, *target
-				v.Target = provider.Target{Provider: *prov, Path: *target}.String()
-			}
-			if ext != nil {
-				v.ExternalID = *ext
-				if n, err := strconv.Atoi(*ext); err == nil {
-					v.Number = n
-				}
-			}
-			v.IncidentRef, v.LastErrorStage, v.CloseReason = deref(incident), deref(stage), deref(reason)
-			if v.ClosedAt != nil {
-				c := v.ClosedAt.UTC()
-				v.ClosedAt = &c
-			}
-			v.CreatedAt, v.UpdatedAt = v.CreatedAt.UTC(), v.UpdatedAt.UTC()
-			out = append(out, v)
+		before = id
+	}
+	rows, err := tx.Query(ctx, listSQL, states, nullText(f.IncidentRef), nullText(f.Provider), closed, before, f.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Summary{}
+	for rows.Next() {
+		var v Summary
+		var prov, target, ext, incident, stage, reason *string
+		if err := rows.Scan(&v.Ref, &v.State, &prov, &target, &ext, &v.Title, &incident, &v.Attempts, &stage,
+			&v.ClosedAt, &reason, &v.CreatedAt, &v.UpdatedAt); err != nil {
+			return nil, err
 		}
-		return rows.Err()
-	})
-	return out, err
+		if prov != nil && target != nil {
+			v.Provider, v.Repo = *prov, *target
+			v.Target = provider.Target{Provider: *prov, Path: *target}.String()
+		}
+		if ext != nil {
+			v.ExternalID = *ext
+			if n, err := strconv.Atoi(*ext); err == nil {
+				v.Number = n
+			}
+		}
+		v.IncidentRef, v.LastErrorStage, v.CloseReason = deref(incident), deref(stage), deref(reason)
+		if v.ClosedAt != nil {
+			c := v.ClosedAt.UTC()
+			v.ClosedAt = &c
+		}
+		v.CreatedAt, v.UpdatedAt = v.CreatedAt.UTC(), v.UpdatedAt.UTC()
+		out = append(out, v)
+	}
+	return out, rows.Err()
 }
 
 func deref(s *string) string {

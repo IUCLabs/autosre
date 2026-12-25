@@ -21,9 +21,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/IUCLabs/autosre/internal/auth"
+	"github.com/IUCLabs/autosre/internal/dbread"
 	"github.com/IUCLabs/autosre/internal/incident"
 	"github.com/IUCLabs/autosre/internal/issue"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
@@ -101,13 +103,13 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 // Store is the incident persistence the handler needs.
 type Store interface {
 	List(ctx context.Context, f incident.Filter) ([]incident.View, error)
-	Get(ctx context.Context, ref string) (incident.Detail, error)
+	Get(ctx context.Context, ref string, also func(context.Context, pgx.Tx) error) (incident.Detail, error)
 	Triage(ctx context.Context, t incident.Transition) (incident.View, bool, error)
 }
 
-// Issues lists the issues a detail read shows.
+// Issues lists the issues a detail read shows, inside the incident's read transaction.
 type Issues interface {
-	List(ctx context.Context, f issue.ListFilter) ([]issue.Summary, error)
+	ListIn(ctx context.Context, tx pgx.Tx, f issue.ListFilter) ([]issue.Summary, error)
 }
 
 // Options configures a Handler.
@@ -117,6 +119,8 @@ type Options struct {
 	Issues Issues
 	// Targets, when set, says whether a suggested target is in the issue allowlist; nil when no provider is configured.
 	Targets *issue.Targets
+	// Reads bounds the list and detail reads; share one gate with every other API read.
+	Reads   *dbread.Gate
 	Metrics *Metrics
 	Log     *slog.Logger
 	Now     func() time.Time
@@ -138,6 +142,9 @@ func NewHandler(o Options) (*Handler, error) {
 	}
 	if o.Now == nil {
 		o.Now = time.Now
+	}
+	if o.Reads == nil {
+		o.Reads = dbread.NewGate(0, 0)
 	}
 	return &Handler{o: o}, nil
 }
@@ -161,9 +168,10 @@ type ListResponse struct {
 }
 
 // DetailResponse is the body of GET /api/v1/incidents/{ref}: the incident, its timeline oldest first, its issues newest
-// first and what its rule suggests for an issue.
+// first, all from one snapshot, and what its rule suggests for an issue.
 type DetailResponse struct {
 	Incident        incident.View            `json:"incident"`
+	LinksTruncated  bool                     `json:"links_truncated"`
 	Events          []incident.TimelineEvent `json:"events"`
 	EventsTruncated bool                     `json:"events_truncated"`
 	Issues          []issue.Summary          `json:"issues"`
@@ -222,15 +230,18 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.Now = h.o.Now()
-	views, err := h.o.Store.List(r.Context(), f)
+	ctx, done, err := h.o.Reads.Enter(r.Context())
+	var views []incident.View
+	if err == nil {
+		views, err = h.o.Store.List(ctx, f)
+	}
+	done()
 	if errors.Is(err, incident.ErrUnknownCursor) {
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: "names no incident", Field: "before"})
 		return
 	}
 	if err != nil {
-		h.o.Log.Warn("incident list failed")
-		h.o.Log.Debug("incident list error", "err", err)
-		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "store failed"})
+		h.readFailed(w, "incident list", err)
 		return
 	}
 	resp := ListResponse{Incidents: views}
@@ -344,29 +355,44 @@ func (h *Handler) detail(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, errorBody{Error: "not found"})
 		return
 	}
-	d, err := h.o.Store.Get(r.Context(), ref)
+	ctx, done, err := h.o.Reads.Enter(r.Context())
+	var d incident.Detail
+	var issues []issue.Summary
+	if err == nil {
+		d, err = h.o.Store.Get(ctx, ref, func(ctx context.Context, tx pgx.Tx) error {
+			var err error
+			issues, err = h.o.Issues.ListIn(ctx, tx, issue.ListFilter{IncidentRef: ref, Limit: DetailIssues + 1})
+			return err
+		})
+	}
+	done()
 	if errors.Is(err, incident.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, errorBody{Error: "not found"})
 		return
 	}
 	if err != nil {
-		h.o.Log.Warn("incident read failed")
-		h.o.Log.Debug("incident read error", "err", err)
-		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "store failed"})
+		h.readFailed(w, "incident read", err)
 		return
 	}
-	issues, err := h.o.Issues.List(r.Context(), issue.ListFilter{IncidentRef: ref, Limit: DetailIssues + 1})
-	if err != nil {
-		h.o.Log.Warn("incident issues read failed")
-		h.o.Log.Debug("incident issues read error", "err", err)
-		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "store failed"})
-		return
-	}
-	resp := DetailResponse{Incident: d.View, Events: d.Events, EventsTruncated: d.EventsTruncated, Issues: issues, Suggested: h.suggest(d.Annotations)}
+	resp := DetailResponse{Incident: d.View, Events: d.Events, EventsTruncated: d.EventsTruncated, LinksTruncated: d.LinksTruncated,
+		Issues: issues, Suggested: h.suggest(d.Annotations)}
 	if len(issues) > DetailIssues {
 		resp.Issues, resp.IssuesTruncated = issues[:DetailIssues], true
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// readFailed answers a failed read with 503; one that ran out of time or read slots also says when to retry.
+func (h *Handler) readFailed(w http.ResponseWriter, what string, err error) {
+	if dbread.TimedOut(err) {
+		h.o.Log.Warn(what + " timed out")
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "read timed out or too many reads; retry"})
+		return
+	}
+	h.o.Log.Warn(what + " failed")
+	h.o.Log.Debug(what+" error", "err", err)
+	writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "store failed"})
 }
 
 // suggest reads the rule's issue annotations; a target outside the allowlist is still shown, marked not allowed.

@@ -18,6 +18,7 @@ import (
 
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/config"
+	"github.com/IUCLabs/autosre/internal/issue"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/pgfake"
 	"github.com/IUCLabs/autosre/internal/server"
@@ -111,7 +112,7 @@ func TestNewIncidentAPI(t *testing.T) {
 		return 0
 	}
 	srv := server.New(server.Options{Log: log})
-	if err := newIncidentAPI(tokensFor(t, config.Default()), &pgfake.DB{}, nil, srv, log); err != nil {
+	if err := newIncidentAPI(tokensFor(t, config.Default()), &pgfake.DB{}, nil, nil, srv, log); err != nil {
 		t.Fatal(err)
 	}
 	if code := get(srv); code != http.StatusNotFound {
@@ -121,7 +122,7 @@ func TestNewIncidentAPI(t *testing.T) {
 	cfg.APIActors = []config.APIActor{{Name: "ben", Class: "human", Approver: true}}
 	cfg.APIActorTokens = map[string]string{"ben": "0123456789abcdef-ben"}
 	srv = server.New(server.Options{Log: log})
-	if err := newIncidentAPI(tokensFor(t, cfg), &pgfake.DB{}, nil, srv, log); err != nil {
+	if err := newIncidentAPI(tokensFor(t, cfg), &pgfake.DB{}, nil, nil, srv, log); err != nil {
 		t.Fatal(err)
 	}
 	if code := get(srv); code != http.StatusUnauthorized {
@@ -131,11 +132,19 @@ func TestNewIncidentAPI(t *testing.T) {
 
 func TestNewIssues(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	build := func(cfg config.Config, tokens *auth.Tokens, db issue.Beginner, srv *server.Server, log *slog.Logger) (*issue.Writer, *provider.Registry, error) {
+		reg, targets, err := newTargets(cfg)
+		if err != nil {
+			return nil, nil, err
+		}
+		w, err := newIssues(cfg, tokens, db, reg, targets, nil, srv, log)
+		return w, reg, err
+	}
 	newSrv := func() *server.Server { return server.New(server.Options{Log: log}) }
 	cfg := config.Default()
 	cfg.APIToken = "0123456789abcdef-api"
 	srv := newSrv()
-	if w, reg, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w != nil || reg != nil || err != nil {
+	if w, reg, err := build(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w != nil || reg != nil || err != nil {
 		t.Fatalf("disabled writer built: %v %v %v", w, reg, err)
 	}
 	if code := apiStatus(srv); code != http.StatusNotFound {
@@ -148,7 +157,7 @@ func TestNewIssues(t *testing.T) {
 	cfg.GitHubAppID, cfg.GitHubInstallationID = "123", 9
 	cfg.GitHubPrivateKey = string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}))
 	srv = newSrv()
-	if w, reg, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w == nil || reg == nil || err != nil {
+	if w, reg, err := build(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w == nil || reg == nil || err != nil {
 		t.Fatalf("env key: %v", err)
 	} else if p, ok := reg.Get("github"); !ok {
 		t.Fatal("github provider not registered")
@@ -160,7 +169,7 @@ func TestNewIssues(t *testing.T) {
 	}
 	cfg.APIToken = ""
 	srv = newSrv()
-	if w, _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w == nil || err != nil {
+	if w, _, err := build(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w == nil || err != nil {
 		t.Fatalf("writer without api token: %v", err)
 	}
 	if code := apiStatus(srv); code != http.StatusNotFound {
@@ -168,13 +177,13 @@ func TestNewIssues(t *testing.T) {
 	}
 	cfg.APIToken = "0123456789abcdef-api"
 	cfg.IssueAllowedRepos = map[string][]string{"github": {"not-a-repo"}}
-	if _, _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil {
+	if _, _, err := build(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil {
 		t.Fatal("invalid github target accepted")
 	}
 	cfg.IssueAllowedRepos = nil
 	cfg.GitHubPrivateKey = ""
 	cfg.GitHubPrivateKeyFile = filepath.Join(t.TempDir(), "absent.pem")
-	if _, _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil {
+	if _, _, err := build(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil {
 		t.Fatal("missing key file accepted")
 	}
 	p := filepath.Join(t.TempDir(), "bad.pem")
@@ -182,7 +191,16 @@ func TestNewIssues(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.GitHubPrivateKeyFile = p
-	if _, _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil || strings.Contains(err.Error(), "MIIsecret") {
+	if _, _, err := build(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil || strings.Contains(err.Error(), "MIIsecret") {
 		t.Fatalf("bad key: %v", err)
+	}
+}
+
+// API reads always leave connections for the processor, triage and the writer.
+func TestReadSlotsStayBelowThePool(t *testing.T) {
+	for pool, want := range map[int32]int{1: 1, 2: 1, 4: 2, 5: 2, 16: 8} {
+		if got := readSlots(pool); got != want || (pool > 1 && got >= int(pool)) {
+			t.Errorf("pool %d: %d read slots, want %d", pool, got, want)
+		}
 	}
 }
