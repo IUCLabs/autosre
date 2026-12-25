@@ -143,11 +143,13 @@ func (e *Elector) campaign(ctx context.Context) {
 		wg      sync.WaitGroup
 	)
 	lock := e.lock()
-	// Ending the round once the tasks are cancelled releases the Lease instead of holding it with nothing running.
+	idle := make(chan struct{})
+	lock.idle, lock.shutdown = idle, ctx.Done()
 	round, endRound := context.WithCancel(ctx)
 	defer endRound()
 	// OnStartedLeading runs in a goroutine client-go does not wait for, so register it before the round ends or skip it.
 	started := func(lctx context.Context) {
+		defer close(idle)
 		mu.Lock()
 		if stopped {
 			mu.Unlock()
@@ -159,8 +161,10 @@ func (e *Elector) campaign(ctx context.Context) {
 		// client-go cancels lctx only after its release call, which a hung API server can hold past LeaseDuration.
 		tctx, cancel := context.WithCancel(lctx)
 		defer cancel()
-		go e.watchRenewals(tctx, func() { cancel(); endRound() }, lock)
+		go e.watchRenewals(tctx, cancel, lock)
 		e.lead(tctx)
+		// The tasks have stopped: end the round so the Lease is released rather than held with nothing running.
+		endRound()
 	}
 	le, err := e.electorWith(lock, started, func() {})
 	if err != nil {
@@ -243,10 +247,13 @@ func (e *Elector) lead(ctx context.Context) {
 }
 
 // renewLock records when the last successful write of our record was sent; a standby's expiry clock starts no earlier.
+// It also holds client-go's release until the tasks have stopped, unless the process is shutting down.
 type renewLock struct {
 	resourcelock.Interface
-	mu   sync.Mutex
-	last time.Time
+	idle     <-chan struct{}
+	shutdown <-chan struct{}
+	mu       sync.Mutex
+	last     time.Time
 }
 
 func (l *renewLock) Create(ctx context.Context, r resourcelock.LeaderElectionRecord) error {
@@ -257,6 +264,14 @@ func (l *renewLock) Create(ctx context.Context, r resourcelock.LeaderElectionRec
 }
 
 func (l *renewLock) Update(ctx context.Context, r resourcelock.LeaderElectionRecord) error {
+	if r.HolderIdentity == "" && l.idle != nil {
+		select {
+		case <-l.idle:
+		case <-l.shutdown:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	sent := time.Now()
 	err := l.Interface.Update(ctx, r)
 	l.renewed(sent, err)

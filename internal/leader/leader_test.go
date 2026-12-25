@@ -13,6 +13,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -56,6 +57,7 @@ type task struct {
 	finished atomic.Int32
 	overlap  atomic.Bool
 	stopping time.Duration
+	onCancel func()
 	starts   chan struct{}
 }
 
@@ -74,6 +76,9 @@ func (k *task) run(ctx context.Context) {
 	defer k.running.Add(-1)
 	k.starts <- struct{}{}
 	<-ctx.Done()
+	if k.onCancel != nil {
+		k.onCancel()
+	}
 	time.Sleep(k.stopping)
 	k.finished.Add(1)
 }
@@ -211,9 +216,11 @@ func TestOnlyOneReplicaLeadsAndStandbyTakesOver(t *testing.T) {
 func TestStolenLeaseStopsTasksThenRecampaigns(t *testing.T) {
 	client := fake.NewClientset()
 	// The fake tracker ignores resourceVersion, so once the lease is stolen refuse pod-a's stale writes as the API server would.
+	other := "pod-z"
 	var stolen atomic.Bool
-	client.PrependReactor("update", "leases", func(clienttesting.Action) (bool, runtime.Object, error) {
-		if stolen.Load() {
+	client.PrependReactor("update", "leases", func(a clienttesting.Action) (bool, runtime.Object, error) {
+		l := a.(clienttesting.UpdateAction).GetObject().(*coordinationv1.Lease)
+		if stolen.Load() && (l.Spec.HolderIdentity == nil || *l.Spec.HolderIdentity != other) {
 			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"}, testLease, errors.New("stale"))
 		}
 		return false, nil, nil
@@ -229,20 +236,20 @@ func TestStolenLeaseStopsTasksThenRecampaigns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	other := "pod-z"
 	l.Spec.HolderIdentity = &other
 	now := metav1.NewMicroTime(time.Now())
 	l.Spec.RenewTime = &now
+	stolen.Store(true)
 	if _, err := client.CoordinationV1().Leases(testNS).Update(context.Background(), l, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	stolen.Store(true)
 
 	waitFor(t, "tasks to stop", func() bool { return k.running.Load() == 0 && !e.IsLeader() })
-	stolen.Store(false)
-	if testutil.ToFloat64(m.lost) != 1 {
-		t.Fatalf("lost = %v, want 1", testutil.ToFloat64(m.lost))
+	if got := holder(t, client); got != other {
+		t.Fatalf("lease holder = %q, want %q", got, other)
 	}
+	stolen.Store(false)
+	waitFor(t, "loss to be counted", func() bool { return testutil.ToFloat64(m.lost) == 1 })
 	if k.finished.Load() != 1 {
 		t.Fatal("loss counted before the task finished stopping")
 	}
@@ -285,6 +292,59 @@ func TestFailingAPIServerStopsTasksBeforeLeaseExpires(t *testing.T) {
 	k.waitStart(t)
 	if k.overlap.Load() {
 		t.Fatal("new term started before the old task stopped")
+	}
+}
+
+func TestRecoveredAPIServerKeepsLeaseUntilTasksStop(t *testing.T) {
+	client := fake.NewClientset()
+	var failing, handover atomic.Bool
+	client.PrependReactor("*", "leases", func(clienttesting.Action) (bool, runtime.Object, error) {
+		if failing.Load() {
+			return true, nil, apierrors.NewServiceUnavailable("down")
+		}
+		return false, nil, nil
+	})
+	// Once pod-a has lost leadership, keep it from winning the Lease back so the next term is pod-b's.
+	client.PrependReactor("update", "leases", func(a clienttesting.Action) (bool, runtime.Object, error) {
+		l := a.(clienttesting.UpdateAction).GetObject().(*coordinationv1.Lease)
+		if !handover.Load() || l.Spec.HolderIdentity == nil || *l.Spec.HolderIdentity != "pod-a" {
+			return false, nil, nil
+		}
+		cur, err := client.Tracker().Get(coordinationv1.SchemeGroupVersion.WithResource("leases"), testNS, testLease)
+		if err != nil {
+			return true, nil, err
+		}
+		if h := cur.(*coordinationv1.Lease).Spec.HolderIdentity; h == nil || *h != "pod-a" {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"}, testLease, errors.New("handed over"))
+		}
+		return false, nil, nil
+	})
+	a, _ := newElector(t, client, "pod-a")
+	b, _ := newElector(t, client, "pod-b")
+	k := newTask()
+	k.stopping = 400 * time.Millisecond
+	k.onCancel = func() {
+		handover.Store(true)
+		failing.Store(false)
+	}
+	a.Add("k", k.run)
+	b.Add("k", k.run)
+
+	cancelA, doneA := start(a)
+	defer func() { cancelA(); <-doneA }()
+	k.waitStart(t)
+	cancelB, doneB := start(b)
+	defer func() { cancelB(); <-doneB }()
+	time.Sleep(100 * time.Millisecond)
+
+	failing.Store(true)
+	k.waitStart(t)
+	waitFor(t, "pod-b to lead", b.IsLeader)
+	if k.overlap.Load() {
+		t.Fatal("pod-b started its task before pod-a's had stopped")
+	}
+	if k.finished.Load() != 1 {
+		t.Fatalf("pod-a tasks finished = %d, want 1", k.finished.Load())
 	}
 }
 
