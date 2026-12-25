@@ -1,5 +1,5 @@
-// Package wiki is autosre's read-only web UI: server-rendered pages over the
-// autosre API, called as the wiki's delegate on behalf of the signed-in person.
+// Package wiki is autosre's web UI: server-rendered pages and triage forms over
+// the autosre API, called as the wiki's delegate on behalf of the signed-in person.
 package wiki
 
 import (
@@ -35,7 +35,7 @@ var SecurityHeaders = map[string]string{
 	"Content-Security-Policy": "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
 	"X-Content-Type-Options":  "nosniff",
 	"X-Frame-Options":         "DENY",
-	"Referrer-Policy":         "no-referrer",
+	"Referrer-Policy":         "same-origin",
 	"Cache-Control":           "no-store",
 }
 
@@ -63,21 +63,32 @@ var (
 // Metrics are the wiki's collectors.
 type Metrics struct {
 	calls *prometheus.CounterVec
+	csrf  *prometheus.CounterVec
 }
 
 // NewMetrics registers the wiki collectors on reg.
 func NewMetrics(reg prometheus.Registerer) *Metrics {
-	m := &Metrics{calls: prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "autosre_wiki_api_calls_total",
-		Help: "Calls from the wiki to the autosre API, by page and outcome (ok, busy, idp_unavailable, timeout, unauthorized, forbidden, not_found, invalid, error).",
-	}, []string{"page", "outcome"})}
-	reg.MustRegister(m.calls)
+	m := &Metrics{
+		calls: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "autosre_wiki_api_calls_total",
+			Help: "Calls from the wiki to the autosre API, by page and outcome (ok, busy, idp_unavailable, timeout, unauthorized, forbidden, not_found, invalid, conflict, error).",
+		}, []string{"page", "outcome"}),
+		csrf: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "autosre_wiki_forms_rejected_total",
+			Help: "Form submissions the wiki refused before calling the API, by reason (cross_origin, missing, invalid, expired, no_subject).",
+		}, []string{"reason"}),
+	}
+	reg.MustRegister(m.calls, m.csrf)
+	for _, r := range csrfReasons {
+		m.csrf.WithLabelValues(r)
+	}
 	return m
 }
 
 // Options configures a Handler.
 type Options struct {
 	Client  *Client
+	CSRF    *CSRF
 	Metrics *Metrics
 	Log     *slog.Logger
 }
@@ -90,8 +101,8 @@ type Handler struct {
 
 // NewHandler parses the embedded templates.
 func NewHandler(o Options) (*Handler, error) {
-	if o.Client == nil || o.Metrics == nil {
-		return nil, errors.New("wiki needs a client and metrics")
+	if o.Client == nil || o.CSRF == nil || o.Metrics == nil {
+		return nil, errors.New("wiki needs a client, a csrf signer and metrics")
 	}
 	if o.Log == nil {
 		o.Log = slog.Default()
@@ -115,6 +126,8 @@ func (h *Handler) Register(handle func(pattern string, handler http.Handler)) {
 	})))
 	handle("GET /incidents", secure(http.HandlerFunc(h.incidents)))
 	handle("GET /incidents/{ref}", secure(http.HandlerFunc(h.incident)))
+	handle("POST /incidents/{ref}/triage", secure(http.HandlerFunc(h.triageAction)))
+	handle("POST /incidents/{ref}/issues", secure(http.HandlerFunc(h.issueAction)))
 	handle("GET /issues", secure(http.HandlerFunc(h.issues)))
 	handle("/", secure(http.HandlerFunc(h.notFound)))
 }
@@ -141,7 +154,8 @@ var funcs = template.FuncMap{
 		}
 		return t.UTC().Format("2006-01-02 15:04:05 UTC")
 	},
-	"has": func(s []string, v string) bool { return slices.Contains(s, v) },
+	"has":        func(s []string, v string) bool { return slices.Contains(s, v) },
+	"severities": func() []string { return severities },
 	"title": func(labels map[string]string) string {
 		if n := labels["alertname"]; n != "" {
 			return n
@@ -215,6 +229,15 @@ type incidentPage struct {
 	Title string
 	Nav   string
 	incidentapi.DetailResponse
+	Flash   string
+	Problem *problem
+	// CSRF signs this page's forms; empty when the ID token has no sub to bind it to.
+	CSRF     string
+	Moves    []move
+	Held     []issue.Summary
+	Triage   triageForm
+	CanDraft bool
+	Draft    issueForm
 }
 
 type errorPage struct {
@@ -226,6 +249,7 @@ type errorPage struct {
 	Detail     string
 	RetryAfter int
 	SignOut    string
+	Back       string
 }
 
 func (h *Handler) incidents(w http.ResponseWriter, r *http.Request) {
@@ -257,13 +281,38 @@ func (h *Handler) incident(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, http.StatusNotFound, "Not found", "There is no incident with that reference.", "", 0)
 		return
 	}
+	h.showIncident(w, r, tok, ref, actionView{flash: flash(r.URL.Query())})
+}
+
+// showIncident renders the incident with its forms, refilled and with a banner when an action did not happen.
+func (h *Handler) showIncident(w http.ResponseWriter, r *http.Request, tok, ref string, v actionView) {
 	resp, err := h.o.Client.Incident(r.Context(), tok, ref)
 	if err != nil {
 		h.apiFailed(w, r, "incident", err)
 		return
 	}
 	h.o.Metrics.calls.WithLabelValues("incident", "ok").Inc()
-	h.render(w, "incident", http.StatusOK, incidentPage{Title: resp.Incident.Ref, Nav: "incidents", DetailResponse: resp})
+	state := resp.Incident.TriageState
+	p := incidentPage{
+		Title: resp.Incident.Ref, Nav: "incidents", DetailResponse: resp,
+		Flash: v.flash, Problem: v.problem, CSRF: h.o.CSRF.Token(subject(tok)), Moves: moves(state), Triage: v.triage,
+		CanDraft: slices.Contains(draftable, state),
+	}
+	for _, is := range resp.Issues {
+		if is.State == "held" {
+			p.Held = append(p.Held, is)
+		}
+	}
+	if v.draft != nil {
+		p.Draft = *v.draft
+	} else {
+		p.Draft = defaultDraft(resp.Suggested)
+	}
+	status := v.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	h.render(w, "incident", status, p)
 }
 
 func (h *Handler) issues(w http.ResponseWriter, r *http.Request) {
@@ -293,7 +342,7 @@ func (h *Handler) issues(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) notFound(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
-		h.fail(w, http.StatusMethodNotAllowed, "Read only", "The wiki only reads; it changes nothing.", "", 0)
+		h.fail(w, http.StatusMethodNotAllowed, "Method not allowed", "Changes go through the forms on an incident page.", "", 0)
 		return
 	}
 	h.fail(w, http.StatusNotFound, "Not found", "There is no page here.", "", 0)

@@ -1,6 +1,7 @@
 package wiki
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -29,20 +30,25 @@ const (
 	ref         = "inc-00000000000000aa"
 	otherRef    = "inc-00000000000000bb"
 	evil        = `<script>alert("x")</script>`
+	csrfKey     = "0123456789abcdef0123456789abcdef-test"
 )
 
 var t0 = time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
 
 // fakeAPI stands in for autosre: it records each call and answers with reply.
 type fakeAPI struct {
-	mu    sync.Mutex
-	calls []*http.Request
-	reply func(w http.ResponseWriter, r *http.Request)
+	mu     sync.Mutex
+	calls  []*http.Request
+	bodies [][]byte
+	reply  func(w http.ResponseWriter, r *http.Request)
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(b))
 	f.mu.Lock()
 	f.calls = append(f.calls, r.Clone(r.Context()))
+	f.bodies = append(f.bodies, b)
 	f.mu.Unlock()
 	f.reply(w, r)
 }
@@ -75,18 +81,25 @@ type fixture struct {
 	api     *fakeAPI
 	wiki    http.Handler
 	metrics *Metrics
+	csrf    *CSRF
+	now     time.Time
 }
 
 func newFixture(t *testing.T, timeout time.Duration, reply func(http.ResponseWriter, *http.Request)) *fixture {
 	t.Helper()
-	f := &fixture{api: &fakeAPI{reply: reply}, metrics: NewMetrics(prometheus.NewRegistry())}
+	f := &fixture{api: &fakeAPI{reply: reply}, metrics: NewMetrics(prometheus.NewRegistry()), now: t0}
+	csrf, err := NewCSRF([]byte(csrfKey), func() time.Time { return f.now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.csrf = csrf
 	srv := httptest.NewServer(f.api)
 	t.Cleanup(srv.Close)
 	c, err := NewClient(srv.URL+"/", delegateTok, timeout)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := NewHandler(Options{Client: c, Metrics: f.metrics, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	h, err := NewHandler(Options{Client: c, CSRF: f.csrf, Metrics: f.metrics, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
