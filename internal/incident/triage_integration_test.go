@@ -15,6 +15,9 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/IUCLabs/autosre/internal/auth"
+	"github.com/IUCLabs/autosre/internal/issue"
+	issueapi "github.com/IUCLabs/autosre/internal/issue/api"
+	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/migrations"
 )
 
@@ -77,7 +80,7 @@ func (s *pgServer) db(t *testing.T, migs ...string) *pgxpool.Pool {
 	return pool
 }
 
-var allMigrations = []string{"0001_meta.sql", "0002_inbox.sql", "0003_incidents.sql", "0004_issues.sql", "0005_issue_requests.sql", "0006_triage.sql"}
+var allMigrations = []string{"0001_meta.sql", "0002_inbox.sql", "0003_incidents.sql", "0004_issues.sql", "0005_issue_requests.sql", "0006_triage.sql", "0007_will_fix_gate.sql"}
 
 func applyMigrations(t *testing.T, db *pgxpool.Pool, names ...string) {
 	t.Helper()
@@ -410,6 +413,209 @@ func TestIntegrationTriage(t *testing.T) {
 			if got := scalar[string](t, db, `SELECT string_agg(triage_state || ':' || state, ',' ORDER BY id) FROM incidents WHERE fingerprint = $1`, fp); got != "closed:resolved,new:open" {
 				t.Fatalf("%s: incidents = %s", fp, got)
 			}
+		}
+	})
+}
+
+// submitIssue queues one API issue for incidentRef the way POST /api/v1/issues does.
+func submitIssue(t *testing.T, db *pgxpool.Pool, n int, incidentRef string) issueapi.Status {
+	t.Helper()
+	st, out, err := issueapi.NewPGStore(db).Submit(context.Background(), issueapi.Submission{
+		Key: fmt.Sprintf("key-%d", n), Hash: "h", Ref: fmt.Sprintf("iss-%016x", n), Target: provider.Target{Provider: "github", Path: "IUCLabs/autosre"},
+		Title: "bug: t", Body: "b", IncidentRef: incidentRef,
+	})
+	if err != nil || out != issueapi.Accepted {
+		t.Fatalf("submit %d: out=%v err=%v", n, out, err)
+	}
+	return st
+}
+
+// claimable is how many rows the writer would claim now.
+func claimable(t *testing.T, db *pgxpool.Pool) int {
+	t.Helper()
+	jobs, err := issue.NewPGStore(db).Claim(context.Background(), 100, time.Minute, fmt.Sprintf("tok-%d", time.Now().UnixNano()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(jobs)
+}
+
+func issueStates(t *testing.T, db *pgxpool.Pool, incidentID int64) string {
+	t.Helper()
+	return scalar[string](t, db, `SELECT coalesce(string_agg(state, ',' ORDER BY id), '') FROM issues WHERE incident_id = $1`, incidentID)
+}
+
+func TestIntegrationWillFixGate(t *testing.T) {
+	srv := newPGServer(t)
+	ctx := context.Background()
+	approver := auth.Actor{Name: "sam", Class: auth.ClassHuman, Approver: true}
+	llm := auth.Actor{Name: "investigator", Class: auth.ClassLLM}
+	start := time.Now().UTC().Add(-time.Hour)
+
+	t.Run("will_fix releases held issues in its transaction and later issues queue directly", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		s := NewTriageStore(db)
+		id := seed(t, db, "fp-gate", StateOpen, start, nil, "inc-0000000000000a01")
+		for n := range 2 {
+			if st := submitIssue(t, db, n+1, "inc-0000000000000a01"); st.State != issueapi.StateHeld {
+				t.Fatalf("issue %d for a new incident: %+v", n+1, st)
+			}
+		}
+		if _, _, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000a01", To: TriageInvestigating, Actor: llm}); err != nil {
+			t.Fatal(err)
+		}
+		if got := issueStates(t, db, id); got != "held,held" || claimable(t, db) != 0 {
+			t.Fatalf("before will_fix: states %s", got)
+		}
+		if _, _, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000a01", To: TriageWillFix, Expect: TriageNew, Actor: approver}); !errors.Is(err, ErrStale) {
+			t.Fatalf("stale will_fix: %v", err)
+		}
+		if got := issueStates(t, db, id); got != "held,held" {
+			t.Fatalf("refused will_fix released issues: %s", got)
+		}
+		v, changed, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000a01", To: TriageWillFix, Actor: approver})
+		if err != nil || !changed || v.IssuesReleased != 2 {
+			t.Fatalf("will_fix: changed=%v released=%d err=%v", changed, v.IssuesReleased, err)
+		}
+		ev := scalar[int64](t, db, `SELECT id FROM incident_events WHERE incident_id = $1 AND to_state = 'will_fix'`, id)
+		if n := scalar[int](t, db, `SELECT count(*) FROM issues WHERE incident_id = $1 AND state = 'pending' AND triage_event_id = $2`, id, ev); n != 2 {
+			t.Fatalf("%d issues released citing the will_fix event", n)
+		}
+		if st := submitIssue(t, db, 3, "inc-0000000000000a01"); st.State != issueapi.StatePending {
+			t.Fatalf("issue for a will_fix incident: %+v", st)
+		}
+		if n := claimable(t, db); n != 3 {
+			t.Fatalf("writer can claim %d issues, want 3", n)
+		}
+		if v, changed, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000a01", To: TriageWillFix, Actor: approver}); err != nil || changed || v.IssuesReleased != 0 {
+			t.Fatalf("repeat will_fix: changed=%v released=%d err=%v", changed, v.IssuesReleased, err)
+		}
+	})
+
+	t.Run("wont_fix and duplicate cancel held issues for good", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		s := NewTriageStore(db)
+		wf := seed(t, db, "fp-wf-gate", StateOpen, start, nil, "inc-0000000000000b01")
+		dup := seed(t, db, "fp-dup-gate", StateOpen, start, nil, "inc-0000000000000b02")
+		other := seed(t, db, "fp-other-gate", StateOpen, start, nil, "inc-0000000000000b03")
+		submitIssue(t, db, 1, "inc-0000000000000b01")
+		submitIssue(t, db, 2, "inc-0000000000000b01")
+		submitIssue(t, db, 3, "inc-0000000000000b02")
+		submitIssue(t, db, 4, "inc-0000000000000b03")
+		v, _, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000b01", To: TriageWontFix, Reason: "noise", Actor: approver})
+		if err != nil || v.IssuesCancelled != 2 {
+			t.Fatalf("wont_fix: cancelled=%d err=%v", v.IssuesCancelled, err)
+		}
+		if v, _, err = s.Triage(ctx, Transition{Ref: "inc-0000000000000b02", To: TriageDuplicate, Reason: "same cause", Actor: llm}); err != nil || v.IssuesCancelled != 1 {
+			t.Fatalf("duplicate: cancelled=%d err=%v", v.IssuesCancelled, err)
+		}
+		if got := issueStates(t, db, wf) + "|" + issueStates(t, db, dup) + "|" + issueStates(t, db, other); got != "cancelled,cancelled|cancelled|held" {
+			t.Fatalf("states = %s", got)
+		}
+		if n := scalar[int](t, db, `SELECT count(*) FROM issues s JOIN incident_events e ON e.id = s.triage_event_id WHERE s.state = 'cancelled' AND e.to_state IN ('wont_fix', 'duplicate') AND e.incident_id = s.incident_id`); n != 3 {
+			t.Fatalf("%d cancelled issues cite their cancelling event", n)
+		}
+		if claimable(t, db) != 0 {
+			t.Fatal("writer claimed a held or cancelled issue")
+		}
+		if st := submitIssue(t, db, 5, "inc-0000000000000b01"); st.State != issueapi.StateHeld {
+			t.Fatalf("issue for a wont_fix incident: %+v", st)
+		}
+		if _, _, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000b01", To: TriageInvestigating, Actor: approver}); err != nil {
+			t.Fatal(err)
+		}
+		if v, _, err = s.Triage(ctx, Transition{Ref: "inc-0000000000000b01", To: TriageWillFix, Actor: approver}); err != nil || v.IssuesReleased != 1 {
+			t.Fatalf("will_fix after reopen: released=%d err=%v", v.IssuesReleased, err)
+		}
+		if got := issueStates(t, db, wf); got != "cancelled,cancelled,pending" {
+			t.Fatalf("cancelled issues revived: %s", got)
+		}
+	})
+
+	t.Run("leaving will_fix holds new issues and leaves released ones queued", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		s := NewTriageStore(db)
+		id := seed(t, db, "fp-leave", StateOpen, start, nil, "inc-0000000000000c01")
+		submitIssue(t, db, 1, "inc-0000000000000c01")
+		if _, _, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000c01", To: TriageWillFix, Actor: approver}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000c01", To: TriageFixed, Actor: auth.System}); err != nil {
+			t.Fatal(err)
+		}
+		if st := submitIssue(t, db, 2, "inc-0000000000000c01"); st.State != issueapi.StateHeld {
+			t.Fatalf("issue after will_fix was left: %+v", st)
+		}
+		if got := issueStates(t, db, id); got != "pending,held" {
+			t.Fatalf("states = %s", got)
+		}
+	})
+
+	t.Run("submits racing will_fix are never left held", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		s := NewTriageStore(db)
+		for i := range 20 {
+			ref := fmt.Sprintf("inc-%016x", 0xd00+i)
+			id := seed(t, db, fmt.Sprintf("fp-gate-race-%d", i), StateOpen, start, nil, ref)
+			errs := make(chan error, 2)
+			gate := make(chan struct{})
+			go func() {
+				<-gate
+				_, _, err := s.Triage(ctx, Transition{Ref: ref, To: TriageWillFix, Actor: approver})
+				errs <- err
+			}()
+			go func() {
+				<-gate
+				_, _, err := issueapi.NewPGStore(db).Submit(ctx, issueapi.Submission{
+					Key: fmt.Sprintf("race-%d", i), Hash: "h", Ref: fmt.Sprintf("iss-%016x", 0xd00+i), Target: provider.Target{Provider: "github", Path: "IUCLabs/autosre"},
+					Title: "bug: t", Body: "b", IncidentRef: ref,
+				})
+				errs <- err
+			}()
+			close(gate)
+			for range 2 {
+				if err := <-errs; err != nil {
+					t.Fatalf("%s: %v", ref, err)
+				}
+			}
+			if got := issueStates(t, db, id); got != "pending" {
+				t.Fatalf("%s: issue left %s after will_fix", ref, got)
+			}
+		}
+	})
+
+	t.Run("0007 links API issues and holds unsent ones for undecided incidents", func(t *testing.T) {
+		db := srv.db(t, allMigrations[:6]...)
+		undecided := seed(t, db, "fp-mig-a", StateOpen, start, nil, "inc-0000000000000e01")
+		accepted := seedTriaged(t, db, "fp-mig-b", StateOpen, TriageWillFix, start, nil, "inc-0000000000000e02")
+		add := func(n int, state, incidentRef string) {
+			var ext any
+			if state == "created" {
+				ext = "1"
+			}
+			id := scalar[int64](t, db, `INSERT INTO issues (ref, provider, target, state, external_id, lease_token, lease_until) VALUES ($1, 'github', 'IUCLabs/autosre', $2, $3, 'tok', now() + interval '1 minute') RETURNING id`,
+				fmt.Sprintf("iss-%016x", n), state, ext)
+			exec(t, db, `INSERT INTO issue_requests (idempotency_key, request_hash, issue_id, title, body, incident_ref) VALUES ($1, 'h', $2, 't', 'b', $3)`,
+				fmt.Sprintf("mig-%d", n), id, nullString(incidentRef))
+		}
+		add(1, "pending", "inc-0000000000000e01")
+		add(2, "created", "inc-0000000000000e01")
+		add(3, "pending", "inc-0000000000000e02")
+		add(4, "pending", "")
+		applyMigrations(t, db, "0007_will_fix_gate.sql")
+		if got := issueStates(t, db, undecided) + "|" + issueStates(t, db, accepted); got != "held,created|pending" {
+			t.Fatalf("after 0007: %s", got)
+		}
+		if n := scalar[int](t, db, `SELECT count(*) FROM issues WHERE state = 'held' AND lease_token IS NULL AND lease_until IS NULL`); n != 1 {
+			t.Fatal("held issue kept its lease")
+		}
+		if got := scalar[string](t, db, `SELECT state || ':' || (incident_id IS NULL)::text FROM issues WHERE ref = 'iss-0000000000000004'`); got != "pending:true" {
+			t.Fatalf("standalone issue after 0007: %s", got)
+		}
+		exec(t, db, `UPDATE incidents SET triage_state = 'investigating' WHERE id = $1`, accepted)
+		applyMigrations(t, db, "0007_will_fix_gate.sql")
+		if got := issueStates(t, db, undecided) + "|" + issueStates(t, db, accepted); got != "held,created|pending" {
+			t.Fatalf("rerunning 0007 changed issues: %s", got)
 		}
 	})
 }

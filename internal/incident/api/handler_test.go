@@ -42,6 +42,8 @@ type memStore struct {
 	events  []event
 	filters []incident.Filter
 	err     error
+	// held is how many held issues each incident has for a will_fix, wont_fix or duplicate move to settle.
+	held int64
 }
 
 func (m *memStore) List(_ context.Context, f incident.Filter) ([]incident.View, error) {
@@ -85,7 +87,14 @@ func (m *memStore) Triage(_ context.Context, t incident.Transition) (incident.Vi
 	}
 	m.events = append(m.events, event{v.TriageState, t.To, t.Actor.Name, string(t.Actor.Class), t.Reason})
 	v.TriageState, v.TriageReason, v.TriageActor, v.TriageActorClass, v.TriageAt = t.To, t.Reason, t.Actor.Name, string(t.Actor.Class), clock
-	return *v, true, nil
+	out := *v
+	switch t.To {
+	case incident.TriageWillFix:
+		out.IssuesReleased, m.held = m.held, 0
+	case incident.TriageWontFix, incident.TriageDuplicate:
+		out.IssuesCancelled, m.held = m.held, 0
+	}
+	return out, true, nil
 }
 
 type fixture struct {
@@ -198,6 +207,28 @@ func TestWillFixNeedsApprover(t *testing.T) {
 		testutil.ToFloat64(f.metrics.requests.WithLabelValues(OutcomeUnchanged)) != 1 ||
 		testutil.ToFloat64(f.metrics.transitions.WithLabelValues(incident.TriageWillFix, "human")) != 1 {
 		t.Fatal("metrics not recorded")
+	}
+}
+
+// The response says how many held issues the move released or cancelled; the counts never appear on the incident itself.
+func TestTriageReportsSettledIssues(t *testing.T) {
+	f := newFixture(t, incident.TriageInvestigating)
+	f.store.held = 2
+	r, tr := f.triage(t, approverTok, TriageRequest{State: incident.TriageWillFix})
+	if r.code != http.StatusOK || tr.IssuesReleased != 2 || tr.IssuesCancelled != 0 {
+		t.Fatalf("will_fix: %d %s", r.code, r.body)
+	}
+	if strings.Contains(string(r.body), "issues_cancelled") || strings.Count(string(r.body), "issues_released") != 1 {
+		t.Fatalf("counts leaked onto the incident or zero count shown: %s", r.body)
+	}
+	if r, tr = f.triage(t, approverTok, TriageRequest{State: incident.TriageWillFix}); tr.IssuesReleased != 0 || strings.Contains(string(r.body), "issues_released") {
+		t.Fatalf("repeat will_fix reported a release: %s", r.body)
+	}
+
+	f = newFixture(t, incident.TriageNew)
+	f.store.held = 1
+	if r, tr := f.triage(t, approverTok, TriageRequest{State: incident.TriageWontFix, Reason: "noise"}); r.code != http.StatusOK || tr.IssuesCancelled != 1 || tr.IssuesReleased != 0 {
+		t.Fatalf("wont_fix: %d %s", r.code, r.body)
 	}
 }
 

@@ -33,14 +33,14 @@ func TestRenderBodyLayout(t *testing.T) {
 
 func TestRefPatterns(t *testing.T) {
 	for ref, want := range map[string][2]bool{
-		"iss-0123456789abcdef":  {true, true},
+		"iss-0123456789abcdef":  {true, false},
 		"inc-0123456789abcdef":  {false, true},
 		"iss-0123456789ABCDEF":  {false, false},
 		"iss-0123":              {false, false},
 		"inc-0123456789abcdef0": {false, false},
 	} {
-		if RefRE.MatchString(ref) != want[0] || LinkRefRE.MatchString(ref) != want[1] {
-			t.Errorf("%q: ref=%v link=%v", ref, RefRE.MatchString(ref), LinkRefRE.MatchString(ref))
+		if RefRE.MatchString(ref) != want[0] || IncidentRefRE.MatchString(ref) != want[1] {
+			t.Errorf("%q: ref=%v incident=%v", ref, RefRE.MatchString(ref), IncidentRefRE.MatchString(ref))
 		}
 	}
 }

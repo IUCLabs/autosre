@@ -142,3 +142,23 @@ func TestStoreSQLIsFencedAndMatchesMigration(t *testing.T) {
 		}
 	}
 }
+
+// The writer only ever claims and writes pending rows, so held and cancelled issues never reach a provider.
+func TestWriterNeverSeesHeldOrCancelled(t *testing.T) {
+	for name, sql := range map[string]string{"claim": claimSQL, "created": createdSQL, "failed": failedSQL, "abandon": abandonSQL, "pending": pendingSQL} {
+		if !strings.Contains(sql, "state = 'pending'") || strings.Contains(sql, "'held'") || strings.Contains(sql, "'cancelled'") {
+			t.Errorf("%s must touch pending rows only: %s", name, sql)
+		}
+	}
+	b, err := migrations.FS.ReadFile("0007_will_fix_gate.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(b)
+	for _, want := range []string{"'pending', 'created', 'skipped', 'failed', 'held', 'cancelled'", "ADD COLUMN IF NOT EXISTS triage_event_id BIGINT REFERENCES incident_events (id)",
+		"WHERE r.issue_id = s.id AND s.incident_id IS NULL", "s.state = 'pending' AND i.triage_state <> 'will_fix' THEN 'held'"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("0007 lacks %q", want)
+		}
+	}
+}

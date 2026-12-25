@@ -42,6 +42,9 @@ type View struct {
 	TriageActorClass string            `json:"triage_actor_class"`
 	TriageAt         time.Time         `json:"triage_at"`
 	CreatedAt        time.Time         `json:"created_at"`
+	// IssuesReleased and IssuesCancelled count the held issues the transition that returned this view moved.
+	IssuesReleased  int64 `json:"-"`
+	IssuesCancelled int64 `json:"-"`
 }
 
 // AlertStatus maps the stored incidents.state to the alert status callers see.
@@ -110,7 +113,29 @@ WHERE id = $1
 RETURNING triage_at`
 
 const eventSQL = `INSERT INTO incident_events (incident_id, from_state, to_state, actor, actor_class, reason, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7)`
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING id`
+
+// releaseSQL hands an incident's held issues to the writer queue, citing the will_fix event that accepted them.
+const releaseSQL = `UPDATE issues
+SET state = 'pending', next_attempt_at = now(), triage_event_id = $2, updated_at = now()
+WHERE incident_id = $1 AND state = 'held'`
+
+// cancelSQL ends an incident's held issues for good, citing the wont_fix or duplicate event; they are never sent.
+const cancelSQL = `UPDATE issues
+SET state = 'cancelled', triage_event_id = $2, updated_at = now()
+WHERE incident_id = $1 AND state = 'held'`
+
+// heldIssuesSQL returns the statement that settles held issues on a move to state, if any; other moves leave them held.
+func heldIssuesSQL(state string) string {
+	switch state {
+	case TriageWillFix:
+		return releaseSQL
+	case TriageWontFix, TriageDuplicate:
+		return cancelSQL
+	}
+	return ""
+}
 
 // TriageStore reads incidents and records triage transitions.
 type TriageStore struct{ db Beginner }
@@ -195,7 +220,8 @@ func (s *TriageStore) List(ctx context.Context, f Filter) ([]View, error) {
 }
 
 // Triage applies t under the alert's fingerprint lock and the incident's row lock, taken in the processor's order so its
-// latest-incident pick never waits on a row this changes; it records the event, and a move to the current state changes nothing and returns false.
+// latest-incident pick never waits on a row this changes; it records the event and, in the same transaction, releases the
+// incident's held issues on will_fix or cancels them on wont_fix or duplicate. A move to the current state changes nothing and returns false.
 func (s *TriageStore) Triage(ctx context.Context, t Transition) (View, bool, error) {
 	var v View
 	changed := false
@@ -247,10 +273,22 @@ func (s *TriageStore) Triage(ctx context.Context, t Transition) (View, bool, err
 		if err := tx.QueryRow(ctx, triageSQL, cur.ID, t.To, nullString(t.Reason), t.Actor.Name, string(t.Actor.Class)).Scan(&at); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, eventSQL, cur.ID, cur.TriageState, t.To, t.Actor.Name, string(t.Actor.Class), nullString(t.Reason), at); err != nil {
+		var eventID int64
+		if err := tx.QueryRow(ctx, eventSQL, cur.ID, cur.TriageState, t.To, t.Actor.Name, string(t.Actor.Class), nullString(t.Reason), at).Scan(&eventID); err != nil {
 			return err
 		}
 		v = cur
+		if sql := heldIssuesSQL(t.To); sql != "" {
+			tag, err := tx.Exec(ctx, sql, cur.ID, eventID)
+			if err != nil {
+				return err
+			}
+			if sql == releaseSQL {
+				v.IssuesReleased = tag.RowsAffected()
+			} else {
+				v.IssuesCancelled = tag.RowsAffected()
+			}
+		}
 		v.TriageState, v.TriageReason, v.TriageActor, v.TriageActorClass, v.TriageAt = t.To, t.Reason, t.Actor.Name, string(t.Actor.Class), at.UTC()
 		changed = true
 		return nil

@@ -204,8 +204,11 @@ func (r *Request) validate() []FieldError {
 		}
 		seen[strings.ToLower(l)] = true
 	}
-	if r.IncidentRef != "" && !issue.LinkRefRE.MatchString(r.IncidentRef) {
-		e.add("incident_ref", "must be inc- or iss- followed by 16 lower-case hex digits")
+	switch {
+	case r.IncidentRef == "" && bug:
+		e.add("incident_ref", "is required for kind bug")
+	case r.IncidentRef != "" && !issue.IncidentRefRE.MatchString(r.IncidentRef):
+		e.add("incident_ref", "must be inc- followed by 16 lower-case hex digits")
 	}
 	if r.Evidence != nil {
 		if len(r.Evidence) == 0 || len(r.Evidence) > MaxItems {

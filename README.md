@@ -128,7 +128,7 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 - A resolve with no incident (its firing was missed or has not been processed yet) records an incident that is already resolved.
 - An event older than the latest incident's first alert, ignored because it belongs to an earlier incident, is marked processed with no `incident_id`.
 - Fingerprints are locked in advisory-lock-key order (then fingerprint), so two replicas never take two colliding keys in opposite orders.
-- Every new incident gets an opaque public `ref` (`inc-<16 hex>`) that issue API requests link to with `incident_ref`, starts in triage state `new`, and gets a creation row in `incident_events`. An incident inserted by a pre-triage replica during a rolling deploy gets its missing creation row the next time the processor or a triage call touches it. Incidents queue no issues: a later triage gate decides which become code-repo issues.
+- Every new incident gets an opaque public `ref` (`inc-<16 hex>`) that issue API requests link to with `incident_ref`, starts in triage state `new`, and gets a creation row in `incident_events`. An incident inserted by a pre-triage replica during a rolling deploy gets its missing creation row the next time the processor or a triage call touches it. Incidents queue no issues themselves; issues submitted for one wait behind the [will_fix gate](#will_fix-gate).
 
 | Metric | Labels |
 | --- | --- |
@@ -149,9 +149,9 @@ Both endpoints take any API token (`Authorization: Bearer <token>`); the token's
 | `new` | Raised, nobody has looked | (creation) | autosre |
 | `investigating` | Being looked at | `new`, `needs_info`; `fixed`; reopen from `wont_fix`, `duplicate`, `closed` | `llm` and `human` from `new`/`needs_info`; `human` from `fixed` and on reopen from `duplicate`/`closed`; `human` approver only on reopen from `wont_fix` |
 | `needs_info` | Blocked on a question | `investigating` | `llm`, `human` |
-| `will_fix` | Accepted; issues will be raised | `new`, `investigating`, `needs_info` | `human` approver only |
-| `wont_fix` | Declined | `new`, `investigating`, `needs_info` | `human` approver only |
-| `duplicate` | Same cause as another incident | `new`, `investigating`, `needs_info` | `llm`, `human` |
+| `will_fix` | Accepted; its held issues are released to the writer | `new`, `investigating`, `needs_info` | `human` approver only |
+| `wont_fix` | Declined; its held issues are cancelled | `new`, `investigating`, `needs_info` | `human` approver only |
+| `duplicate` | Same cause as another incident; its held issues are cancelled | `new`, `investigating`, `needs_info` | `llm`, `human` |
 | `fixed` | Every issue raised from it is closed | `will_fix` | `human` approver only; autosre |
 | `closed` | Done; the next refire opens a new incident | `fixed`, `duplicate` | `human`; autosre closes a `duplicate` when its alert starts a new episode |
 
@@ -167,7 +167,7 @@ Only the newest incident for an alert can be reopened from `closed`; reopening a
 
 | Response | When |
 | --- | --- |
-| `200` `{"incident": {...}, "changed": true\|false}` | moved, or already there |
+| `200` `{"incident": {...}, "changed": true\|false, "issues_released": n, "issues_cancelled": n}` | moved, or already there; the counts appear only when the move released or cancelled held issues |
 | `400` `{"error", "field"}` | body not one JSON object of `state`, `reason`, `expected_state`; unknown state; missing or invalid `reason` (at most 2000 characters, no control characters) |
 | `401` | missing or unknown token |
 | `403` | the actor's class (or missing approver right) may not set that state |
@@ -175,7 +175,7 @@ Only the newest incident for an alert can be reopened from `closed`; reopening a
 | `409` | the move is not allowed from the current state, `expected_state` did not match, or reopening would give the alert a second open incident or the incident is not the alert's newest |
 | `503` | the store failed |
 
-Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_actor_class` and `triage_at` on the incident and inserts an `incident_events` row with the old and new state, actor, class, reason and time, in one transaction. The move takes the alert's fingerprint lock before the incident's row lock, the same order as the incident processor, so a triage call and a processing pass on the same alert run one after the other.
+Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_actor_class` and `triage_at` on the incident and inserts an `incident_events` row with the old and new state, actor, class, reason and time, in one transaction, together with releasing or cancelling the incident's held issues (see [will_fix gate](#will_fix-gate)). The move takes the alert's fingerprint lock before the incident's row lock, the same order as the incident processor, so a triage call and a processing pass on the same alert run one after the other.
 
 `GET /api/v1/incidents` lists incidents newest first. Query parameters, all optional; unknown or repeated ones are refused:
 
@@ -212,7 +212,7 @@ The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when 
 | `acceptance` | required | 1 to 20 items, each one line of up to 500 characters |
 | `severity` | optional | `critical`, `high`, `medium` or `low` |
 | `labels` | optional | up to 5, each from `issue_api_labels` (case-insensitive, sent in the configured spelling); only for providers with labels |
-| `incident_ref` | optional | `inc-<16 hex>` or `iss-<16 hex>` of an existing incident or issue |
+| `incident_ref` | required for `bug`, optional for `feat` | `inc-<16 hex>` of an existing incident; the issue belongs to it and waits behind the [will_fix gate](#will_fix-gate) |
 | `evidence` | optional, private targets only | 1 to 20 items of up to 2000 characters, multi-line; each is rendered in its own fenced block so markup and mentions stay inert |
 
 The rendered body may be at most as long as the target's provider allows (`Capabilities().MaxBody`; 65536 characters for GitHub, 0 meaning no limit). A request whose fields fit but whose body does not is a 400 naming `evidence` (or `body` when there is none).
@@ -221,7 +221,7 @@ No field may hold control or invisible format characters, an HTML comment (`<!--
 
 | Response | When |
 | --- | --- |
-| `202` `{"ref", "state": "pending", "target", "provider", "repo"}` | queued |
+| `202` `{"ref", "state": "pending"\|"held", "target", "provider", "repo"}` | stored: `pending` when queued for the writer, `held` when its incident is not `will_fix` |
 | `200` the existing issue's status | same `idempotency_key` and the same request (after trimming, and with the target in canonical form) |
 | `400` `{"error", "fields": [{"field", "message"}]}` | any field invalid, including an unknown `incident_ref`, a target that is unknown, unconfigured or not allowlisted, and `evidence` for a public target; every invalid field is listed |
 | `401` | missing or wrong token |
@@ -230,7 +230,7 @@ No field may hold control or invisible format characters, an HTML comment (`<!--
 | `422` `{"error", "fields"}` | public target and a field failed the scrub; each field names the rule it broke, never the value |
 | `503` | database unavailable |
 
-`GET /api/v1/issues/{ref}` returns `{"ref", "state", "target", "provider", "repo", "external_id", "number"}`: `state` is `pending`, `created` or `failed`, and `external_id` is the provider's id (for GitHub the issue number, also in `number`). The body is never returned.
+`GET /api/v1/issues/{ref}` returns `{"ref", "state", "target", "provider", "repo", "external_id", "number"}`: `state` is `held`, `pending`, `created`, `failed` or `cancelled`, and `external_id` is the provider's id (for GitHub the issue number, also in `number`). The body is never returned.
 
 ```sh
 curl -sS -X POST https://autosre.example/api/v1/issues \
@@ -252,6 +252,17 @@ curl -sS -X POST https://autosre.example/api/v1/issues \
 ```
 
 A bug body is the hidden marker, a header (`Severity`, `Related`, `Reference` lines), then `## Problem`, `## Expected`, `## Actual`, `## Reproduce` (numbered), `## Acceptance` (task list) and, for private targets, `## Evidence`. A feat has `## Need`, `## Proposal` (bullets) and `## Acceptance`. The request is stored in `issue_requests` with the rendered title and body and a SHA-256 of the canonical request; the issue row it queues is written by the shared writer below.
+
+### will_fix gate
+
+No issue reaches a git host until a person accepts its incident.
+
+- A `bug` must name its incident in `incident_ref`; a `feat` may name one or stand alone. A feat with no incident is queued at once. An incident may have any number of issues, across targets and providers.
+- An issue for an incident whose triage state is `will_fix` is stored `pending` and queued. For an incident in any other state, including `wont_fix`, `duplicate`, `fixed` and `closed`, it is stored `held` and the writer never sees it.
+- Setting the incident to `will_fix` (a `human` approver only) moves all its `held` issues to `pending`. `wont_fix` or `duplicate` moves them to `cancelled`, which is final: a later `will_fix` after a reopen does not revive them, so resubmit with a new `idempotency_key`. Moves to other states leave held issues held.
+- The release or cancel runs in the triage call's transaction, under the same fingerprint and row locks, after its `incident_events` row is written; each released or cancelled issue records that event's id in `issues.triage_event_id`. A submission reads the incident's state under a `FOR KEY SHARE` lock, so a submit racing a `will_fix` is either released by it or sees `will_fix` and queues.
+- Leaving `will_fix` (today only to `fixed`) does not pull back issues already released: a person accepted them, and one may be in flight to the provider. Issues submitted afterwards are held again until the next `will_fix`.
+- The writer claims and updates only `pending` rows, so `held` and `cancelled` issues are never sent.
 
 | Metric | Labels |
 | --- | --- |
@@ -287,6 +298,8 @@ Migration `0005` converted the `issues` table from one row per incident to this 
 ## Schema
 
 `migrations/NNNN_*.sql` are embedded and applied at startup under a Postgres advisory lock, so replicas can start together. Every `CREATE` must be `IF NOT EXISTS`-guarded.
+
+Migration `0007` adds the `held` and `cancelled` issue states and `issues.triage_event_id`, and sets `issues.incident_id` on API issues from their request's `incident_ref`. Those still `pending` for an incident not in `will_fix` become `held` (their lease is dropped; an in-flight create is adopted by marker after release). It only touches issues with no `incident_id` yet, so a re-run is a no-op. Issues linked to an `iss-` ref, which the API no longer accepts, are left as they are.
 
 Migration `0006` adds the triage columns (existing incidents start `new` as of their `created_at`) and `incident_events`, with a creation event for every incident. Incidents a later one already superseded under the old cooldown rule are set `closed` by `autosre` with an event, the `incidents_one_open` index is replaced by `incidents_one_active` (one not-`closed` incident per fingerprint), and refires from then on attach to that incident.
 

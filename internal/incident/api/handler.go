@@ -138,10 +138,12 @@ type TriageRequest struct {
 	ExpectedState string `json:"expected_state,omitempty"`
 }
 
-// TriageResponse says whether the call moved the incident.
+// TriageResponse says whether the call moved the incident, and how many held issues the move released or cancelled.
 type TriageResponse struct {
-	Incident incident.View `json:"incident"`
-	Changed  bool          `json:"changed"`
+	Incident        incident.View `json:"incident"`
+	Changed         bool          `json:"changed"`
+	IssuesReleased  int64         `json:"issues_released,omitempty"`
+	IssuesCancelled int64         `json:"issues_cancelled,omitempty"`
 }
 
 func (h *Handler) actor(w http.ResponseWriter, r *http.Request) (auth.Actor, bool) {
@@ -293,8 +295,9 @@ func (h *Handler) triage(w http.ResponseWriter, r *http.Request) {
 	default:
 		h.o.Metrics.requests.WithLabelValues(OutcomeChanged).Inc()
 		h.o.Metrics.transitions.WithLabelValues(req.State, string(a.Class)).Inc()
-		h.o.Log.Info("incident triaged", "ref", ref, "to", req.State, "actor", a.Name, "actor_class", a.Class)
-		writeJSON(w, http.StatusOK, TriageResponse{Incident: v, Changed: true})
+		h.o.Log.Info("incident triaged", "ref", ref, "to", req.State, "actor", a.Name, "actor_class", a.Class,
+			"issues_released", v.IssuesReleased, "issues_cancelled", v.IssuesCancelled)
+		writeJSON(w, http.StatusOK, TriageResponse{Incident: v, Changed: true, IssuesReleased: v.IssuesReleased, IssuesCancelled: v.IssuesCancelled})
 	}
 }
 
