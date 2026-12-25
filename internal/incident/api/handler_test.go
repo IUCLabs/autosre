@@ -51,6 +51,9 @@ func (m *memStore) List(_ context.Context, f incident.Filter) ([]incident.View, 
 	if m.err != nil {
 		return nil, m.err
 	}
+	if _, ok := m.byRef[f.Before]; f.Before != "" && !ok {
+		return nil, incident.ErrUnknownCursor
+	}
 	out := []incident.View{}
 	for _, v := range m.byRef {
 		out = append(out, *v)
@@ -317,7 +320,7 @@ func TestList(t *testing.T) {
 		t.Fatalf("default filter = %+v", d)
 	}
 
-	for _, q := range []string{"state=open", "open=maybe", "alert_status=open", "stale_wont_fix=1x", "before=42", "limit=0", "limit=501", "sort=id", "open=true&open=false"} {
+	for _, q := range []string{"state=open", "open=maybe", "alert_status=open", "stale_wont_fix=1x", "before=42", "before=iss-00000000000000aa", "before=inc-00000000000000ff", "limit=0", "limit=501", "sort=id", "open=true&open=false"} {
 		if r := f.do(t, http.MethodGet, ListPath+"?"+q, humanTok, nil); r.code != http.StatusBadRequest {
 			t.Errorf("%s: status %d", q, r.code)
 		}

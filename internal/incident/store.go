@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"hash/fnv"
+	"regexp"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -41,6 +42,25 @@ RETURNING id`
 const createdEventSQL = `INSERT INTO incident_events (incident_id, from_state, to_state, actor, actor_class)
 VALUES ($1, NULL, 'new', $2, $3)`
 
+// healCreatedSQL gives an incident inserted by a pre-triage replica during a rolling deploy its missing creation event.
+const healCreatedSQL = `INSERT INTO incident_events (incident_id, from_state, to_state, actor, actor_class, created_at)
+SELECT i.id, NULL, 'new', $2, $3, i.created_at
+FROM incidents i
+WHERE i.id = $1 AND NOT EXISTS (SELECT 1 FROM incident_events e WHERE e.incident_id = i.id AND e.from_state IS NULL)`
+
+// closeDuplicateSQL closes a duplicate incident and records the event in one statement.
+const closeDuplicateSQL = `WITH closed AS (
+    UPDATE incidents
+    SET triage_state = 'closed', triage_reason = $2, triage_actor = $3, triage_actor_class = $4, triage_at = now(), updated_at = now()
+    WHERE id = $1 AND triage_state = 'duplicate'
+    RETURNING id, triage_at
+)
+INSERT INTO incident_events (incident_id, from_state, to_state, actor, actor_class, reason, created_at)
+SELECT id, 'duplicate', 'closed', $3, $4, $2, triage_at FROM closed`
+
+// DuplicateRefireReason is recorded when a new episode closes a duplicate incident.
+const DuplicateRefireReason = "new alert episode after duplicate"
+
 const updateSQL = `UPDATE incidents
 SET state = $2, labels = $3, annotations = $4, episode_starts_at = $5, resolved_at = $6, reopen_count = $7, wont_fix_refires = $8, updated_at = now()
 WHERE id = $1`
@@ -63,6 +83,8 @@ type stateTx interface {
 	latest(ctx context.Context, fingerprint string) (*Incident, error)
 	insert(ctx context.Context, inc *Incident) (int64, error)
 	update(ctx context.Context, inc *Incident) error
+	healCreated(ctx context.Context, id int64) error
+	closeDuplicate(ctx context.Context, id int64, reason string) error
 	markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error
 }
 
@@ -148,6 +170,22 @@ func (s pgState) update(ctx context.Context, inc *Incident) error {
 	return nil
 }
 
+func (s pgState) healCreated(ctx context.Context, id int64) error {
+	_, err := s.tx.Exec(ctx, healCreatedSQL, id, auth.System.Name, string(auth.System.Class))
+	return err
+}
+
+func (s pgState) closeDuplicate(ctx context.Context, id int64, reason string) error {
+	tag, err := s.tx.Exec(ctx, closeDuplicateSQL, id, reason, auth.System.Name, string(auth.System.Class))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("duplicate incident changed during close")
+	}
+	return nil
+}
+
 func (s pgState) markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error {
 	var id any
 	if incidentID != nil {
@@ -156,6 +194,9 @@ func (s pgState) markProcessed(ctx context.Context, inboxID int64, incidentID *i
 	_, err := s.tx.Exec(ctx, markSQL, inboxID, id)
 	return err
 }
+
+// RefRE matches a public incident ref as NewRef makes it.
+var RefRE = regexp.MustCompile(`^inc-[0-9a-f]{16}$`)
 
 // NewRef returns an opaque public incident reference that reveals neither the fingerprint nor the row id.
 func NewRef() (string, error) {
@@ -186,8 +227,23 @@ func processGroup(ctx context.Context, st stateTx, events []Event, now time.Time
 	if err != nil {
 		return nil, err
 	}
+	if cur != nil {
+		if err := st.healCreated(ctx, cur.ID); err != nil {
+			return nil, err
+		}
+	}
 	counts := map[Outcome]int{}
 	for _, ev := range events {
+		if cur != nil && cur.SupersededBy(ev) {
+			if err := CheckTransition(cur.TriageState, TriageClosed, auth.System, DuplicateRefireReason); err != nil {
+				return nil, err
+			}
+			if err := st.closeDuplicate(ctx, cur.ID, DuplicateRefireReason); err != nil {
+				return nil, err
+			}
+			cur = cur.clone()
+			cur.TriageState = TriageClosed
+		}
 		next, out := Apply(cur, ev, now)
 		if next != cur {
 			if next.ID == 0 {

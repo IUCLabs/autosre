@@ -1,4 +1,4 @@
-.PHONY: build test test-race lint vet fmt pre-commit docker ko run clean tidy check-go patch minor major
+.PHONY: build test test-integration test-race lint vet fmt pre-commit docker ko run clean tidy check-go patch minor major
 
 MODULE  := github.com/IUCLabs/autosre
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "0.0.0-dev")
@@ -14,11 +14,16 @@ check-go:
 build: check-go tidy
 	go build -ldflags="-s -w -X main.version=$(VERSION)" -o bin/autosre ./cmd/autosre
 
+# Unit tests only; container-backed integration tests skip under -short.
 test: check-go
+	go test -short -count=1 ./...
+
+# Also runs the Postgres integration tests (needs Docker); CI's go test runs these.
+test-integration: check-go
 	go test -count=1 ./...
 
 test-race: check-go
-	go test -race -count=1 ./...
+	go test -short -race -count=1 ./...
 
 # CI runs golangci-lint via IUCLabs/workflows go-ci; locally it is used if installed.
 lint: vet

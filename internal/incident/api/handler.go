@@ -24,7 +24,6 @@ import (
 
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/incident"
-	"github.com/IUCLabs/autosre/internal/issue"
 )
 
 // Paths the handler serves.
@@ -167,6 +166,10 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	f.Now = h.o.Now()
 	views, err := h.o.Store.List(r.Context(), f)
+	if errors.Is(err, incident.ErrUnknownCursor) {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "names no incident", Field: "before"})
+		return
+	}
 	if err != nil {
 		h.o.Log.Warn("incident list failed")
 		h.o.Log.Debug("incident list error", "err", err)
@@ -225,7 +228,7 @@ func parseFilter(q url.Values) (incident.Filter, string, string) {
 		f.StaleWontFix = b
 	}
 	if v := q.Get("before"); v != "" {
-		if !issue.LinkRefRE.MatchString(v) {
+		if !incident.RefRE.MatchString(v) {
 			return f, "before", "must be an incident ref"
 		}
 		f.Before = v
@@ -252,7 +255,7 @@ func (h *Handler) triage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ref := r.PathValue("ref")
-	if !issue.LinkRefRE.MatchString(ref) {
+	if !incident.RefRE.MatchString(ref) {
 		h.reject(w, http.StatusNotFound, OutcomeNotFound, "not found", "")
 		return
 	}

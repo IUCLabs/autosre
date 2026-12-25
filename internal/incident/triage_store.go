@@ -20,6 +20,8 @@ var (
 	ErrStale = errors.New("incident is not in the expected state")
 	// ErrConflict means reopening would give the alert a second open incident.
 	ErrConflict = errors.New("another open incident exists for this alert")
+	// ErrUnknownCursor means the list's before ref names no incident.
+	ErrUnknownCursor = errors.New("before names no incident")
 )
 
 // View is what the API shows of an incident.
@@ -85,9 +87,11 @@ WHERE ($1::text[] IS NULL OR triage_state = ANY ($1))
   AND ($3::text IS NULL OR state = $3)
   AND (NOT $4::boolean OR (triage_state = 'wont_fix' AND triage_at <= $5
        AND (state = 'open' OR episode_starts_at >= triage_at + make_interval(secs => $6))))
-  AND ($7::text IS NULL OR id < (SELECT id FROM incidents WHERE ref = $7))
+  AND ($7::bigint IS NULL OR id < $7)
 ORDER BY id DESC
 LIMIT $8`
+
+const cursorSQL = `SELECT id FROM incidents WHERE ref = $1`
 
 const byRefSQL = `SELECT ` + viewCols + `
 FROM incidents
@@ -154,8 +158,20 @@ func (s *TriageStore) List(ctx context.Context, f Filter) ([]View, error) {
 	}
 	out := []View{}
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var before any
+		if f.Before != "" {
+			var id int64
+			err := tx.QueryRow(ctx, cursorSQL, f.Before).Scan(&id)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrUnknownCursor
+			}
+			if err != nil {
+				return err
+			}
+			before = id
+		}
 		rows, err := tx.Query(ctx, listSQL, states, open, alert, f.StaleWontFix, f.Now.Add(-WontFixReview).UTC(),
-			WontFixReview.Seconds(), nullString(f.Before), f.Limit)
+			WontFixReview.Seconds(), before, f.Limit)
 		if err != nil {
 			return err
 		}
@@ -195,6 +211,9 @@ func (s *TriageStore) Triage(ctx context.Context, t Transition) (View, bool, err
 			return nil
 		}
 		if err := CheckTransition(cur.TriageState, t.To, t.Actor, t.Reason); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, healCreatedSQL, cur.ID, auth.System.Name, string(auth.System.Class)); err != nil {
 			return err
 		}
 		var at time.Time

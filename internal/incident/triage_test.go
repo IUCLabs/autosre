@@ -21,7 +21,7 @@ var allowed = map[auth.Actor]map[string][]string{
 	sys: {
 		TriageInvestigating: {TriageNew, TriageNeedsInfo, TriageFixed},
 		TriageFixed:         {TriageWillFix},
-		TriageClosed:        {TriageFixed},
+		TriageClosed:        {TriageFixed, TriageDuplicate},
 	},
 	llm: {
 		TriageInvestigating: {TriageNew, TriageNeedsInfo},
@@ -33,7 +33,7 @@ var allowed = map[auth.Actor]map[string][]string{
 		TriageNeedsInfo:     {TriageInvestigating},
 		TriageDuplicate:     {TriageNew, TriageInvestigating, TriageNeedsInfo},
 		TriageFixed:         {TriageWillFix},
-		TriageClosed:        {TriageFixed},
+		TriageClosed:        {TriageFixed, TriageDuplicate},
 	},
 	approver: {
 		TriageInvestigating: {TriageNew, TriageNeedsInfo, TriageFixed, TriageWontFix, TriageDuplicate, TriageClosed},
@@ -42,7 +42,7 @@ var allowed = map[auth.Actor]map[string][]string{
 		TriageWontFix:       {TriageNew, TriageInvestigating, TriageNeedsInfo},
 		TriageDuplicate:     {TriageNew, TriageInvestigating, TriageNeedsInfo},
 		TriageFixed:         {TriageWillFix},
-		TriageClosed:        {TriageFixed},
+		TriageClosed:        {TriageFixed, TriageDuplicate},
 	},
 	fakeApprover: {
 		TriageInvestigating: {TriageNew, TriageNeedsInfo},

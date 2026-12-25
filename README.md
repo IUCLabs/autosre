@@ -122,20 +122,21 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 - Rows are replayed per fingerprint in alert time (`starts_at`, firing before resolved), not arrival order. An incident remembers the newest episode (`episode_starts_at`) it has seen, so a late firing for an already resolved episode, or a late resolve of an older episode, changes nothing.
 - Firing with no incident opens one; firing while firing attaches. A resolve sets the alert status to `resolved` with the alert's `endsAt` as `resolved_at`; it never changes the triage state.
 - A refire on an incident that is not `closed` attaches to it however long ago it resolved, and bumps `reopen_count`. Once the incident is `closed`, a new episode opens a new incident.
-- A refire on a `wont_fix` incident also bumps `wont_fix_refires` and raises nothing.
+- A refire on a `wont_fix` incident also bumps `wont_fix_refires` and raises nothing; it is recorded as outcome `refired_wont_fix` (or `refired_wont_fix_resolved`), not as a reopen.
+- A `duplicate` incident keeps its own episode's events but takes no new episode: the next one makes `autosre` close it (with an `incident_events` row, reason `new alert episode after duplicate`) and opens a new incident.
 - A resolve with no incident (its firing was missed or has not been processed yet) records an incident that is already resolved.
 - An event older than the latest incident's first alert, ignored because it belongs to an earlier incident, is marked processed with no `incident_id`.
 - Fingerprints are locked in advisory-lock-key order (then fingerprint), so two replicas never take two colliding keys in opposite orders.
-- Every new incident gets an opaque public `ref` (`inc-<16 hex>`) that issue API requests link to with `incident_ref`, starts in triage state `new`, and gets a creation row in `incident_events`. Incidents queue no issues: a later triage gate decides which become code-repo issues.
+- Every new incident gets an opaque public `ref` (`inc-<16 hex>`) that issue API requests link to with `incident_ref`, starts in triage state `new`, and gets a creation row in `incident_events`. An incident inserted by a pre-triage replica during a rolling deploy gets its missing creation row the next time the processor or a triage call touches it. Incidents queue no issues: a later triage gate decides which become code-repo issues.
 
 | Metric | Labels |
 | --- | --- |
 | `autosre_incidents_open` | - (gauge: incidents not `closed`, read from the database after each pass) |
 | `autosre_incidents_opened_total` | - (includes incidents recorded already resolved) |
-| `autosre_incidents_reopened_total` | - |
+| `autosre_incidents_reopened_total` | - (refires on `wont_fix` incidents are not counted) |
 | `autosre_incidents_resolved_total` | - (per replica and reset on restart, so use the gauge for the open count) |
 | `autosre_incidents_processing_errors_total` | `stage` (`batch`: nothing committed; `fingerprint`: one fingerprint's rows left pending) |
-| `autosre_incidents_inbox_rows_processed_total` | `outcome` (`ignored`, `attached`, `opened`, `reopened`, `resolved`, `opened_resolved`, `reopened_resolved`) |
+| `autosre_incidents_inbox_rows_processed_total` | `outcome` (`ignored`, `attached`, `opened`, `reopened`, `resolved`, `opened_resolved`, `reopened_resolved`, `refired_wont_fix`, `refired_wont_fix_resolved`) |
 
 ## Triage API
 
@@ -150,7 +151,7 @@ Both endpoints take any API token (`Authorization: Bearer <token>`); the token's
 | `wont_fix` | Declined | `new`, `investigating`, `needs_info` | `human` approver only |
 | `duplicate` | Same cause as another incident | `new`, `investigating`, `needs_info` | `llm`, `human` |
 | `fixed` | Every issue raised from it is closed | `will_fix` | `human` |
-| `closed` | Done; the next refire opens a new incident | `fixed` | `human` |
+| `closed` | Done; the next refire opens a new incident | `fixed`, `duplicate` | `human`; autosre closes a `duplicate` when its alert starts a new episode |
 
 `wont_fix`, `duplicate` and `needs_info` need a `reason`. autosre itself (actor `autosre`, class `system`) may make the same `investigating`, `fixed` and `closed` moves as a person but never `will_fix` or `wont_fix`; nothing sets `will_fix` automatically.
 
@@ -183,7 +184,7 @@ Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_acto
 | `alert_status` | `firing` or `resolved` |
 | `stale_wont_fix` | `true`: `wont_fix` incidents set at least 30 days ago whose alert is firing now or fired again after those 30 days, for review |
 | `limit` | 1 to 500, default 100 |
-| `before` | the `next` value of the previous page |
+| `before` | the `next` value of the previous page (an `inc-` ref; one that names no incident is a 400) |
 
 The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields and `created_at`.
 

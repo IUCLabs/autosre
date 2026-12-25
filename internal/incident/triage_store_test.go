@@ -21,10 +21,11 @@ func viewRow(state, triage string, reason any) []any {
 }
 
 type triageDB struct {
-	row      []any
-	updates  [][]any
-	events   [][]any
-	updErr   error
+	row     []any
+	updates [][]any
+	events  [][]any
+	healed  [][]any
+	updErr  error
 }
 
 func (d *triageDB) handler(sql string, args []any) ([][]any, error) {
@@ -34,6 +35,9 @@ func (d *triageDB) handler(sql string, args []any) ([][]any, error) {
 			return nil, nil
 		}
 		return [][]any{d.row}, nil
+	case healCreatedSQL:
+		d.healed = append(d.healed, args)
+		return [][]any{{}}, nil
 	case triageSQL:
 		if d.updErr != nil {
 			return nil, d.updErr
@@ -71,6 +75,9 @@ func TestTriageStoreRecordsTransitionAndEvent(t *testing.T) {
 	if !reflect.DeepEqual(d.events, [][]any{{int64(7), TriageInvestigating, TriageWontFix, "ben", "human", "known flake", now}}) {
 		t.Fatalf("event args = %v", d.events)
 	}
+	if !reflect.DeepEqual(d.healed, [][]any{{int64(7), "autosre", "system"}}) {
+		t.Fatalf("creation event not healed before the transition: %v", d.healed)
+	}
 	if got := db.Log(); got[0] != "begin" || got[len(got)-1] != "commit" {
 		t.Fatalf("not one committed transaction: %q", got)
 	}
@@ -99,8 +106,8 @@ func TestTriageStoreRefusals(t *testing.T) {
 			if _, _, err := s.Triage(context.Background(), c.tr); !errors.Is(err, c.want) {
 				t.Fatalf("err = %v, want %v", err, c.want)
 			}
-			if len(d.updates)+len(d.events) != 0 {
-				t.Fatalf("refused transition wrote: %v %v", d.updates, d.events)
+			if len(d.updates)+len(d.events)+len(d.healed) != 0 {
+				t.Fatalf("refused transition wrote: %v %v %v", d.updates, d.events, d.healed)
 			}
 			if got := db.Log(); got[len(got)-1] != "rollback" {
 				t.Fatalf("refusal not rolled back: %q", got)
@@ -136,6 +143,12 @@ func TestTriageStoreMapsUniqueViolation(t *testing.T) {
 func TestTriageStoreList(t *testing.T) {
 	var args []any
 	db := &pgfake.DB{Handler: func(sql string, a []any) ([][]any, error) {
+		if sql == cursorSQL {
+			if a[0] != testRef {
+				return nil, nil
+			}
+			return [][]any{{int64(7)}}, nil
+		}
 		if sql != listSQL {
 			return nil, errors.New("unexpected statement")
 		}
@@ -152,7 +165,7 @@ func TestTriageStoreList(t *testing.T) {
 	if len(views) != 2 || views[0].TriageReason != "noise" || views[0].AlertStatus != "firing" || views[1].AlertStatus != "resolved" {
 		t.Fatalf("views = %+v", views)
 	}
-	want := []any{[]string{TriageWontFix}, true, StateOpen, true, now.Add(-WontFixReview), WontFixReview.Seconds(), testRef, 50}
+	want := []any{[]string{TriageWontFix}, true, StateOpen, true, now.Add(-WontFixReview), WontFixReview.Seconds(), int64(7), 50}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("args = %v\nwant %v", args, want)
 	}
@@ -163,6 +176,14 @@ func TestTriageStoreList(t *testing.T) {
 	}
 	if args[0] != nil || args[1] != nil || args[2] != nil || args[3] != false || args[6] != nil {
 		t.Fatalf("empty filter args = %v", args)
+	}
+
+	args = nil
+	if _, err := NewTriageStore(db).List(context.Background(), Filter{Before: "inc-00000000000000ff", Limit: 10, Now: now}); !errors.Is(err, ErrUnknownCursor) {
+		t.Fatalf("unknown before: err = %v", err)
+	}
+	if args != nil {
+		t.Fatal("listed with an unknown cursor")
 	}
 }
 

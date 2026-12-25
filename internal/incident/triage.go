@@ -55,7 +55,7 @@ var transitions = map[string][]rule{
 	TriageWontFix:   {{from: undecided, who: people, approver: true}},
 	TriageDuplicate: {{from: undecided, who: agents}},
 	TriageFixed:     {{from: []string{TriageWillFix}, who: mechanics}},
-	TriageClosed:    {{from: []string{TriageFixed}, who: mechanics}},
+	TriageClosed:    {{from: []string{TriageFixed, TriageDuplicate}, who: mechanics}},
 }
 
 var needsReason = []string{TriageWontFix, TriageDuplicate, TriageNeedsInfo}

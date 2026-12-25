@@ -73,9 +73,9 @@ func TestApplyTransitions(t *testing.T) {
 		{name: "duplicate resolve is ignored", cur: resolvedInc(t0, end), ev: resolvedEv(t0, &end), want: Ignored, wantSame: true},
 		{name: "older resolve on resolved is ignored", cur: resolvedInc(at(time.Minute), end), ev: resolvedEv(t0, &end), want: Ignored, wantSame: true},
 		{name: "unseen episode resolved folds into the open incident", cur: resolvedInc(t0, end), ev: resolvedEv(end.Add(month), ptr(end.Add(month+time.Minute))), want: ReopenedResolved, wantState: StateResolved, wantEpisode: end.Add(month), wantResolved: ptr(end.Add(month + time.Minute)), wantReopens: 1},
-		{name: "wont_fix refire is counted", cur: triaged(resolvedInc(t0, end), TriageWontFix), ev: firing(end.Add(month)), want: Reopened, wantState: StateOpen, wantEpisode: end.Add(month), wantReopens: 1, wantRefires: 1},
+		{name: "wont_fix refire is counted", cur: triaged(resolvedInc(t0, end), TriageWontFix), ev: firing(end.Add(month)), want: RefiredWontFix, wantState: StateOpen, wantEpisode: end.Add(month), wantReopens: 1, wantRefires: 1},
 		{name: "wont_fix missed-resolve refire is counted", cur: triaged(openInc(t0), TriageWontFix), ev: firing(at(time.Hour)), want: Attached, wantState: StateOpen, wantEpisode: at(time.Hour), wantRefires: 1},
-		{name: "wont_fix unseen resolved episode is counted", cur: triaged(resolvedInc(t0, end), TriageWontFix), ev: resolvedEv(at(time.Hour), ptr(at(2*time.Hour))), want: ReopenedResolved, wantState: StateResolved, wantEpisode: at(time.Hour), wantResolved: ptr(at(2 * time.Hour)), wantReopens: 1, wantRefires: 1},
+		{name: "wont_fix unseen resolved episode is counted", cur: triaged(resolvedInc(t0, end), TriageWontFix), ev: resolvedEv(at(time.Hour), ptr(at(2*time.Hour))), want: RefiredWontFixResolved, wantState: StateResolved, wantEpisode: at(time.Hour), wantResolved: ptr(at(2 * time.Hour)), wantReopens: 1, wantRefires: 1},
 		{name: "wont_fix repeat of the same episode is not a refire", cur: triaged(openInc(t0), TriageWontFix), ev: firing(t0), want: Attached, wantSame: true},
 		{name: "refire on another state is not counted as wont_fix", cur: triaged(resolvedInc(t0, end), TriageInvestigating), ev: firing(at(time.Hour)), want: Reopened, wantState: StateOpen, wantEpisode: at(time.Hour), wantReopens: 1},
 	}
@@ -170,6 +170,8 @@ type memState struct {
 	marked    map[int64]*int64
 	locks     []string
 	failOn    string
+	healed    []int64
+	closures  []string
 }
 
 func newMemState() *memState { return &memState{marked: map[int64]*int64{}} }
@@ -215,6 +217,24 @@ func (m *memState) update(_ context.Context, inc *Incident) error {
 		return errors.New("processor wrote triage state")
 	}
 	m.incidents[inc.ID-1] = inc.clone()
+	return nil
+}
+
+func (m *memState) healCreated(_ context.Context, id int64) error {
+	m.healed = append(m.healed, id)
+	return m.fail("heal")
+}
+
+func (m *memState) closeDuplicate(_ context.Context, id int64, reason string) error {
+	if err := m.fail("close"); err != nil {
+		return err
+	}
+	inc := m.incidents[id-1]
+	if inc.TriageState != TriageDuplicate {
+		return errors.New("closed an incident that is not a duplicate")
+	}
+	inc.TriageState = TriageClosed
+	m.closures = append(m.closures, fmt.Sprintf("%d %s->%s %s", id, TriageDuplicate, TriageClosed, reason))
 	return nil
 }
 
@@ -395,6 +415,49 @@ func TestProcessGroupIsIdempotent(t *testing.T) {
 	}
 }
 
+// A refire on a duplicate closes it as autosre and opens a fresh incident, so the duplicate call does not absorb later refires.
+func TestProcessGroupRefireOnDuplicateOpensNew(t *testing.T) {
+	end := at(5 * time.Minute)
+	m := newMemState()
+	m.run(t, []Event{withID(firing(t0), 1)})
+	m.incidents[0].TriageState = TriageDuplicate
+	same := m.run(t, []Event{withID(firing(t0), 2), withID(resolvedEv(t0, &end), 3)})
+	if same[Attached] != 1 || same[Resolved] != 1 || len(m.incidents) != 1 || len(m.closures) != 0 {
+		t.Fatalf("own episode left the duplicate: %v %+v %v", same, m.incidents, m.closures)
+	}
+	got := m.run(t, []Event{withID(firing(at(time.Hour)), 4), withID(firing(at(2*time.Hour)), 5)})
+	if got[Opened] != 1 || got[Attached] != 1 || len(m.incidents) != 2 {
+		t.Fatalf("refire on duplicate: %v %+v", got, m.incidents)
+	}
+	if m.incidents[0].TriageState != TriageClosed || m.incidents[0].State != StateResolved || m.incidents[1].TriageState != TriageNew || m.incidents[1].State != StateOpen {
+		t.Fatalf("incidents = %+v %+v", m.incidents[0], m.incidents[1])
+	}
+	if !reflect.DeepEqual(m.closures, []string{"1 duplicate->closed " + DuplicateRefireReason}) {
+		t.Fatalf("closures = %v", m.closures)
+	}
+	if *m.marked[4] != 2 || *m.marked[5] != 2 {
+		t.Fatal("refire rows not linked to the new incident")
+	}
+
+	m.incidents[1].TriageState = TriageDuplicate
+	if got := m.run(t, []Event{withID(resolvedEv(at(3*time.Hour), ptr(at(4*time.Hour))), 6)}); got[OpenedResolved] != 1 || len(m.incidents) != 3 || m.incidents[1].TriageState != TriageClosed {
+		t.Fatalf("unseen resolved episode on duplicate: %v %+v", got, m.incidents)
+	}
+}
+
+// Incidents an old replica inserted during a rolling deploy get their creation event when the processor next touches them.
+func TestProcessGroupHealsCreationEvent(t *testing.T) {
+	m := newMemState()
+	m.run(t, []Event{withID(firing(t0), 1)})
+	if len(m.healed) != 0 {
+		t.Fatalf("healed a new incident: %v", m.healed)
+	}
+	m.run(t, []Event{withID(firing(t0), 2)})
+	if !reflect.DeepEqual(m.healed, []int64{1}) {
+		t.Fatalf("healed = %v", m.healed)
+	}
+}
+
 func TestProcessGroupStopsOnStoreError(t *testing.T) {
 	for _, op := range []string{"lock", "latest", "insert", "mark"} {
 		t.Run(op, func(t *testing.T) {
@@ -410,6 +473,15 @@ func TestProcessGroupStopsOnStoreError(t *testing.T) {
 	m.failOn = "update"
 	if _, err := processGroup(context.Background(), m, []Event{withID(resolvedEv(t0, nil), 2)}, now); err == nil {
 		t.Fatal("update error swallowed")
+	}
+	m.failOn = "heal"
+	if _, err := processGroup(context.Background(), m, []Event{withID(resolvedEv(t0, nil), 2)}, now); err == nil {
+		t.Fatal("heal error swallowed")
+	}
+	m.incidents[0].TriageState = TriageDuplicate
+	m.failOn = "close"
+	if _, err := processGroup(context.Background(), m, []Event{withID(firing(at(time.Hour)), 3)}, now); err == nil {
+		t.Fatal("close error swallowed")
 	}
 }
 

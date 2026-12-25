@@ -59,6 +59,10 @@ const (
 	OpenedResolved
 	// ReopenedResolved folds an unseen episode that both fired and resolved into the open incident.
 	ReopenedResolved
+	// RefiredWontFix is a new firing episode on a resolved wont_fix incident; it is counted on the incident, not as a reopen.
+	RefiredWontFix
+	// RefiredWontFixResolved folds an unseen episode that both fired and resolved into a wont_fix incident.
+	RefiredWontFixResolved
 )
 
 func (o Outcome) String() string {
@@ -75,6 +79,10 @@ func (o Outcome) String() string {
 		return "opened_resolved"
 	case ReopenedResolved:
 		return "reopened_resolved"
+	case RefiredWontFix:
+		return "refired_wont_fix"
+	case RefiredWontFixResolved:
+		return "refired_wont_fix_resolved"
 	default:
 		return "ignored"
 	}
@@ -83,6 +91,7 @@ func (o Outcome) String() string {
 // Apply returns the incident after ev and what happened; cur is the fingerprint's latest incident or nil.
 // It returns cur itself when nothing changed and an incident with ID 0 when one must be created; cur is never modified.
 // Until cur is closed every new episode attaches to it; once closed, a new episode opens a new incident.
+// A duplicate incident must be closed by the caller before a new episode is applied (see SupersededBy).
 func Apply(cur *Incident, ev Event, now time.Time) (*Incident, Outcome) {
 	if ev.Status == statusFiring {
 		return applyFiring(cur, ev)
@@ -112,7 +121,9 @@ func applyFiring(cur *Incident, ev Event) (*Incident, Outcome) {
 		next.EpisodeStartsAt = ev.StartsAt
 		next.ReopenCount++
 		next.setAlert(ev)
-		next.refired()
+		if next.refired() {
+			return next, RefiredWontFix
+		}
 		return next, Reopened
 	default:
 		return newIncident(ev, StateOpen, nil), Opened
@@ -144,7 +155,9 @@ func applyResolved(cur *Incident, ev Event, now time.Time) (*Incident, Outcome) 
 		next.EpisodeStartsAt = ev.StartsAt
 		next.ReopenCount++
 		next.setAlert(ev)
-		next.refired()
+		if next.refired() {
+			return next, RefiredWontFixResolved
+		}
 		return next, ReopenedResolved
 	default:
 		return newIncident(ev, StateResolved, &end), OpenedResolved
@@ -154,11 +167,19 @@ func applyResolved(cur *Incident, ev Event, now time.Time) (*Incident, Outcome) 
 // Closed reports whether the incident is out of triage, so a new episode needs a new incident.
 func (i *Incident) Closed() bool { return i.TriageState == TriageClosed }
 
+// SupersededBy reports whether ev starts a new episode on a duplicate incident; a duplicate takes no new episodes,
+// so it is closed and the episode opens a new incident instead of the LLM's duplicate call absorbing every later refire.
+func (i *Incident) SupersededBy(ev Event) bool {
+	return i.TriageState == TriageDuplicate && ev.StartsAt.After(i.EpisodeStartsAt)
+}
+
 // refired counts a new episode on a wont_fix incident, which raises nothing but is kept for review.
-func (i *Incident) refired() {
-	if i.TriageState == TriageWontFix {
-		i.WontFixRefires++
+func (i *Incident) refired() bool {
+	if i.TriageState != TriageWontFix {
+		return false
 	}
+	i.WontFixRefires++
+	return true
 }
 
 func newIncident(ev Event, state string, resolvedAt *time.Time) *Incident {
