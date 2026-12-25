@@ -173,3 +173,52 @@ func TestWriterCircuitTripsWhenOnlyCreateFails(t *testing.T) {
 		t.Fatalf("probe with search ok and create failing: state %v trips %v, want reopened", state(), trips())
 	}
 }
+
+// answerQueue makes the fake's creates return errs in order, then succeed.
+func answerQueue(errs ...error) func(int) *providertest.Result {
+	return func(n int) *providertest.Result {
+		if n > len(errs) {
+			return nil
+		}
+		return &providertest.Result{Err: errs[n-1]}
+	}
+}
+
+var (
+	errDown    = &provider.Error{Stage: provider.StageCreate, Status: 502}
+	errRefused = &provider.Error{Stage: provider.StageCreate, Status: 422, Permanent: true}
+)
+
+// A permanent refusal is the provider answering, so failures either side of it are not consecutive.
+func TestWriterCircuitPermanentAnswerBreaksStreak(t *testing.T) {
+	h := newHarness()
+	h.gh.OnCreate(answerQueue(errDown, errDown, errRefused, errDown))
+	w, m := h.writer(t, func(o *Options) { o.BreakerFailures = 3 })
+	for range 4 {
+		h.store.add(ghTarget, "t")
+	}
+	w.RunOnce(context.Background())
+	if h.gh.Creates() != 4 || testutil.ToFloat64(m.breakerTrips.WithLabelValues("github")) != 0 {
+		t.Fatalf("creates %d trips %v; want the refusal to reset the streak", h.gh.Creates(), testutil.ToFloat64(m.breakerTrips.WithLabelValues("github")))
+	}
+}
+
+// A half-open probe answered with a permanent refusal closes the circuit rather than leaving it half-open.
+func TestWriterCircuitHalfOpenPermanentAnswerCloses(t *testing.T) {
+	h := newHarness()
+	h.gh.OnCreate(answerQueue(errRefused, errDown))
+	w, m := h.writer(t, func(o *Options) { o.BreakerFailures = 3; o.BreakerCooldown = 5 * time.Minute })
+	for range 3 {
+		w.circuits.failure("github", h.clock.Now())
+	}
+	h.clock.Advance(5 * time.Minute)
+	for range 2 {
+		h.store.add(ghTarget, "t")
+	}
+	w.RunOnce(context.Background())
+	state := testutil.ToFloat64(m.breakerState.WithLabelValues("github"))
+	trips := testutil.ToFloat64(m.breakerTrips.WithLabelValues("github"))
+	if h.gh.Creates() != 2 || state != circuitClosed || trips != 1 {
+		t.Fatalf("creates %d state %v trips %v; want the refused probe to close the circuit", h.gh.Creates(), state, trips)
+	}
+}

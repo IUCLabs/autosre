@@ -282,8 +282,11 @@ func TestInsertGivesIncidentOpaqueRef(t *testing.T) {
 	if _, err := p.ProcessOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(ins) != 9 {
+	if len(ins) != 10 {
 		t.Fatalf("insert args = %v", ins)
+	}
+	if ins[9] != now.UTC() {
+		t.Fatalf("admitted_at = %v; want the processor's now, the clock storm windows count on", ins[9])
 	}
 	if ref, _ := ins[8].(string); !regexp.MustCompile(`^inc-[0-9a-f]{16}$`).MatchString(ref) {
 		t.Fatalf("ref %q is not an opaque inc-<16 hex>", ref)

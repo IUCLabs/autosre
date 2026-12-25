@@ -120,9 +120,16 @@ func circuitFailure(parent context.Context, err error) bool {
 	return true
 }
 
-// observe feeds one provider call's outcome to its circuit and logs a change.
+// answered reports whether err is the provider refusing one row for good: it answered, so it counts as healthy.
+func answered(parent context.Context, err error) bool {
+	var pErr *provider.Error
+	return parent.Err() == nil && errors.As(err, &pErr) && pErr.Permanent && pErr.RetryAfter == 0
+}
+
+// observe feeds one provider call's outcome to its circuit and logs a change; a permanent refusal is a success, so it
+// breaks a failure streak and closes a half-open circuit.
 func (w *Writer) observe(parent context.Context, name string, err error) {
-	if err == nil {
+	if err == nil || answered(parent, err) {
 		if w.circuits.success(name) {
 			w.o.Log.Info("issue provider circuit closed", "provider", name)
 		}

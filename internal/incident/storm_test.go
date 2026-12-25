@@ -39,7 +39,7 @@ type created struct {
 	at   time.Time
 }
 
-// memStorms models the storms table and the incidents' creation times.
+// memStorms models the storms table and the incidents' admission times.
 type memStorms struct {
 	busy    bool
 	failOn  string
@@ -91,10 +91,10 @@ func (m *memStorms) countCreated(_ context.Context, rule string, now time.Time, 
 	return g, r, m.fail("count")
 }
 
-func (m *memStorms) open(_ context.Context, scope, rule string, now, hold, calm time.Time) (int64, bool, error) {
+func (m *memStorms) open(_ context.Context, scope, rule string, _, hold, calm time.Time) (int64, bool, error) {
 	notice := true
 	for _, s := range m.storms {
-		if !s.ended && s.HoldUntil.After(now) {
+		if !s.ended {
 			notice = false
 		}
 		if !s.ended && s.Scope == scope && s.rule == rule {
@@ -250,7 +250,8 @@ func TestStormGateGlobalAndRuleGiveOneNotice(t *testing.T) {
 	}
 }
 
-// A storm in its calm window is not holding anything, so a global trip still gives a notice.
+// A storm in its calm window is still the same storm, so another scope tripping then gives no second notice; once
+// every storm has ended, the next trip is a new notice.
 func TestStormGateNoticesPastACalmStorm(t *testing.T) {
 	ctx := context.Background()
 	s := &memStorms{}
@@ -269,8 +270,19 @@ func TestStormGateNoticesPastACalmStorm(t *testing.T) {
 	if err != nil || !a.held || len(s.storms) != 2 || s.storms[0].ended {
 		t.Fatalf("global trip: %+v %v %+v", a, err, s.storms)
 	}
-	if s.storms[1].Scope != ScopeGlobal || !s.storms[1].notice || s.notices() != 2 {
-		t.Fatalf("global storm during another's calm window gave no notice: %+v", s.storms[1])
+	if s.storms[1].Scope != ScopeGlobal || s.storms[1].notice || s.notices() != 1 {
+		t.Fatalf("global storm during another's calm window gave a second notice: %+v", s.storms[1])
+	}
+	// Both storms have been calm a full window after their holds: they end, and the next trip notices again.
+	clock = clock.Add(2*testLimits.Window + time.Minute)
+	for i := range 20 {
+		s.created = append(s.created, created{rule: fmt.Sprintf("S%d", i), at: clock})
+	}
+	if a, err := testLimits.admit(ctx, s, "Z", clock, tally); err != nil || !a.held || a.stormID != 3 {
+		t.Fatalf("trip after the storm ended: %+v %v", a, err)
+	}
+	if !s.storms[0].ended || !s.storms[1].ended || !s.storms[2].notice || s.notices() != 2 {
+		t.Fatalf("storm after a fully ended one gave no notice: %+v", s.storms)
 	}
 }
 
@@ -297,10 +309,11 @@ type stormState struct {
 	tally    *stormTally
 }
 
-func (s *stormState) insert(ctx context.Context, inc *Incident) (int64, error) {
-	id, err := s.memState.insert(ctx, inc)
+// insert records the admission time the real insert writes, the now processGroup passes, not the test's clock.
+func (s *stormState) insert(ctx context.Context, inc *Incident, now time.Time) (int64, error) {
+	id, err := s.memState.insert(ctx, inc, now)
 	if err == nil {
-		s.storms.created = append(s.storms.created, created{rule: inc.Labels[ruleLabel], at: s.clock})
+		s.storms.created = append(s.storms.created, created{rule: inc.Labels[ruleLabel], at: now})
 	}
 	return id, err
 }
@@ -370,6 +383,33 @@ func TestStormFiftyAlerts(t *testing.T) {
 	s.pass(t, []Event{alertEv(51, "late", "R0", statusFiring, t0)})
 	if !s.storms.storms[0].ended {
 		t.Fatal("storm not ended after a calm window")
+	}
+}
+
+// A replay pass after a hold counts the incidents it admits itself, so it admits up to the limit and holds the rest
+// again, extending the same storm.
+func TestStormReplayAdmitsUpToLimit(t *testing.T) {
+	limits := StormLimits{Window: 10 * time.Minute, RuleLimit: 2, GlobalLimit: 3}
+	s := &stormState{memState: newMemState(), storms: &memStorms{}, limits: limits, clock: now, deferred: map[int64]admission{}, tally: &stormTally{}}
+	var events []Event
+	for i := range 8 {
+		events = append(events, alertEv(int64(i+1), fmt.Sprintf("fp%d", i), "A", statusFiring, t0))
+	}
+	var perPass []int
+	for range 4 {
+		before := len(s.incidents)
+		s.pass(t, events)
+		perPass = append(perPass, len(s.incidents)-before)
+		if len(s.marked)+countHeld(s) != 8 {
+			t.Fatalf("rows lost: marked %d held %d", len(s.marked), countHeld(s))
+		}
+		s.clock = s.clock.Add(limits.Window + time.Minute)
+	}
+	if !reflect.DeepEqual(perPass, []int{2, 2, 2, 2}) {
+		t.Fatalf("incidents per pass = %v; want each replay to stop at the rule limit", perPass)
+	}
+	if len(s.storms.storms) != 1 || s.storms.storms[0].trips != 3 || s.storms.notices() != 1 {
+		t.Fatalf("storms = %+v", s.storms.storms[0])
 	}
 }
 
@@ -551,7 +591,10 @@ func TestStormSQLMatchesMigration(t *testing.T) {
 		"CREATE UNIQUE INDEX IF NOT EXISTS storms_one_active ON storms (scope, rule) WHERE ended_at IS NULL",
 		"ADD COLUMN IF NOT EXISTS deferred_until ",
 		"ADD COLUMN IF NOT EXISTS storm_id ",
-		"incidents_created_idx ON incidents (created_at)",
+		"ADD COLUMN IF NOT EXISTS admitted_at TIMESTAMPTZ;",
+		"incidents_admitted_idx ON incidents (admitted_at) WHERE admitted_at IS NOT NULL",
+		"inbox_deferred_idx ON inbox (deferred_until, id) WHERE processed_at IS NULL AND deferred_until IS NOT NULL",
+		"inbox_ready_idx ON inbox (id) WHERE processed_at IS NULL AND deferred_until IS NULL",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("migration lacks %q", want)
@@ -562,8 +605,17 @@ func TestStormSQLMatchesMigration(t *testing.T) {
 			t.Errorf("storms lacks column %s", col)
 		}
 	}
-	if !strings.Contains(claimSQL, "deferred_until IS NULL OR deferred_until <= $2") {
-		t.Error("claim does not skip held rows")
+	// Each claim arm repeats its index's predicate, so the planner can use the partial index and skip held rows.
+	for _, arm := range []string{
+		"WHERE processed_at IS NULL AND deferred_until IS NOT NULL AND deferred_until <= $2\n    ORDER BY deferred_until, id",
+		"WHERE processed_at IS NULL AND deferred_until IS NULL\n    ORDER BY id",
+	} {
+		if strings.Count(claimSQL, arm) != 1 {
+			t.Errorf("claim lacks arm %q", arm)
+		}
+	}
+	if !strings.Contains(insertSQL, "admitted_at") || !strings.Contains(countCreatedSQL, "admitted_at >") {
+		t.Error("window count and insert must share admitted_at")
 	}
 	if !strings.Contains(stormLockSQL, "pg_try_advisory_xact_lock") {
 		t.Error("storm lock must never wait, or it can deadlock with fingerprint locks")

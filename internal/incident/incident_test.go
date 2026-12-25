@@ -195,7 +195,7 @@ func (m *memState) latest(_ context.Context, fp string) (*Incident, error) {
 	return nil, m.fail("latest")
 }
 
-func (m *memState) insert(_ context.Context, inc *Incident) (int64, error) {
+func (m *memState) insert(_ context.Context, inc *Incident, _ time.Time) (int64, error) {
 	if err := m.fail("insert"); err != nil {
 		return 0, err
 	}
