@@ -222,3 +222,23 @@ func TestWriterCircuitHalfOpenPermanentAnswerCloses(t *testing.T) {
 		t.Fatalf("creates %d state %v trips %v; want the refused probe to close the circuit", h.gh.Creates(), state, trips)
 	}
 }
+
+// A half-open probe whose row is past its attempts still searched; the answered search closes the circuit.
+func TestWriterCircuitExhaustedSearchCloses(t *testing.T) {
+	h := newHarness()
+	w, m := h.writer(t, func(o *Options) { o.MaxAttempts = 1; o.BreakerFailures = 3; o.BreakerCooldown = 5 * time.Minute })
+	for range 3 {
+		w.circuits.failure("github", h.clock.Now())
+	}
+	h.clock.Advance(5 * time.Minute)
+	r := h.store.add(ghTarget, "t")
+	r.Attempts, r.FirstAttemptAt = 1, h.clock.Now()
+	w.RunOnce(context.Background())
+	state := testutil.ToFloat64(m.breakerState.WithLabelValues("github"))
+	if h.gh.Searches() != 1 || h.gh.Creates() != 0 || h.store.row(1).state != "failed" {
+		t.Fatalf("searches %d creates %d row %+v; want one search and the row failed", h.gh.Searches(), h.gh.Creates(), h.store.row(1))
+	}
+	if state != circuitClosed {
+		t.Fatalf("state %v; want the answered search to close the circuit", state)
+	}
+}

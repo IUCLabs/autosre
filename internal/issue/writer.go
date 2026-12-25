@@ -196,6 +196,10 @@ func (w *Writer) handle(parent context.Context, j Job, token string) bool {
 			}
 			return false
 		}
+		if w.exhausted(j) {
+			// The search answered, so the provider's health counts even though no create follows.
+			w.observe(parent, p.Name(), nil)
+		}
 	}
 
 	if w.exhausted(j) {

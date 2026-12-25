@@ -19,13 +19,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS storms_one_active ON storms (scope, rule) WHER
 ALTER TABLE inbox ADD COLUMN IF NOT EXISTS deferred_until TIMESTAMPTZ;
 ALTER TABLE inbox ADD COLUMN IF NOT EXISTS storm_id BIGINT REFERENCES storms (id);
 
--- The claim reads lapsed holds from inbox_deferred_idx and the rest from inbox_ready_idx, never scanning held rows.
+-- The claim reads lapsed holds from inbox_deferred_idx and the rest from inbox_ready_idx, never scanning held rows;
+-- inbox_ready_idx supersedes inbox_unprocessed_idx.
 CREATE INDEX IF NOT EXISTS inbox_deferred_idx ON inbox (deferred_until, id) WHERE processed_at IS NULL AND deferred_until IS NOT NULL;
 CREATE INDEX IF NOT EXISTS inbox_ready_idx ON inbox (id) WHERE processed_at IS NULL AND deferred_until IS NULL;
+DROP INDEX IF EXISTS inbox_unprocessed_idx;
 CREATE INDEX IF NOT EXISTS inbox_storm_idx ON inbox (storm_id) WHERE storm_id IS NOT NULL;
 
 -- admitted_at is the processor's clock when it inserted the incident, the clock storm windows are counted on.
--- Existing incidents keep NULL and are not counted; the default covers inserts by a replica on the previous release.
+-- Existing incidents keep NULL and are not counted.
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS admitted_at TIMESTAMPTZ;
-ALTER TABLE incidents ALTER COLUMN admitted_at SET DEFAULT now();
 CREATE INDEX IF NOT EXISTS incidents_admitted_idx ON incidents (admitted_at) WHERE admitted_at IS NOT NULL;

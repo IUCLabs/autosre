@@ -179,6 +179,55 @@ func TestIntegrationStormLimits(t *testing.T) {
 		}
 	})
 
+	t.Run("lapsed holds are claimed before lower-id ready rows within the batch", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		start := time.Now().UTC().Truncate(time.Second)
+		clock := start.Add(time.Minute)
+		for i := range 4 {
+			exec(t, db, inboxInsertSQL, fmt.Sprintf("r%d", i), start, fmt.Sprintf("R%d", i))
+		}
+		// l0 lapsed most recently and l3 earliest, so the lapsed arm orders by deferred_until, not id.
+		for i := range 4 {
+			fp := fmt.Sprintf("l%d", i)
+			exec(t, db, inboxInsertSQL, fp, start, "L"+fp)
+			exec(t, db, `UPDATE inbox SET deferred_until = $2 WHERE fingerprint = $1`, fp, clock.Add(-time.Duration(i+1)*time.Minute))
+		}
+		exec(t, db, inboxInsertSQL, "held", start, "H")
+		exec(t, db, `UPDATE inbox SET deferred_until = $2 WHERE fingerprint = 'held'`, clock.Add(time.Hour))
+		if !scalar[bool](t, db, `SELECT max(id) FILTER (WHERE fingerprint LIKE 'r%') < min(id) FILTER (WHERE fingerprint LIKE 'l%') FROM inbox`) {
+			t.Fatal("ready rows must have the lower ids")
+		}
+		// Nine distinct rules and at most eight admissions stay under both limits, so no storm holds anything here.
+		p, _ := stormProcessor(t, db, &clock)
+		p.batch = 3
+		processed := func() string {
+			return scalar[string](t, db, `SELECT coalesce(string_agg(fingerprint, ',' ORDER BY fingerprint), '') FROM inbox WHERE processed_at IS NOT NULL`)
+		}
+		for i, want := range []struct {
+			claimed   int
+			processed string
+		}{
+			{3, "l1,l2,l3"},
+			{3, "l0,l1,l2,l3,r0,r1"},
+			{2, "l0,l1,l2,l3,r0,r1,r2,r3"},
+			{0, "l0,l1,l2,l3,r0,r1,r2,r3"},
+		} {
+			st, err := p.ProcessOnce(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Claimed != want.claimed || st.Outcomes[Opened] != want.claimed || st.Deferred != 0 {
+				t.Fatalf("pass %d: stats %+v, want %d claimed and opened", i, st, want.claimed)
+			}
+			if got := processed(); got != want.processed {
+				t.Fatalf("pass %d: processed %s, want %s", i, got, want.processed)
+			}
+		}
+		if n := scalar[int](t, db, `SELECT count(*) FROM storms`); n != 0 {
+			t.Fatalf("storms = %d, want none", n)
+		}
+	})
+
 	t.Run("0010 is idempotent", func(t *testing.T) {
 		db := srv.db(t, allMigrations...)
 		applyMigrations(t, db, "0010_storm_limits.sql")

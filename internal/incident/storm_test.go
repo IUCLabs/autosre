@@ -595,10 +595,14 @@ func TestStormSQLMatchesMigration(t *testing.T) {
 		"incidents_admitted_idx ON incidents (admitted_at) WHERE admitted_at IS NOT NULL",
 		"inbox_deferred_idx ON inbox (deferred_until, id) WHERE processed_at IS NULL AND deferred_until IS NOT NULL",
 		"inbox_ready_idx ON inbox (id) WHERE processed_at IS NULL AND deferred_until IS NULL",
+		"DROP INDEX IF EXISTS inbox_unprocessed_idx;",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("migration lacks %q", want)
 		}
+	}
+	if strings.Contains(body, "SET DEFAULT") {
+		t.Error("admitted_at must come only from the processor's clock, never a database default")
 	}
 	for _, col := range []string{"scope", "rule", "notice", "started_at", "hold_until", "calm_until", "trips", "ended_at"} {
 		if !strings.Contains(body, "\n    "+col+" ") {
