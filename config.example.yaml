@@ -33,7 +33,7 @@ issue_api_labels:
   - bug
   - enhancement
 # API callers; each needs AUTOSRE_API_TOKEN_<NAME>. Only a human approver may set will_fix or wont_fix.
-# A delegate (e.g. the wiki) reads alone and writes only as the person in its X-Autosre-User-Token; it needs oidc_issuer_url.
+# A delegate (e.g. the wiki) reads and writes only as the person in its X-Autosre-User-Token; it needs oidc_issuer_url.
 api_actors: []
 #  - name: ben
 #    class: human

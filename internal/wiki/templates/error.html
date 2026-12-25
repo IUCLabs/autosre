@@ -4,6 +4,7 @@
 <h1>{{.Heading}}</h1>
 <p>{{.Message}}</p>
 {{with .Detail}}<p class="detail">{{.}}</p>{{end}}
+{{with .SignOut}}<p><a href="{{.}}">Sign in again</a></p>{{end}}
 {{if .RetryAfter}}<p>Retrying in {{.RetryAfter}}s. <a href="">Retry now</a></p>{{end}}
 <p class="status">HTTP {{.Status}}</p>
 </section>

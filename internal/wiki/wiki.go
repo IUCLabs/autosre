@@ -47,6 +47,15 @@ const maxUserToken = 16 << 10
 // maxBusyRetry caps the retry hint the busy page passes on.
 const maxBusyRetry = 60
 
+// unavailableRetry is how often a page refreshes while autosre cannot check sign-ins or read its store.
+const unavailableRetry = 30
+
+// signOutPath is oauth2-proxy's sign-out, which clears its session so the next page signs in afresh.
+const signOutPath = "/oauth2/sign_out?rd=/"
+
+// idpUnavailable is the API's message when it cannot reach the identity provider to verify a user token.
+const idpUnavailable = "identity provider unavailable"
+
 var (
 	incidentParams = []string{"q", "state", "open", "alert_status", "label", "before"}
 	issueParams    = []string{"state", "incident", "provider", "closed", "before"}
@@ -62,7 +71,7 @@ type Metrics struct {
 func NewMetrics(reg prometheus.Registerer) *Metrics {
 	m := &Metrics{calls: prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "autosre_wiki_api_calls_total",
-		Help: "Calls from the wiki to the autosre API, by page and outcome (ok, busy, timeout, unauthorized, forbidden, not_found, invalid, error).",
+		Help: "Calls from the wiki to the autosre API, by page and outcome (ok, busy, idp_unavailable, timeout, unauthorized, forbidden, not_found, invalid, error).",
 	}, []string{"page", "outcome"})}
 	reg.MustRegister(m.calls)
 	return m
@@ -218,6 +227,7 @@ type errorPage struct {
 	Message    string
 	Detail     string
 	RetryAfter int
+	SignOut    string
 }
 
 func (h *Handler) incidents(w http.ResponseWriter, r *http.Request) {
@@ -334,27 +344,39 @@ func (h *Handler) apiFailed(w http.ResponseWriter, r *http.Request, page string,
 }
 
 func (h *Handler) apiError(w http.ResponseWriter, page string, ae *APIError) {
-	switch ae.Status {
-	case http.StatusServiceUnavailable:
+	switch {
+	case ae.Status == http.StatusServiceUnavailable && ae.RetryAfter > 0:
 		h.o.Metrics.calls.WithLabelValues(page, "busy").Inc()
 		h.o.Log.Info("autosre api busy", "page", page, "retry_after", ae.RetryAfter)
-		retry := min(max(ae.RetryAfter, 1), maxBusyRetry)
+		retry := min(ae.RetryAfter, maxBusyRetry)
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		h.fail(w, http.StatusServiceUnavailable, "autosre is busy", "autosre is busy right now; this page retries by itself.", "", retry)
-	case http.StatusUnauthorized:
+	case ae.Status == http.StatusServiceUnavailable && ae.Message == idpUnavailable:
+		h.o.Metrics.calls.WithLabelValues(page, "idp_unavailable").Inc()
+		h.o.Log.Warn("autosre could not reach the identity provider", "page", page)
+		w.Header().Set("Retry-After", strconv.Itoa(unavailableRetry))
+		h.fail(w, http.StatusServiceUnavailable, "Identity provider unreachable",
+			"autosre could not reach the identity provider to check your sign-in. Try again shortly.", "", unavailableRetry)
+	case ae.Status == http.StatusServiceUnavailable:
+		h.o.Metrics.calls.WithLabelValues(page, "error").Inc()
+		h.o.Log.Warn("autosre api unavailable", "page", page)
+		w.Header().Set("Retry-After", strconv.Itoa(unavailableRetry))
+		h.fail(w, http.StatusServiceUnavailable, "autosre unavailable", "autosre could not answer right now. Try again shortly.", ae.Message, unavailableRetry)
+	case ae.Status == http.StatusUnauthorized:
 		// autosre answers 401 alike for an expired or invalid user token and a wrong delegate token.
 		h.o.Metrics.calls.WithLabelValues(page, "unauthorized").Inc()
 		h.o.Log.Warn("autosre api refused the user token or the wiki's delegate token", "page", page)
 		w.Header().Set("WWW-Authenticate", `Bearer realm="autosre-wiki"`)
-		h.fail(w, http.StatusUnauthorized, "Sign-in not accepted",
-			"autosre did not accept your sign-in. Sign in again; if this keeps happening, the wiki's own credentials are wrong.", "", 0)
-	case http.StatusForbidden:
+		h.render(w, "error", http.StatusUnauthorized, errorPage{Title: "Sign-in not accepted", Status: http.StatusUnauthorized,
+			Heading: "Sign-in not accepted", SignOut: signOutPath,
+			Message: "autosre did not accept your sign-in. Sign in again; if this keeps happening, the wiki's own credentials are wrong."})
+	case ae.Status == http.StatusForbidden:
 		h.o.Metrics.calls.WithLabelValues(page, "forbidden").Inc()
-		h.fail(w, http.StatusForbidden, "Not permitted", "autosre verified your sign-in but your account is not in the group that may use autosre.", ae.Message, 0)
-	case http.StatusNotFound:
+		h.fail(w, http.StatusForbidden, "Not permitted", "autosre verified your sign-in but does not permit your account.", ae.Message, 0)
+	case ae.Status == http.StatusNotFound:
 		h.o.Metrics.calls.WithLabelValues(page, "not_found").Inc()
 		h.fail(w, http.StatusNotFound, "Not found", "autosre has no such record.", "", 0)
-	case http.StatusBadRequest:
+	case ae.Status == http.StatusBadRequest:
 		h.o.Metrics.calls.WithLabelValues(page, "invalid").Inc()
 		h.fail(w, http.StatusBadRequest, "Invalid search", "autosre did not accept these filters.", ae.Message, 0)
 	default:

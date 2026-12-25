@@ -254,9 +254,10 @@ Reads are bounded so they never starve the processor, triage or the issue writer
 | Response | When |
 | --- | --- |
 | `200` | the body above |
-| `401` | missing or unknown token |
+| `401` | missing or unknown token, or a delegate's missing or failed user token |
+| `403` | a delegated user outside `oidc_user_group` |
 | `404` | not an `inc-` ref, or no such incident |
-| `503` | the store failed, or the read timed out (with `Retry-After`) |
+| `503` | the store failed, the read timed out (with `Retry-After`), or the OIDC issuer is unreachable for a delegate's user token |
 
 ### Incident links
 
@@ -337,7 +338,7 @@ No field may hold control or invisible format characters, an HTML comment (`<!--
 | `limit` | 1 to 500, default 100 |
 | `before` | the `next` value of the previous page (an `iss-` ref; one that names no issue is a 400) |
 
-The response is `{"issues": [...], "next": "<ref>"}`; `next` is present when the page is full. Each issue shows `ref`, `state`, `target`, `provider`, `repo`, `external_id`, `number`, the rendered `title`, `incident_ref`, `attempts`, `last_error_stage`, `closed_at`, `close_reason`, `created_at` and `updated_at`; never the body. Only issues filed through the API are listed; rows left from the removed alert path have no request to show. A bad parameter is `400` `{"error", "fields": [{"field", "message"}]}`, as for a submission; a read that times out is `503` with `Retry-After` (see [Triage API](#triage-api) on bounded reads).
+The response is `{"issues": [...], "next": "<ref>"}`; `next` is present when the page is full. Each issue shows `ref`, `state`, `target`, `provider`, `repo`, `external_id`, `number`, the rendered `title`, `incident_ref`, `attempts`, `last_error_stage`, `closed_at`, `close_reason`, `created_at` and `updated_at`; never the body. Only issues filed through the API are listed; rows left from the removed alert path have no request to show. A bad parameter is `400` `{"error", "fields": [{"field", "message"}]}`, as for a submission; a read that times out is `503` with `Retry-After` (see [Triage API](#triage-api) on bounded reads). A missing or unknown token, or a delegate's missing or failed user token, is `401`; a delegated user outside `oidc_user_group` `403`; an unreachable issuer `503`.
 
 ```sh
 curl -sS -X POST https://autosre.example/api/v1/issues \
@@ -442,13 +443,13 @@ AUTOSRE_WIKI_API_TOKEN_FILE=/var/run/secrets/autosre/wiki-token \
 | `GET /static/style.css` | the embedded stylesheet |
 | `GET /healthz`, `GET /readyz`, `GET /metrics` | as for `serve`; readiness does not call the API, so a busy autosre shows the busy page rather than taking the wiki out of the Service |
 
-- **Identity.** oauth2-proxy in front of the wiki runs with `--pass-authorization-header`, which sends the user's ID token upstream as `Authorization: Bearer <id_token>`. The wiki forwards it as `X-Autosre-User-Token` next to its own `Authorization: Bearer <delegate token>`. A request with no ID token gets `401` and no API call. The wiki does not verify the token itself; autosre verifies it on every call, reads included (see [Delegates](#delegates)), so the delegate token alone reads nothing and a reader must hold a valid ID token for a user in `oidc_user_group`.
-- **Errors.** API `503` becomes a `503` busy page that passes on `Retry-After` (1 to 60 s, default 1) and refreshes itself; a call past `wiki_api_timeout` is `504`; API `401` (an expired or invalid ID token, or a wrong delegate token; autosre does not say which) is a `401` asking the user to sign in again, logged as a warning; `403` (a user outside `oidc_user_group`), `404` and `400` (with the API's message) pass through; anything else is `502`. Redirects from the API are not followed, so the user token never leaves for another host.
+- **Identity.** oauth2-proxy in front of the wiki runs with `--pass-authorization-header`, which sends the user's ID token upstream as `Authorization: Bearer <id_token>`. The wiki forwards it as `X-Autosre-User-Token` next to its own `Authorization: Bearer <delegate token>`. A request with no ID token gets `401` and no API call. The wiki does not verify the token itself; autosre verifies it on every call, reads included (see [Delegates](#delegates)), so the delegate token alone reads nothing and a reader must hold a valid ID token for a user in `oidc_user_group`. oauth2-proxy must run with `--cookie-refresh` shorter than the ID token lifetime, so it refreshes the token before autosre sees it expire.
+- **Errors.** API `503` with `Retry-After` (a read that timed out) becomes a `503` busy page that passes it on (capped at 60 s) and refreshes itself; API `503` for an unreachable identity provider becomes a `503` page saying so, and any other API `503` a `503` unavailable page, both refreshing every 30 s; a call past `wiki_api_timeout` is `504`; API `401` (an expired or invalid ID token, or a wrong delegate token; autosre does not say which) is a `401` with a link to `/oauth2/sign_out?rd=/`, which clears the oauth2-proxy session so the user signs in afresh, logged as a warning; `403` (a user outside `oidc_user_group`, or one whose name is reserved or matches a static actor) says autosre does not permit the account, with the API's message; `404` and `400` (with the API's message) pass through; anything else is `502`. Redirects from the API are not followed, so the user token never leaves for another host.
 - **Pages.** Server-side `html/template` with templates and CSS embedded; no JavaScript, no external assets, no forms that change anything (non-GET requests get `405`). Every response carries `Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
 
 | Metric | Labels |
 | --- | --- |
-| `autosre_wiki_api_calls_total` | `page` (`incidents`, `incident`, `issues`), `outcome` (`ok`, `busy`, `timeout`, `unauthorized`, `forbidden`, `not_found`, `invalid`, `error`) |
+| `autosre_wiki_api_calls_total` | `page` (`incidents`, `incident`, `issues`), `outcome` (`ok`, `busy`, `idp_unavailable`, `timeout`, `unauthorized`, `forbidden`, `not_found`, `invalid`, `error`) |
 
 ## Schema
 

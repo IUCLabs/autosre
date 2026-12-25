@@ -283,13 +283,18 @@ func TestAPIErrorsMapToPages(t *testing.T) {
 			w.Header().Set("Retry-After", "3")
 			jsonReply(http.StatusServiceUnavailable, map[string]string{"error": "read timed out"})(w, nil)
 		}, http.StatusServiceUnavailable, "3", `<meta http-equiv="refresh" content="3">`},
-		{"busy without hint", jsonReply(http.StatusServiceUnavailable, map[string]string{"error": "store failed"}), http.StatusServiceUnavailable, "1", "autosre is busy"},
+		{"busy with one second", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "1")
+			jsonReply(http.StatusServiceUnavailable, map[string]string{"error": "read timed out or too many reads; retry"})(w, nil)
+		}, http.StatusServiceUnavailable, "1", "autosre is busy"},
+		{"identity provider down", jsonReply(http.StatusServiceUnavailable, map[string]string{"error": "identity provider unavailable"}), http.StatusServiceUnavailable, "30", "could not reach the identity provider"},
+		{"store failed", jsonReply(http.StatusServiceUnavailable, map[string]string{"error": "store failed"}), http.StatusServiceUnavailable, "30", "autosre unavailable"},
 		{"busy with long hint", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Retry-After", "86400")
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}, http.StatusServiceUnavailable, "60", "Retrying in 60s"},
-		{"user or delegate token refused", jsonReply(http.StatusUnauthorized, map[string]string{"error": "unauthorized"}), http.StatusUnauthorized, "", "Sign-in not accepted"},
-		{"user outside group", jsonReply(http.StatusForbidden, map[string]string{"error": "a verified user token from a permitted user is required"}), http.StatusForbidden, "", "not in the group"},
+		{"user or delegate token refused", jsonReply(http.StatusUnauthorized, map[string]string{"error": "unauthorized"}), http.StatusUnauthorized, "", `<a href="/oauth2/sign_out?rd=/">Sign in again</a>`},
+		{"user not permitted", jsonReply(http.StatusForbidden, map[string]string{"error": "a verified user token from a permitted user is required"}), http.StatusForbidden, "", "does not permit your account"},
 		{"not found", jsonReply(http.StatusNotFound, map[string]string{"error": "not found"}), http.StatusNotFound, "", "no such record"},
 		{"bad search", jsonReply(http.StatusBadRequest, map[string]string{"error": "must be 1 to 200 characters " + evil, "field": "q"}), http.StatusBadRequest, "", "q: must be 1 to 200 characters &lt;script&gt;"},
 		{"server error", jsonReply(http.StatusInternalServerError, map[string]string{"error": "boom"}), http.StatusBadGateway, "", "autosre error"},
