@@ -360,7 +360,7 @@ func newStormMetrics(reg prometheus.Registerer) *stormMetrics {
 		}, []string{"scope"}),
 		deferred: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "autosre_storm_deferred_rows_total",
-			Help: "Inbox rows a storm held back instead of opening an incident; they are processed once the hold ends.",
+			Help: "Holds a storm placed on inbox rows instead of opening an incident; a row held again counts again, so this is not distinct rows.",
 		}),
 		busy: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "autosre_storm_lock_busy_total",

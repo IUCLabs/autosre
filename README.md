@@ -159,7 +159,7 @@ A burst of alerts must not become a burst of incidents. Before the processor cre
 | --- | --- |
 | `autosre_storm_notices_total` | - (one per storm) |
 | `autosre_storm_trips_total` | `scope` (limits tripped, opening or extending a storm) |
-| `autosre_storm_deferred_rows_total` | - (inbox rows held; a row held twice counts twice) |
+| `autosre_storm_deferred_rows_total` | - (holds placed on inbox rows, not distinct rows: a row held twice counts twice) |
 | `autosre_storm_lock_busy_total` | - (fingerprints left for the next pass while another replica held the storm lock) |
 | `autosre_storms_holding` | `scope` (gauge: storms whose hold is in force, read from the database after each pass) |
 | `autosre_storm_held_rows` | - (gauge: inbox rows waiting for a hold to end, read from the database after each pass) |

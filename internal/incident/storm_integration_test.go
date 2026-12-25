@@ -193,7 +193,7 @@ func TestIntegrationStormLimits(t *testing.T) {
 			exec(t, db, `UPDATE inbox SET deferred_until = $2 WHERE fingerprint = $1`, fp, clock.Add(-time.Duration(i+1)*time.Minute))
 		}
 		exec(t, db, inboxInsertSQL, "held", start, "H")
-		exec(t, db, `UPDATE inbox SET deferred_until = $2 WHERE fingerprint = 'held'`, clock.Add(time.Hour))
+		exec(t, db, `UPDATE inbox SET deferred_until = $2 WHERE fingerprint = $1`, "held", clock.Add(time.Hour))
 		if !scalar[bool](t, db, `SELECT max(id) FILTER (WHERE fingerprint LIKE 'r%') < min(id) FILTER (WHERE fingerprint LIKE 'l%') FROM inbox`) {
 			t.Fatal("ready rows must have the lower ids")
 		}
