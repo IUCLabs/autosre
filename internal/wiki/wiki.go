@@ -18,6 +18,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/incident"
 	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
 	"github.com/IUCLabs/autosre/internal/issue"
@@ -52,9 +53,6 @@ const unavailableRetry = 30
 
 // signOutPath is oauth2-proxy's sign-out, which clears its session so the next page signs in afresh.
 const signOutPath = "/oauth2/sign_out?rd=/"
-
-// idpUnavailable is the API's message when it cannot reach the identity provider to verify a user token.
-const idpUnavailable = "identity provider unavailable"
 
 var (
 	incidentParams = []string{"q", "state", "open", "alert_status", "label", "before"}
@@ -351,7 +349,7 @@ func (h *Handler) apiError(w http.ResponseWriter, page string, ae *APIError) {
 		retry := min(ae.RetryAfter, maxBusyRetry)
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		h.fail(w, http.StatusServiceUnavailable, "autosre is busy", "autosre is busy right now; this page retries by itself.", "", retry)
-	case ae.Status == http.StatusServiceUnavailable && ae.Message == idpUnavailable:
+	case ae.Status == http.StatusServiceUnavailable && ae.Message == auth.ErrUnavailable.Error():
 		h.o.Metrics.calls.WithLabelValues(page, "idp_unavailable").Inc()
 		h.o.Log.Warn("autosre could not reach the identity provider", "page", page)
 		w.Header().Set("Retry-After", strconv.Itoa(unavailableRetry))

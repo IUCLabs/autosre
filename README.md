@@ -203,7 +203,7 @@ Only the newest incident for an alert can be reopened from `closed`; reopening a
 | `200` `{"incident": {...}, "changed": true\|false, "issues_released": n, "issues_cancelled": n}` | moved, or already there; the counts appear only when the move released or cancelled held issues |
 | `400` `{"error", "field"}` | body not one JSON object of `state`, `reason`, `expected_state`, `duplicate_of`; unknown state; missing or invalid `reason` (at most 2000 characters, no control characters); `duplicate_of` missing for `duplicate`, given for another state, not an `inc-` ref, the incident itself, or naming no incident |
 | `401` | missing or unknown token, or a delegate's user token failed verification |
-| `403` | the actor's class (or missing approver right) may not set that state, or a delegate sent no user token or one for a user outside `oidc_user_group` |
+| `403` | the actor's class (or missing approver right) may not set that state, or a delegate sent no user token or one for a user outside `oidc_user_group` or whose name is reserved or matches a static actor |
 | `404` | no such incident |
 | `409` | the move is not allowed from the current state, `expected_state` did not match, reopening would give the alert a second open incident or the incident is not the alert's newest, `duplicate_of` would make a cycle, or the incident is already a duplicate of another incident |
 | `503` | the store failed, or a delegate's user token could not be checked because the issuer is unreachable |
@@ -223,7 +223,7 @@ Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_acto
 | `limit` | 1 to 500, default 100 |
 | `before` | the `next` value of the previous page (an `inc-` ref; one that names no incident is a 400) |
 
-The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields, `created_at` and `links`. A missing or unknown token, or a delegate's missing or failed user token, is `401`; a delegated user outside `oidc_user_group` `403`; an unreachable issuer `503`. Reads are not counted in `autosre_triage_requests_total`. Filters combine with AND, and a search pages like any other list. `q` has no index behind it, so a rare term walks the table back from `before` until the page fills.
+The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields, `created_at` and `links`. A missing or unknown token, or a delegate's missing or failed user token, is `401`; a delegated user outside `oidc_user_group`, or one whose name is reserved or matches a static actor, `403`; an unreachable issuer `503`. Reads are not counted in `autosre_triage_requests_total`. Filters combine with AND, and a search pages like any other list. `q` has no index behind it, so a rare term walks the table back from `before` until the page fills.
 
 Reads are bounded so they never starve the processor, triage or the issue writer, which share the database pool: the incident list, incident detail and issue list run read-only, each with a 5 s deadline that is also set as the transaction's `statement_timeout`, and at most half the pool's connections (at least one) serve them at once. A read that waits past its deadline for a slot, or runs past it, gets `503` with `Retry-After: 1`.
 
@@ -255,7 +255,7 @@ Reads are bounded so they never starve the processor, triage or the issue writer
 | --- | --- |
 | `200` | the body above |
 | `401` | missing or unknown token, or a delegate's missing or failed user token |
-| `403` | a delegated user outside `oidc_user_group` |
+| `403` | a delegated user outside `oidc_user_group`, or one whose name is reserved or matches a static actor |
 | `404` | not an `inc-` ref, or no such incident |
 | `503` | the store failed, the read timed out (with `Retry-After`), or the OIDC issuer is unreachable for a delegate's user token |
 
@@ -289,7 +289,7 @@ Every incident the API returns carries `links`, its active links in both directi
 
 ## Issue API
 
-`POST /api/v1/issues` with any [API token](#api-actors) (a [delegate](#delegates) also needs a verified `X-Autosre-User-Token`, here and on `GET`, else `401`/`403`/`503` as for triage) as `Authorization: Bearer <token>` and `Content-Type: application/json` queues an issue. autosre checks every field, scrubs text bound for a public target, renders the body from a fixed layout and creates the issue itself; callers never write to the provider. The body is at most 256 KiB, unknown fields are rejected, and every string is trimmed.
+`POST /api/v1/issues` with any [API token](#api-actors) (a [delegate](#delegates) also needs a verified `X-Autosre-User-Token`, here and on `GET`: without one a submission is `403` and a `GET` `401`; a failed token is `401`, an unreachable issuer `503`) as `Authorization: Bearer <token>` and `Content-Type: application/json` queues an issue. autosre checks every field, scrubs text bound for a public target, renders the body from a fixed layout and creates the issue itself; callers never write to the provider. The body is at most 256 KiB, unknown fields are rejected, and every string is trimmed.
 
 | Field | | Rules |
 | --- | --- | --- |
@@ -317,7 +317,7 @@ No field may hold control or invisible format characters, an HTML comment (`<!--
 | `200` the existing issue's status | same `idempotency_key` and the same request (after trimming, and with the target in canonical form) |
 | `400` `{"error", "fields": [{"field", "message"}]}` | any field invalid, including an unknown `incident_ref`, a target that is unknown, unconfigured or not allowlisted, and `evidence` for a public target; every invalid field is listed |
 | `401` | missing or wrong token, or a delegate's user token failed verification |
-| `403` | a delegate sent no user token, or one for a user outside `oidc_user_group` |
+| `403` | a delegate sent no user token (`401` on a `GET`), or one for a delegated user outside `oidc_user_group` or whose name is reserved or matches a static actor |
 | `409` | same `idempotency_key`, different request |
 | `413`, `415` | body over 256 KiB; not `application/json` |
 | `422` `{"error", "fields"}` | public target and a field failed the scrub; each field names the rule it broke, never the value |
@@ -338,7 +338,7 @@ No field may hold control or invisible format characters, an HTML comment (`<!--
 | `limit` | 1 to 500, default 100 |
 | `before` | the `next` value of the previous page (an `iss-` ref; one that names no issue is a 400) |
 
-The response is `{"issues": [...], "next": "<ref>"}`; `next` is present when the page is full. Each issue shows `ref`, `state`, `target`, `provider`, `repo`, `external_id`, `number`, the rendered `title`, `incident_ref`, `attempts`, `last_error_stage`, `closed_at`, `close_reason`, `created_at` and `updated_at`; never the body. Only issues filed through the API are listed; rows left from the removed alert path have no request to show. A bad parameter is `400` `{"error", "fields": [{"field", "message"}]}`, as for a submission; a read that times out is `503` with `Retry-After` (see [Triage API](#triage-api) on bounded reads). A missing or unknown token, or a delegate's missing or failed user token, is `401`; a delegated user outside `oidc_user_group` `403`; an unreachable issuer `503`.
+The response is `{"issues": [...], "next": "<ref>"}`; `next` is present when the page is full. Each issue shows `ref`, `state`, `target`, `provider`, `repo`, `external_id`, `number`, the rendered `title`, `incident_ref`, `attempts`, `last_error_stage`, `closed_at`, `close_reason`, `created_at` and `updated_at`; never the body. Only issues filed through the API are listed; rows left from the removed alert path have no request to show. A bad parameter is `400` `{"error", "fields": [{"field", "message"}]}`, as for a submission; a read that times out is `503` with `Retry-After` (see [Triage API](#triage-api) on bounded reads). A missing or unknown token, or a delegate's missing or failed user token, is `401`; a delegated user outside `oidc_user_group`, or one whose name is reserved or matches a static actor, `403`; an unreachable issuer `503`.
 
 ```sh
 curl -sS -X POST https://autosre.example/api/v1/issues \
@@ -443,7 +443,7 @@ AUTOSRE_WIKI_API_TOKEN_FILE=/var/run/secrets/autosre/wiki-token \
 | `GET /static/style.css` | the embedded stylesheet |
 | `GET /healthz`, `GET /readyz`, `GET /metrics` | as for `serve`; readiness does not call the API, so a busy autosre shows the busy page rather than taking the wiki out of the Service |
 
-- **Identity.** oauth2-proxy in front of the wiki runs with `--pass-authorization-header`, which sends the user's ID token upstream as `Authorization: Bearer <id_token>`. The wiki forwards it as `X-Autosre-User-Token` next to its own `Authorization: Bearer <delegate token>`. A request with no ID token gets `401` and no API call. The wiki does not verify the token itself; autosre verifies it on every call, reads included (see [Delegates](#delegates)), so the delegate token alone reads nothing and a reader must hold a valid ID token for a user in `oidc_user_group`. oauth2-proxy must run with `--cookie-refresh` shorter than the ID token lifetime, so it refreshes the token before autosre sees it expire.
+- **Identity.** oauth2-proxy in front of the wiki runs with `--pass-authorization-header`, which sends the user's ID token upstream as `Authorization: Bearer <id_token>`. The wiki forwards it as `X-Autosre-User-Token` next to its own `Authorization: Bearer <delegate token>`. A request with no ID token gets `401` and no API call. The wiki does not verify the token itself; autosre verifies it on every call, reads included (see [Delegates](#delegates)), so the delegate token alone reads nothing and a reader must hold a valid ID token for a user in `oidc_user_group`. oauth2-proxy must request the `offline_access` scope, so it holds a refresh token, and run with `--cookie-refresh` shorter than the ID token lifetime, so it refreshes the token before autosre sees it expire.
 - **Errors.** API `503` with `Retry-After` (a read that timed out) becomes a `503` busy page that passes it on (capped at 60 s) and refreshes itself; API `503` for an unreachable identity provider becomes a `503` page saying so, and any other API `503` a `503` unavailable page, both refreshing every 30 s; a call past `wiki_api_timeout` is `504`; API `401` (an expired or invalid ID token, or a wrong delegate token; autosre does not say which) is a `401` with a link to `/oauth2/sign_out?rd=/`, which clears the oauth2-proxy session so the user signs in afresh, logged as a warning; `403` (a user outside `oidc_user_group`, or one whose name is reserved or matches a static actor) says autosre does not permit the account, with the API's message; `404` and `400` (with the API's message) pass through; anything else is `502`. Redirects from the API are not followed, so the user token never leaves for another host.
 - **Pages.** Server-side `html/template` with templates and CSS embedded; no JavaScript, no external assets, no forms that change anything (non-GET requests get `405`). Every response carries `Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
 
