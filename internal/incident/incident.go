@@ -183,6 +183,12 @@ func (i *Incident) SupersededBy(ev Event) bool {
 	return i.TriageState == TriageDuplicate && ev.StartsAt.After(i.EpisodeStartsAt)
 }
 
+// RefiresFixed reports whether ev starts a new episode on a fixed incident; the fix did not hold, so the caller moves it
+// back to investigating before applying ev.
+func (i *Incident) RefiresFixed(ev Event) bool {
+	return i.TriageState == TriageFixed && ev.StartsAt.After(i.EpisodeStartsAt)
+}
+
 // Unresolved reports whether ev starts a new episode while the closed incident is still firing; that incident's resolve
 // would be ignored once the new episode has its own incident, so the caller resolves it at ev's start first.
 func (i *Incident) Unresolved(ev Event) bool {

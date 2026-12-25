@@ -240,6 +240,19 @@ func (m *memState) closeDuplicate(_ context.Context, id int64, reason string) er
 	return nil
 }
 
+func (m *memState) reopenFixed(_ context.Context, id int64, reason string) error {
+	if err := m.fail("reopen"); err != nil {
+		return err
+	}
+	inc := m.incidents[id-1]
+	if inc.TriageState != TriageFixed {
+		return errors.New("reopened an incident that is not fixed")
+	}
+	inc.TriageState = TriageInvestigating
+	m.closures = append(m.closures, fmt.Sprintf("%d %s->%s %s", id, TriageFixed, TriageInvestigating, reason))
+	return nil
+}
+
 func (m *memState) markProcessed(_ context.Context, inboxID int64, incidentID *int64) error {
 	if err := m.fail("mark"); err != nil {
 		return err
@@ -483,6 +496,58 @@ func TestProcessGroupRefireOnDuplicateOpensNew(t *testing.T) {
 	}
 	if inc := m.incidents[1]; inc.State != StateResolved || inc.ResolvedAt == nil || !inc.ResolvedAt.Equal(at(3*time.Hour)) {
 		t.Fatalf("firing duplicate closed on a new episode was not resolved at its start: %+v", inc)
+	}
+}
+
+// A new episode on a fixed incident means the fix did not hold: autosre moves it back to investigating and the episode
+// attaches to it, while a repeat of the fixed episode leaves it fixed.
+func TestProcessGroupRefireAfterFixed(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		first []Event
+		next  Event
+		want  Outcome
+		state string
+	}{
+		{"resolved then refired", []Event{withID(firing(t0), 1), withID(resolvedEv(t0, ptr(at(time.Minute))), 2)}, firing(at(time.Hour)), Reopened, StateOpen},
+		{"resolved then an unseen episode", []Event{withID(firing(t0), 1), withID(resolvedEv(t0, ptr(at(time.Minute))), 2)}, resolvedEv(at(time.Hour), ptr(at(2*time.Hour))), ReopenedResolved, StateResolved},
+		{"still firing then a new episode", []Event{withID(firing(t0), 1)}, firing(at(time.Hour)), Attached, StateOpen},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMemState()
+			m.run(t, tc.first)
+			m.incidents[0].TriageState = TriageFixed
+			if same := m.run(t, []Event{withID(firing(t0), 5)}); len(m.closures) != 0 || m.incidents[0].TriageState != TriageFixed {
+				t.Fatalf("own episode reopened the fixed incident: %v %v", same, m.closures)
+			}
+			got := m.run(t, []Event{withID(tc.next, 7)})
+			if got[tc.want] != 1 || len(m.incidents) != 1 {
+				t.Fatalf("outcomes = %v incidents = %+v", got, m.incidents)
+			}
+			if inc := m.incidents[0]; inc.TriageState != TriageInvestigating || inc.State != tc.state {
+				t.Fatalf("incident = %+v", inc)
+			}
+			if !reflect.DeepEqual(m.closures, []string{"1 fixed->investigating " + FixedRefireReason}) {
+				t.Fatalf("moves = %v", m.closures)
+			}
+			if *m.marked[7] != 1 {
+				t.Fatal("refire not linked to the incident")
+			}
+		})
+	}
+}
+
+// A failed reopen rolls the whole group back, so the event is retried rather than attached to a still fixed incident.
+func TestProcessGroupRefireAfterFixedFailure(t *testing.T) {
+	m := newMemState()
+	m.run(t, []Event{withID(firing(t0), 1), withID(resolvedEv(t0, ptr(at(time.Minute))), 2)})
+	m.incidents[0].TriageState = TriageFixed
+	m.failOn = "reopen"
+	if _, _, err := processGroup(context.Background(), m, []Event{withID(firing(at(time.Hour)), 3)}, now); err == nil {
+		t.Fatal("reopen failure swallowed")
+	}
+	if _, ok := m.marked[3]; ok {
+		t.Fatal("event marked processed after a failed reopen")
 	}
 }
 

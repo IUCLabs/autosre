@@ -101,6 +101,7 @@ type Client struct {
 	mu       sync.Mutex
 	token    string
 	tokenExp time.Time
+	bot      string
 
 	gate         sync.Mutex
 	blockedUntil time.Time

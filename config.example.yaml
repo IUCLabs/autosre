@@ -11,6 +11,8 @@ poll_interval: 1m
 poll_timeout: 10s
 poll_receiver: ""
 incident_interval: 10s
+# How long a fixed incident's alert must stay resolved before the issue poller closes it.
+incident_cooldown: 1h
 # Issue writer and API: the GitHub provider is off until github_app_id is set; the key comes from a file or AUTOSRE_GITHUB_PRIVATE_KEY.
 # The issue and triage APIs need at least one api_actors entry (token in AUTOSRE_API_TOKEN_<NAME>).
 github_app_id: ""
@@ -19,6 +21,7 @@ github_timeout: 10s
 issue_label: sre-incident
 issue_interval: 30s
 issue_max_attempts: 20
+issue_poll_interval: 5m
 # Targets API callers may file to, keyed by provider.
 issue_allowed_repos:
   github:

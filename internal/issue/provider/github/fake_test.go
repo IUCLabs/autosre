@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,6 +66,12 @@ type fakeIssue struct {
 	Labels    []string
 	CreatedAt time.Time
 	PR        bool
+	// ClosedBy and ClosedByType, when set, close the issue; Gone answers its reads with 410.
+	ClosedBy     string
+	ClosedByType string
+	StateReason  string
+	ClosedAt     time.Time
+	Gone         bool
 }
 
 // fakeResponse overrides one request; created means the create still happened, as when GitHub fails after writing.
@@ -90,6 +97,10 @@ type fakeGitHub struct {
 	tokenPerms []map[string]string
 	creates    int
 	lists      int
+	gets       int
+	appCalls   int
+	slug       string
+	getHook    func(n int) *fakeResponse
 	createHook func(n int) *fakeResponse
 	listHook   func(n int) *fakeResponse
 	tokenHook  func(n int) *fakeResponse
@@ -147,6 +158,15 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/app/installations/99/access_tokens":
 		f.serveToken(w, r, bearer)
+	case r.Method == http.MethodGet && r.URL.Path == "/app":
+		f.serveApp(w, bearer)
+	case r.Method == http.MethodGet && issuePathRE.MatchString(r.URL.Path):
+		if !f.knownToken(w, bearer) {
+			return
+		}
+		m := issuePathRE.FindStringSubmatch(r.URL.Path)
+		num, _ := strconv.Atoi(m[2])
+		f.serveGet(w, m[1], num)
 	case strings.HasPrefix(r.URL.Path, "/repos/") && strings.HasSuffix(r.URL.Path, "/issues"):
 		f.mu.Lock()
 		known := f.tokens[bearer]
@@ -164,6 +184,61 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+var issuePathRE = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/issues/([0-9]+)$`)
+
+func (f *fakeGitHub) knownToken(w http.ResponseWriter, bearer string) bool {
+	f.mu.Lock()
+	known := f.tokens[bearer]
+	f.mu.Unlock()
+	if !known {
+		http.Error(w, `{"message":"Bad credentials"}`, http.StatusUnauthorized)
+	}
+	return known
+}
+
+func (f *fakeGitHub) serveApp(w http.ResponseWriter, jwt string) {
+	if err := f.verifyJWT(jwt); err != nil {
+		http.Error(w, err.Error(), http.StatusUnauthorized)
+		return
+	}
+	f.mu.Lock()
+	f.appCalls++
+	slug := f.slug
+	f.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(map[string]any{"id": 12345, "slug": slug})
+}
+
+func (f *fakeGitHub) serveGet(w http.ResponseWriter, repo string, num int) {
+	f.mu.Lock()
+	f.gets++
+	n, hook := f.gets, f.getHook
+	var is *fakeIssue
+	if num >= 1 && num <= len(f.issues[repo]) {
+		c := *f.issues[repo][num-1]
+		is = &c
+	}
+	f.mu.Unlock()
+	if hook != nil && f.override(w, hook(n)) {
+		return
+	}
+	switch {
+	case is == nil:
+		http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+		return
+	case is.Gone:
+		http.Error(w, `{"message":"This issue was deleted"}`, http.StatusGone)
+		return
+	}
+	out := map[string]any{"number": is.Number, "state": "open", "state_reason": nil, "closed_at": nil, "closed_by": nil}
+	if is.ClosedBy != "" {
+		out["state"] = "closed"
+		out["state_reason"] = is.StateReason
+		out["closed_at"] = is.ClosedAt.Format(time.RFC3339)
+		out["closed_by"] = map[string]any{"login": is.ClosedBy, "type": is.ClosedByType}
+	}
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 func (f *fakeGitHub) verifyJWT(tok string) error {

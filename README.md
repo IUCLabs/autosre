@@ -2,7 +2,7 @@
 
 Kubernetes operator that turns Alertmanager alerts and scheduled log/metric checks into deduplicated issues, human-approved plans and pull requests.
 
-Today it is an HTTP server with probes and metrics that migrates its Postgres schema at startup, records Alertmanager alerts in an inbox and folds them into deduplicated incidents. It also serves a typed issue API: callers send structured fields, and autosre validates, sanitises, renders and files the issue through a pluggable provider (GitHub today). Incidents do not raise issues by themselves; the API is the only producer. Each incident carries a triage state that API callers move through a fixed table checked against their actor class, and every move is audited.
+Today it is an HTTP server with probes and metrics that migrates its Postgres schema at startup, records Alertmanager alerts in an inbox and folds them into deduplicated incidents. It also serves a typed issue API: callers send structured fields, and autosre validates, sanitises, renders and files the issue through a pluggable provider (GitHub today). Incidents do not raise issues by themselves; the API is the only producer. Each incident carries a triage state that API callers move through a fixed table checked against their actor class, and every move is audited. An issue poller follows the issues autosre filed, marks an incident `fixed` once all of them are closed and `closed` once its alert has then stayed resolved.
 
 ## Run
 
@@ -44,7 +44,7 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `poll_interval` | `AUTOSRE_POLL_INTERVAL` | `1m` (at least `1s`) |
 | `poll_timeout` | `AUTOSRE_POLL_TIMEOUT` | `10s` (at least `1s`, at most `poll_interval`) |
 | `poll_receiver` | `AUTOSRE_POLL_RECEIVER` | empty (all receivers); regexp passed as the v2 API `receiver` filter |
-| `incident_cooldown` | - | unused; still accepted (any duration) so configs from earlier releases load |
+| `incident_cooldown` | `AUTOSRE_INCIDENT_COOLDOWN` | `1h` (`0`, or `1s` to `168h`); how long a `fixed` incident's alert must stay resolved before the [issue poller](#issue-poller) closes it; `0` closes it at the next pass after the resolve |
 | `incident_interval` | `AUTOSRE_INCIDENT_INTERVAL` | `10s` (at least `1s`) |
 | `github_app_id` | `AUTOSRE_GITHUB_APP_ID` | empty (GitHub provider off; with no provider the writer and API are off); the App's numeric ID or client ID |
 | `github_installation_id` | `AUTOSRE_GITHUB_INSTALLATION_ID` | unset; required with `github_app_id` |
@@ -57,6 +57,7 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `issue_api_labels` | `AUTOSRE_ISSUE_API_LABELS` (comma-separated) | empty; labels callers may ask for |
 | `issue_label` | `AUTOSRE_ISSUE_LABEL` | `sre-incident` (1 to 50 characters, no newline or surrounding space); added to every issue on providers with labels |
 | `issue_interval` | `AUTOSRE_ISSUE_INTERVAL` | `30s` (at least `1s`) |
+| `issue_poll_interval` | `AUTOSRE_ISSUE_POLL_INTERVAL` | `5m` (at least `1s`); how often the [issue poller](#issue-poller) runs |
 | `issue_max_attempts` | `AUTOSRE_ISSUE_MAX_ATTEMPTS` | `20` (1 to 1000); tries per issue row before the writer fails it with stage `attempts`. Rate-limit waits and an unconfigured provider do not count. |
 | `api_actors` | `AUTOSRE_API_ACTORS` (`name:class[:approver],...`) | empty; API callers, see [API actors](#api-actors) |
 | - | `AUTOSRE_API_TOKEN_<NAME>` | each `api_actors` entry's token (name upper-cased, `-` as `_`); env only, required, at least 16 characters, unique |
@@ -122,6 +123,7 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 - Rows are replayed per fingerprint in alert time (`starts_at`, firing before resolved), not arrival order. An incident remembers the newest episode (`episode_starts_at`) it has seen, so a late firing for an already resolved episode, or a late resolve of an older episode, changes nothing.
 - Firing with no incident opens one; firing while firing attaches. A resolve sets the alert status to `resolved` with the alert's `endsAt` as `resolved_at`; it never changes the triage state.
 - A refire on an incident that is not `closed` attaches to it however long ago it resolved, and bumps `reopen_count`. Once the incident is `closed`, a new episode opens a new incident.
+- A new episode on a `fixed` incident means the fix did not hold: `autosre` moves it back to `investigating` (with an `incident_events` row, reason `alert refired after fixed`) and the episode attaches to it as above. A repeat or the resolve of the episode it was fixed in leaves it `fixed`.
 - A new episode on a `wont_fix` incident (a refire, or a newer episode seen only while it was still firing or only by its resolve) bumps `wont_fix_refires` instead of `reopen_count` and raises nothing; it is recorded as outcome `refired_wont_fix` (or `refired_wont_fix_resolved`), not as a reopen.
 - A `duplicate` incident keeps its own episode's events but takes no new episode: the next one makes `autosre` close it (with an `incident_events` row, reason `new alert episode after duplicate`) and opens a new incident.
 - An incident `closed` while its alert is still `firing` (closed through the API, or a duplicate closed as above) is set `resolved` with the new episode's start as `resolved_at` when the alert's next episode arrives, in the same transaction that opens the new incident and with no extra `incident_events` row; once the new incident exists the old episode's late resolve is ignored, so nothing else would resolve it.
@@ -147,13 +149,13 @@ Both endpoints take any API token (`Authorization: Bearer <token>`); the token's
 | State | Meaning | Reached from | Who may set it |
 | --- | --- | --- | --- |
 | `new` | Raised, nobody has looked | (creation) | autosre |
-| `investigating` | Being looked at | `new`, `needs_info`; `fixed`; reopen from `wont_fix`, `duplicate`, `closed` | `llm` and `human` from `new`/`needs_info`; `human` from `fixed` and on reopen from `duplicate`/`closed`; `human` approver only on reopen from `wont_fix` |
+| `investigating` | Being looked at | `new`, `needs_info`; `fixed`; reopen from `wont_fix`, `duplicate`, `closed` | `llm` and `human` from `new`/`needs_info`; `human` from `fixed` and on reopen from `duplicate`/`closed`; `human` approver only on reopen from `wont_fix`; autosre from `fixed` when the alert refires |
 | `needs_info` | Blocked on a question | `investigating` | `llm`, `human` |
 | `will_fix` | Accepted; its held issues are released to the writer | `new`, `investigating`, `needs_info` | `human` approver only |
 | `wont_fix` | Declined; its held issues are cancelled | `new`, `investigating`, `needs_info` | `human` approver only |
 | `duplicate` | Same cause as another incident; its held issues are cancelled | `new`, `investigating`, `needs_info` | `llm`, `human` |
-| `fixed` | Every issue raised from it is closed | `will_fix` | `human` approver only; autosre |
-| `closed` | Done; the next refire opens a new incident | `fixed`, `duplicate` | `human`; autosre closes a `duplicate` when its alert starts a new episode |
+| `fixed` | Every issue raised from it is closed | `will_fix` | `human` approver only; autosre's issue poller |
+| `closed` | Done; the next refire opens a new incident | `fixed`, `duplicate` | `human`; autosre closes a `duplicate` when its alert starts a new episode, and a `fixed` incident whose alert has stayed resolved for `incident_cooldown` |
 
 Only the newest incident for an alert can be reopened from `closed`; reopening an older one is refused with `409`, since the processor follows the newest incident and would otherwise leave it firing for good. `wont_fix`, `duplicate` and `needs_info` need a `reason`. autosre itself (actor `autosre`, class `system`) may make the same `investigating`, `fixed` and `closed` moves as a person, and `will_fix` to `fixed` without approval, but never `will_fix` or `wont_fix`; nothing sets `will_fix` automatically.
 
@@ -261,7 +263,7 @@ No issue reaches a git host until a person accepts its incident.
 - An issue for an incident whose triage state is `will_fix` is stored `pending` and queued. For an incident in any other state, including `wont_fix`, `duplicate`, `fixed` and `closed`, it is stored `held` and the writer never sees it.
 - Setting the incident to `will_fix` (a `human` approver only) moves all its `held` issues to `pending`. `wont_fix` or `duplicate` moves them to `cancelled`, which is final: a later `will_fix` after a reopen does not revive them, so resubmit with a new `idempotency_key`. Moves to other states leave held issues held.
 - The release or cancel runs in the triage call's transaction, under the same fingerprint and row locks, after its `incident_events` row is written; each released or cancelled issue records that event's id in `issues.triage_event_id`. A submission reads the incident's state under a `FOR KEY SHARE` lock, so a submit racing a `will_fix` is either released by it or sees `will_fix` and queues.
-- Leaving `will_fix` (today only to `fixed`) does not pull back issues already released: a person accepted them, and one may be in flight to the provider. Issues submitted afterwards are held again until the next `will_fix`.
+- Leaving `will_fix` (today only to `fixed`, by a person or the [issue poller](#issue-poller)) does not pull back issues already released: a person accepted them, and one may be in flight to the provider. Issues submitted afterwards are held again until the next `will_fix`.
 - The writer claims and updates only `pending` rows, so `held` and `cancelled` issues are never sent.
 
 | Metric | Labels |
@@ -288,16 +290,39 @@ With at least one provider configured (today: `github_app_id`), every replica ru
 
 Migration `0005` converted the `issues` table from one row per incident to this shape. Rows already created keep their GitHub number as `external_id`, alert rows still pending are marked `failed` with stage `retired`, each incident gets its existing `inc-` ref, incidents that never had an issue get a fresh `inc-<16 hex>`, and `incidents.ref` becomes `NOT NULL`. Every statement is guarded, so re-running `0005` is a no-op. The old `repo`, `number`, `fired` and `skip_reason` columns remain as history and are no longer written.
 
+### Issue poller
+
+Every replica runs an issue poller (leader election will gate it to one) that, each `issue_poll_interval`:
+
+1. **Reads issue states.** It claims up to 50 created issues whose provider can report status (`provider.StatusReader`; GitHub does) and is not rate limited, least recently polled first, stamping `issues.polled_at` as it claims with `FOR UPDATE SKIP LOCKED` so replicas split the rows and no issue is read twice within half an interval. It follows open issues until their incident is `closed`, and closed ones while their incident is still `will_fix`, so a reopen before the incident is fixed is seen. GitHub reads `GET /repos/{owner}/{repo}/issues/{number}` with the writer's installation token, retries 5xx, and shares the writer's rate-limit gate: once GitHub rate limits, neither the writer nor the poller sends anything until it lifts, and the rest of that pass's rows for the provider are skipped. 50 reads per 5 minutes is at most 600 an hour of the installation's 5000.
+2. **Records closes.** A close sets `issues.closed_at` (GitHub's `closed_at`) and `close_reason` (`completed`, `not_planned`, ...); a reopen clears both. An issue GitHub answers `410 Gone` (deleted) is recorded closed with reason `deleted`, since it can never be closed otherwise. A close made by autosre's own App (`closed_by` is `<app-slug>[bot]`, the slug read once from `GET /app`) is ignored and counted: only someone else closing an issue counts.
+3. **Moves `will_fix` to `fixed`** as `autosre` (class `system`, reason `every issue raised from it is closed`) once the incident has at least one created issue and none `pending`, `held`, `failed` or still open; `cancelled` and `skipped` issues do not count. A `failed` issue was meant to be raised, so it leaves the incident for a person to settle.
+4. **Moves `fixed` to `closed`** as `autosre` (reason `fixed and the alert stayed resolved past the cooldown`) once the alert has been resolved for `incident_cooldown`, by the database clock.
+
+Both moves go through the triage path: the alert's fingerprint lock, then the incident's row lock, then the condition is checked again under those locks (so an issue submitted, reopened or a refire processed meanwhile stops the move) and the move and its `incident_events` row are written in one transaction. Without a provider the poller only makes the `fixed` to `closed` move, for incidents a person set `fixed`.
+
+| Metric | Labels |
+| --- | --- |
+| `autosre_issue_poller_polls_total` | `provider` |
+| `autosre_issue_poller_closes_total` | `provider` |
+| `autosre_issue_poller_reopens_total` | `provider` |
+| `autosre_issue_poller_ignored_total` | `provider` (closes made by autosre's own App) |
+| `autosre_issue_poller_errors_total` | `stage` (`poll`, `record`, `fix`, `close`) |
+| `autosre_issue_poller_transitions_total` | `to` (`fixed`, `closed`) |
+
 ### Adding a provider
 
 1. Implement `provider.Provider` (`internal/issue/provider`) in a package under `internal/issue/provider/<name>`: `Name`, `Capabilities` (labels; private if every target is private; `MaxBody`, the body cap in characters, 0 for none), `ValidTarget` (check and canonicalise a path), `Create`, `FindByMarker` (find an issue holding `provider.Marker(ref)` created since a time) and `BlockedFor`. Keep rate limiting and pacing inside the provider and return `*provider.Error` with `RetryAfter` for rate limits and `Permanent` for requests that cannot succeed.
 2. Providers get the finished, sanitised markdown. They may convert it to their own format but must not add caller text to it or bypass the scrub.
 3. Add its config and register it in `newProviders` in `cmd/autosre/main.go`; list its targets under its name in `issue_allowed_repos` (and `issue_private_repos`).
-4. Test it against an `httptest` server like `provider/github`; `providertest.Fake` stands in for providers in writer and API tests.
+4. To let the [issue poller](#issue-poller) follow its issues, also implement `provider.StatusReader` (`IssueStatus`: closed or not, when, the provider's reason, and whether autosre's own credentials made the close). Without it the provider's incidents are only ever set `fixed` by a person.
+5. Test it against an `httptest` server like `provider/github`; `providertest.Fake` stands in for providers in writer, poller and API tests.
 
 ## Schema
 
 `migrations/NNNN_*.sql` are embedded and applied at startup under a Postgres advisory lock, so replicas can start together. Every `CREATE` must be `IF NOT EXISTS`-guarded.
+
+Migration `0009` adds `issues.closed_at`, `close_reason` and `polled_at` for the [issue poller](#issue-poller), a check that only a `created` issue has a `closed_at`, and indexes for the poll walk and the close sweep. Existing issues start unpolled and open; the first passes read them. Every statement is guarded, so a re-run is a no-op.
 
 Migration `0007` adds the `held` and `cancelled` issue states and `issues.triage_event_id`, and sets `issues.incident_id` on API issues from their request's `incident_ref`. Those still `pending` for an incident not in `will_fix` become `held` (their lease is dropped; an in-flight create is adopted by marker after release). It only touches issues with no `incident_id` yet, so a re-run is a no-op. Issues linked to an `iss-` ref, which the API no longer accepts, are left as they are.
 
