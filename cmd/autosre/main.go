@@ -29,6 +29,7 @@ import (
 	"github.com/IUCLabs/autosre/internal/issue/provider/github"
 	"github.com/IUCLabs/autosre/internal/oidc"
 	"github.com/IUCLabs/autosre/internal/server"
+	"github.com/IUCLabs/autosre/internal/wiki"
 	"github.com/IUCLabs/autosre/migrations"
 )
 
@@ -38,6 +39,7 @@ const usage = `usage: autosre <command> [flags]
 
 commands:
   serve     run the HTTP server (probes, metrics, alert intake, incident and issue apis) after migrating the database
+  wiki      run the read-only web UI, an autosre API client behind oauth2-proxy
   version   print the version
 `
 
@@ -58,6 +60,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "serve":
 		if err := serve(ctx, args[1:], stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			_, _ = fmt.Fprintln(stderr, "autosre:", err)
+			return 1
+		}
+		return 0
+	case "wiki":
+		if err := wikiCmd(ctx, args[1:], stderr); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return 0
 			}
@@ -341,4 +352,59 @@ func newProviders(cfg config.Config) (*provider.Registry, error) {
 		return nil, err
 	}
 	return provider.NewRegistry(gh)
+}
+
+// wikiCmd serves the wiki; it holds only the delegate token and reaches nothing but the autosre API.
+func wikiCmd(ctx context.Context, args []string, stderr io.Writer) error {
+	fs := flag.NewFlagSet("wiki", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", os.Getenv(config.EnvPrefix+"CONFIG"), "YAML config file (env "+config.EnvPrefix+"CONFIG)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*configPath, os.LookupEnv)
+	if err != nil {
+		return err
+	}
+	if err := cfg.ValidateWiki(); err != nil {
+		return err
+	}
+	log, err := cfg.Logger(os.Stdout)
+	if err != nil {
+		return err
+	}
+	token, err := cfg.WikiAPIToken()
+	if err != nil {
+		return err
+	}
+	srv, err := newWiki(cfg, token, log)
+	if err != nil {
+		return err
+	}
+	log.Info("starting autosre wiki", "version", version, "api", cfg.WikiAPIURL)
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	return srv.Serve(ctx, ln)
+}
+
+// newWiki builds the wiki server; readiness does not depend on the API, so a busy autosre shows the busy page instead of no endpoints.
+func newWiki(cfg config.Config, token string, log *slog.Logger) (*server.Server, error) {
+	client, err := wiki.NewClient(cfg.WikiAPIURL, token, cfg.WikiAPITimeout)
+	if err != nil {
+		return nil, err
+	}
+	srv := server.New(server.Options{
+		Log:             log,
+		Version:         version,
+		ShutdownDelay:   cfg.ShutdownDelay,
+		ShutdownTimeout: cfg.ShutdownTimeout,
+	})
+	h, err := wiki.NewHandler(wiki.Options{Client: client, Metrics: wiki.NewMetrics(srv.Registry()), Log: log})
+	if err != nil {
+		return nil, err
+	}
+	h.Register(srv.Handle)
+	return srv, nil
 }

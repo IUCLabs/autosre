@@ -1,0 +1,419 @@
+package wiki
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/IUCLabs/autosre/internal/auth"
+	"github.com/IUCLabs/autosre/internal/incident"
+	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
+	"github.com/IUCLabs/autosre/internal/issue"
+	issueapi "github.com/IUCLabs/autosre/internal/issue/api"
+)
+
+const (
+	delegateTok = "0123456789abcdef-wiki"
+	userTok     = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2ln"
+	ref         = "inc-00000000000000aa"
+	otherRef    = "inc-00000000000000bb"
+	evil        = `<script>alert("x")</script>`
+)
+
+var t0 = time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+
+// fakeAPI stands in for autosre: it records each call and answers with reply.
+type fakeAPI struct {
+	mu    sync.Mutex
+	calls []*http.Request
+	reply func(w http.ResponseWriter, r *http.Request)
+}
+
+func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.calls = append(f.calls, r.Clone(r.Context()))
+	f.mu.Unlock()
+	f.reply(w, r)
+}
+
+func (f *fakeAPI) last(t *testing.T) *http.Request {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.calls) == 0 {
+		t.Fatal("the api was not called")
+	}
+	return f.calls[len(f.calls)-1]
+}
+
+func (f *fakeAPI) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func jsonReply(status int, v any) func(http.ResponseWriter, *http.Request) {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+}
+
+type fixture struct {
+	api  *fakeAPI
+	wiki http.Handler
+}
+
+func newFixture(t *testing.T, timeout time.Duration, reply func(http.ResponseWriter, *http.Request)) *fixture {
+	t.Helper()
+	f := &fixture{api: &fakeAPI{reply: reply}}
+	srv := httptest.NewServer(f.api)
+	t.Cleanup(srv.Close)
+	c, err := NewClient(srv.URL+"/", delegateTok, timeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(Options{Client: c, Metrics: NewMetrics(prometheus.NewRegistry()), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	h.Register(mux.Handle)
+	f.wiki = mux
+	return f
+}
+
+func (f *fixture) get(t *testing.T, target, token string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodGet, target, nil)
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	w := httptest.NewRecorder()
+	f.wiki.ServeHTTP(w, r)
+	return w
+}
+
+func checkSecurityHeaders(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	for k, v := range SecurityHeaders {
+		if got := w.Header().Get(k); got != v {
+			t.Errorf("%s = %q, want %q", k, got, v)
+		}
+	}
+	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors 'none'") || strings.Contains(csp, "script-src") {
+		t.Errorf("csp = %q", csp)
+	}
+}
+
+func view(r string) incident.View {
+	return incident.View{
+		Ref: r, AlertStatus: "firing", TriageState: "investigating", TriageActor: "sam", TriageActorClass: "human",
+		Labels: map[string]string{"alertname": "PodCrashLooping", "pod": evil}, Annotations: map[string]string{"runbook_url": "javascript:alert(1)"},
+		FirstStartsAt: t0, EpisodeStartsAt: t0, TriageAt: t0, CreatedAt: t0,
+	}
+}
+
+func TestIncidentListRendersAndForwardsIdentity(t *testing.T) {
+	f := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.ListResponse{Incidents: []incident.View{view(ref)}, Next: ref}))
+	w := f.get(t, "/incidents?q=disk+full&state=new&state=will_fix&alert_status=&open=true&open=false&bogus=1&limit=500", userTok)
+	if w.Code != http.StatusOK {
+		t.Fatalf("code %d: %s", w.Code, w.Body)
+	}
+	checkSecurityHeaders(t, w)
+	got := f.api.last(t)
+	if got.URL.Path != incidentapi.ListPath || got.Header.Get("Authorization") != "Bearer "+delegateTok || got.Header.Get(auth.UserTokenHeader) != userTok {
+		t.Fatalf("api call %s auth=%q user=%q", got.URL, got.Header.Get("Authorization"), got.Header.Get(auth.UserTokenHeader))
+	}
+	want := url.Values{"q": {"disk full"}, "state": {"new", "will_fix"}, "open": {"true"}, "limit": {pageSize}}
+	if q := got.URL.Query(); !equalValues(q, want) {
+		t.Fatalf("api query = %v, want %v", q, want)
+	}
+	body := w.Body.String()
+	for _, s := range []string{`href="/incidents/` + ref + `"`, "PodCrashLooping", `value="disk full"`, `value="will_fix" checked`, `<option value="true" selected>`} {
+		if !strings.Contains(body, s) {
+			t.Errorf("page lacks %q", s)
+		}
+	}
+	if !strings.Contains(body, `href="/incidents?before=`+ref+`&amp;open=true&amp;q=disk&#43;full&amp;state=new&amp;state=will_fix"`) {
+		t.Errorf("pager link wrong:\n%s", body)
+	}
+}
+
+func equalValues(a, b url.Values) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if !slices.Equal(v, b[k]) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestIncidentPageRendersEverythingEscaped(t *testing.T) {
+	v := view(ref)
+	v.TriageReason = evil
+	v.TriageVia = "wiki"
+	v.Links = []incident.Link{
+		{Kind: incident.LinkRecurrenceOf, Direction: incident.LinkOutbound, Ref: otherRef, Actor: "autosre", ActorClass: "system", CreatedAt: t0},
+		{Kind: incident.LinkDuplicateOf, Direction: incident.LinkInbound, Ref: "inc-00000000000000cc", Actor: "investigator", ActorClass: "llm", CreatedAt: t0},
+	}
+	closed := t0.Add(time.Hour)
+	f := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.DetailResponse{
+		Incident: v,
+		Events: []incident.TimelineEvent{
+			{To: "new", Actor: "autosre", ActorClass: "system", CreatedAt: t0},
+			{From: "new", To: "investigating", Actor: "sam", ActorClass: "human", Reason: "looking <b>now</b>", CreatedAt: t0.Add(time.Minute)},
+		},
+		Issues: []issue.Summary{
+			{Ref: "iss-00000000000000a1", State: "created", Provider: "github", Repo: "IUCLabs/argocd-apps", Target: "github:IUCLabs/argocd-apps", Number: 42, Title: "bug: " + evil, IncidentRef: ref, ClosedAt: &closed, CloseReason: "completed", CreatedAt: t0, UpdatedAt: t0},
+			{Ref: "iss-00000000000000a2", State: "held", Provider: "github", Target: "github:IUCLabs/vmalerts", Title: "feat: more rules", CreatedAt: t0, UpdatedAt: t0},
+		},
+		IssuesTruncated: true,
+		Suggested:       incidentapi.Suggestion{Target: "github:IUCLabs/argocd-apps", TargetAllowed: true, Summary: "Pods " + evil},
+	}))
+	w := f.get(t, "/incidents/"+ref, userTok)
+	if w.Code != http.StatusOK {
+		t.Fatalf("code %d: %s", w.Code, w.Body)
+	}
+	checkSecurityHeaders(t, w)
+	if p := f.api.last(t).URL.Path; p != incidentapi.ListPath+"/"+ref {
+		t.Fatalf("api path %s", p)
+	}
+	body := w.Body.String()
+	if strings.Contains(body, "<script>") || strings.Contains(body, "<b>now</b>") || strings.Contains(body, `href="javascript:`) {
+		t.Fatalf("unescaped content:\n%s", body)
+	}
+	for _, s := range []string{
+		"&lt;script&gt;alert(&#34;x&#34;)&lt;/script&gt;",
+		"looking &lt;b&gt;now&lt;/b&gt;",
+		`This incident is <strong>recurrence_of</strong> <a href="/incidents/` + otherRef + `">`,
+		`<a href="/incidents/inc-00000000000000cc">inc-00000000000000cc</a> is <strong>duplicate_of</strong> this incident`,
+		`href="https://github.com/IUCLabs/argocd-apps/issues/42"`,
+		`<span class="badge issue-held">held</span>`,
+		`<span class="badge ok">allowed</span>`,
+		`href="/issues?incident=` + ref + `"`,
+		"via wiki",
+		"2026-12-25 10:00:00 UTC (completed)",
+		"javascript:alert(1)",
+	} {
+		if !strings.Contains(body, s) {
+			t.Errorf("page lacks %q", s)
+		}
+	}
+	first, second := strings.Index(body, `<span class="when">2026-12-25 09:00:00 UTC</span>`), strings.Index(body, `<span class="when">2026-12-25 09:01:00 UTC</span>`)
+	if first < 0 || second < first {
+		t.Errorf("timeline not oldest first: %d %d", first, second)
+	}
+}
+
+func TestIssueListForwardsFilters(t *testing.T) {
+	f := newFixture(t, time.Second, jsonReply(http.StatusOK, issueapi.ListResponse{Issues: []issue.Summary{
+		{Ref: "iss-00000000000000a1", State: "failed", LastErrorStage: "attempts", Target: "github:IUCLabs/autosre", Title: evil, IncidentRef: ref, CreatedAt: t0, UpdatedAt: t0},
+	}}))
+	w := f.get(t, "/issues?state=failed&incident="+ref+"&provider=&closed=false&before=", userTok)
+	if w.Code != http.StatusOK {
+		t.Fatalf("code %d: %s", w.Code, w.Body)
+	}
+	got := f.api.last(t)
+	want := url.Values{"state": {"failed"}, "incident": {ref}, "closed": {"false"}, "limit": {pageSize}}
+	if got.URL.Path != issueapi.CreatePath || !equalValues(got.URL.Query(), want) || got.Header.Get(auth.UserTokenHeader) != userTok {
+		t.Fatalf("api call %s", got.URL)
+	}
+	body := w.Body.String()
+	if strings.Contains(body, evil) || !strings.Contains(body, `href="/incidents/`+ref+`"`) || !strings.Contains(body, "(attempts)") || strings.Contains(body, "Older issues") {
+		t.Fatalf("page:\n%s", body)
+	}
+}
+
+func TestMissingUserTokenNeverCallsTheAPI(t *testing.T) {
+	f := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.ListResponse{}))
+	for _, tok := range []string{"", "has space", "bad\x7f", strings.Repeat("a", maxUserToken+1)} {
+		for _, path := range []string{"/incidents", "/incidents/" + ref, "/issues"} {
+			r := httptest.NewRequest(http.MethodGet, path, nil)
+			if tok != "" {
+				r.Header.Set("Authorization", "Bearer "+tok)
+			}
+			w := httptest.NewRecorder()
+			f.wiki.ServeHTTP(w, r)
+			if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "Sign-in required") {
+				t.Fatalf("%s with %q: %d", path, tok, w.Code)
+			}
+			checkSecurityHeaders(t, w)
+		}
+	}
+	r := httptest.NewRequest(http.MethodGet, "/incidents", nil)
+	r.Header.Set("Authorization", "Basic "+userTok)
+	w := httptest.NewRecorder()
+	f.wiki.ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("basic auth: %d", w.Code)
+	}
+	if n := f.api.count(); n != 0 {
+		t.Fatalf("api called %d times without a user token", n)
+	}
+}
+
+func TestAPIErrorsMapToPages(t *testing.T) {
+	cases := []struct {
+		name       string
+		reply      func(http.ResponseWriter, *http.Request)
+		code       int
+		retryAfter string
+		want       string
+	}{
+		{"busy", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "3")
+			jsonReply(http.StatusServiceUnavailable, map[string]string{"error": "read timed out"})(w, nil)
+		}, http.StatusServiceUnavailable, "3", `<meta http-equiv="refresh" content="3">`},
+		{"busy without hint", jsonReply(http.StatusServiceUnavailable, map[string]string{"error": "store failed"}), http.StatusServiceUnavailable, "1", "autosre is busy"},
+		{"busy with long hint", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "86400")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}, http.StatusServiceUnavailable, "60", "Retrying in 60s"},
+		{"delegate refused", jsonReply(http.StatusUnauthorized, map[string]string{"error": "unauthorized"}), http.StatusBadGateway, "", "Wiki misconfigured"},
+		{"forbidden", jsonReply(http.StatusForbidden, map[string]string{"error": "no"}), http.StatusForbidden, "", "Not permitted"},
+		{"not found", jsonReply(http.StatusNotFound, map[string]string{"error": "not found"}), http.StatusNotFound, "", "no such record"},
+		{"bad search", jsonReply(http.StatusBadRequest, map[string]string{"error": "must be 1 to 200 characters " + evil, "field": "q"}), http.StatusBadRequest, "", "q: must be 1 to 200 characters &lt;script&gt;"},
+		{"server error", jsonReply(http.StatusInternalServerError, map[string]string{"error": "boom"}), http.StatusBadGateway, "", "autosre error"},
+		{"bad json", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "{") }, http.StatusBadGateway, "", "autosre unreachable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, time.Second, tc.reply)
+			w := f.get(t, "/incidents/"+ref, userTok)
+			if w.Code != tc.code || w.Header().Get("Retry-After") != tc.retryAfter || !strings.Contains(w.Body.String(), tc.want) {
+				t.Fatalf("code %d retry %q body:\n%s", w.Code, w.Header().Get("Retry-After"), w.Body)
+			}
+			if strings.Contains(w.Body.String(), "<script>") {
+				t.Fatal("error page echoed unescaped api text")
+			}
+			checkSecurityHeaders(t, w)
+		})
+	}
+}
+
+func TestSlowAPIIsBounded(t *testing.T) {
+	release := make(chan struct{})
+	f := newFixture(t, 50*time.Millisecond, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	defer close(release)
+	start := time.Now()
+	w := f.get(t, "/incidents", userTok)
+	if w.Code != http.StatusGatewayTimeout || time.Since(start) > 5*time.Second {
+		t.Fatalf("code %d after %s", w.Code, time.Since(start))
+	}
+}
+
+func TestIssueListUnmountedIsExplained(t *testing.T) {
+	f := newFixture(t, time.Second, func(w http.ResponseWriter, _ *http.Request) { http.NotFound(w, nil) })
+	w := f.get(t, "/issues", userTok)
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "no issue provider") {
+		t.Fatalf("code %d: %s", w.Code, w.Body)
+	}
+}
+
+func TestInvalidRefNeverReachesTheAPI(t *testing.T) {
+	f := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.DetailResponse{}))
+	for _, p := range []string{"/incidents/inc-1", "/incidents/..%2Fissues", "/incidents/INC-00000000000000AA"} {
+		if w := f.get(t, p, userTok); w.Code != http.StatusNotFound {
+			t.Fatalf("%s: %d", p, w.Code)
+		}
+	}
+	if f.api.count() != 0 {
+		t.Fatal("api called for an invalid ref")
+	}
+}
+
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	var leaked sync.Mutex
+	hit := false
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		leaked.Lock()
+		hit = true
+		leaked.Unlock()
+	}))
+	t.Cleanup(elsewhere.Close)
+	f := newFixture(t, time.Second, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+"/steal", http.StatusFound)
+	})
+	if w := f.get(t, "/incidents", userTok); w.Code != http.StatusBadGateway {
+		t.Fatalf("code %d", w.Code)
+	}
+	leaked.Lock()
+	defer leaked.Unlock()
+	if hit {
+		t.Fatal("followed a redirect with the user token")
+	}
+}
+
+func TestStaticRootAndUnknownPaths(t *testing.T) {
+	f := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.ListResponse{}))
+	w := f.get(t, "/static/style.css", "")
+	if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/css") {
+		t.Fatalf("css: %d %q", w.Code, w.Header().Get("Content-Type"))
+	}
+	checkSecurityHeaders(t, w)
+	if w := f.get(t, "/", userTok); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/incidents" {
+		t.Fatalf("root: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	w = f.get(t, "/nope", userTok)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("unknown: %d", w.Code)
+	}
+	checkSecurityHeaders(t, w)
+	r := httptest.NewRequest(http.MethodPost, "/incidents/"+ref, strings.NewReader("state=will_fix"))
+	r.Header.Set("Authorization", "Bearer "+userTok)
+	w = httptest.NewRecorder()
+	f.wiki.ServeHTTP(w, r)
+	if w.Code != http.StatusMethodNotAllowed || f.api.count() != 0 {
+		t.Fatalf("post: %d, api calls %d", w.Code, f.api.count())
+	}
+	if w := f.get(t, "/incidents", userTok); strings.Contains(w.Body.String(), "<script") || strings.Contains(w.Body.String(), "method=\"post\"") {
+		t.Fatal("page carries script or a mutating form")
+	}
+}
+
+func TestNewClientRejectsBadSettings(t *testing.T) {
+	for _, base := range []string{"", "ftp://x", "http://"} {
+		if _, err := NewClient(base, delegateTok, time.Second); err == nil {
+			t.Fatalf("accepted %q", base)
+		}
+	}
+	if _, err := NewClient("http://127.0.0.1:1", "", time.Second); err == nil {
+		t.Fatal("accepted an empty token")
+	}
+}
+
+func TestErrorMessageShapes(t *testing.T) {
+	for body, want := range map[string]string{
+		`{"error":"must be true or false","field":"open"}`: "open: must be true or false",
+		`{"error":"invalid request","fields":[{"field":"before","message":"names no issue"},{"field":"state","message":"bad"}]}`: "before: names no issue; state: bad",
+		`{"error":"store failed"}`: "store failed",
+		`not json`:                 "",
+	} {
+		if got := errorMessage([]byte(body)); got != want {
+			t.Errorf("%s: got %q, want %q", body, got, want)
+		}
+	}
+	if got := errorMessage([]byte(`{"error":"` + strings.Repeat("é", 600) + `","field":"q"}`)); len([]rune(got)) != 500 {
+		t.Errorf("long message not cut to 500 runes: %d", len([]rune(got)))
+	}
+}

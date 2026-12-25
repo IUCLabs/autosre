@@ -1,0 +1,41 @@
+{{define "main"}}
+<h1>Incidents</h1>
+<form class="filters" method="get" action="/incidents" role="search">
+<label>Search <input type="search" name="q" value="{{.Query.Get "q"}}" maxlength="200" placeholder="ref, reason, label or annotation value"></label>
+<label>Label <input type="text" name="label" value="{{.Query.Get "label"}}" maxlength="1100" placeholder="name=value"></label>
+<label>Alert
+<select name="alert_status">
+<option value="">any</option>
+<option value="firing"{{if eq (.Query.Get "alert_status") "firing"}} selected{{end}}>firing</option>
+<option value="resolved"{{if eq (.Query.Get "alert_status") "resolved"}} selected{{end}}>resolved</option>
+</select></label>
+<label>Open
+<select name="open">
+<option value="">any</option>
+<option value="true"{{if eq (.Query.Get "open") "true"}} selected{{end}}>open</option>
+<option value="false"{{if eq (.Query.Get "open") "false"}} selected{{end}}>closed</option>
+</select></label>
+<fieldset><legend>Triage state</legend>
+{{$sel := index .Query "state"}}{{range .States}}<label class="check"><input type="checkbox" name="state" value="{{.}}"{{if has $sel .}} checked{{end}}> {{.}}</label>{{end}}
+</fieldset>
+<button type="submit">Search</button> <a href="/incidents">Clear</a>
+</form>
+{{if .Incidents}}
+<table>
+<thead><tr><th>Incident</th><th>Alert</th><th>Status</th><th>Triage</th><th>First fired</th><th>Refires</th></tr></thead>
+<tbody>
+{{range .Incidents}}<tr>
+<td><a href="/incidents/{{.Ref}}">{{.Ref}}</a></td>
+<td>{{title .Labels}}</td>
+<td><span class="badge alert-{{.AlertStatus}}">{{.AlertStatus}}</span></td>
+<td><span class="badge triage-{{.TriageState}}">{{.TriageState}}</span></td>
+<td>{{ts .FirstStartsAt}}</td>
+<td>{{.ReopenCount}}{{if .WontFixRefires}} (+{{.WontFixRefires}} wont_fix){{end}}</td>
+</tr>{{end}}
+</tbody>
+</table>
+{{if .Next}}<p class="pager"><a href="{{.Next}}">Older incidents</a></p>{{end}}
+{{else}}
+<p class="empty">No incidents match.</p>
+{{end}}
+{{end}}

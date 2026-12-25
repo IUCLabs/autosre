@@ -535,3 +535,72 @@ func TestOIDCInvalid(t *testing.T) {
 		})
 	}
 }
+
+func TestWikiSettings(t *testing.T) {
+	tokFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokFile, []byte("  0123456789abcdef-wiki\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(writeFile(t, "wiki_api_url: http://autosre.autosre.svc:8080\nwiki_api_token_file: /nope\n"), env(map[string]string{
+		"AUTOSRE_WIKI_API_TOKEN_FILE": tokFile,
+		"AUTOSRE_WIKI_API_TIMEOUT":    "20s",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WikiAPIURL != "http://autosre.autosre.svc:8080" || cfg.WikiAPITokenFile != tokFile || cfg.WikiAPITimeout != 20*time.Second {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+	if err := cfg.ValidateWiki(); err != nil {
+		t.Fatal(err)
+	}
+	if tok, err := cfg.WikiAPIToken(); err != nil || tok != "0123456789abcdef-wiki" {
+		t.Fatalf("token = %q, %v", tok, err)
+	}
+	if def := Default(); def.WikiAPITimeout != 10*time.Second || def.ValidateWiki() == nil {
+		t.Fatalf("defaults: %+v", def)
+	}
+}
+
+func TestWikiInvalid(t *testing.T) {
+	for name, tc := range map[string]struct {
+		env  map[string]string
+		want string
+	}{
+		"ftp url":         {env: map[string]string{"AUTOSRE_WIKI_API_URL": "ftp://autosre"}, want: "wiki_api_url"},
+		"url credentials": {env: map[string]string{"AUTOSRE_WIKI_API_URL": "http://u:p@autosre"}, want: "wiki_api_url"},
+		"url query":       {env: map[string]string{"AUTOSRE_WIKI_API_URL": "http://autosre/?x=1"}, want: "wiki_api_url"},
+		"short timeout":   {env: map[string]string{"AUTOSRE_WIKI_API_TIMEOUT": "500ms"}, want: "wiki_api_timeout"},
+		"long timeout":    {env: map[string]string{"AUTOSRE_WIKI_API_TIMEOUT": "2m"}, want: "wiki_api_timeout"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load("", env(tc.env)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want mention of %q", err, tc.want)
+			}
+		})
+	}
+	cfg := Default()
+	cfg.WikiAPIURL = "http://autosre"
+	if err := cfg.ValidateWiki(); err == nil || !strings.Contains(err.Error(), "wiki_api_token_file") {
+		t.Fatalf("missing token file: %v", err)
+	}
+}
+
+func TestWikiTokenNeverInErrors(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Default()
+	for name, body := range map[string]string{"short": "secret-x", "two": "0123456789abcdef-wiki other-secret-token"} {
+		cfg.WikiAPITokenFile = filepath.Join(dir, name)
+		if err := os.WriteFile(cfg.WikiAPITokenFile, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := cfg.WikiAPIToken()
+		if err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("%s: err = %v", name, err)
+		}
+	}
+	cfg.WikiAPITokenFile = filepath.Join(dir, "missing")
+	if _, err := cfg.WikiAPIToken(); err == nil {
+		t.Fatal("read a missing file")
+	}
+}

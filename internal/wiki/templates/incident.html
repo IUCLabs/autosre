@@ -1,0 +1,68 @@
+{{define "main"}}
+{{with .Incident}}
+<h1>{{title .Labels}} <span class="ref">{{.Ref}}</span></h1>
+<dl class="facts">
+<dt>Alert</dt><dd><span class="badge alert-{{.AlertStatus}}">{{.AlertStatus}}</span>{{with .ResolvedAt}} resolved {{tsp .}}{{end}}</dd>
+<dt>Triage</dt><dd><span class="badge triage-{{.TriageState}}">{{.TriageState}}</span> by {{.TriageActor}} ({{.TriageActorClass}}{{with .TriageVia}} via {{.}}{{end}}) at {{ts .TriageAt}}</dd>
+{{with .TriageReason}}<dt>Reason</dt><dd class="text">{{.}}</dd>{{end}}
+<dt>First fired</dt><dd>{{ts .FirstStartsAt}}</dd>
+<dt>Current episode</dt><dd>{{ts .EpisodeStartsAt}}</dd>
+<dt>Refires</dt><dd>{{.ReopenCount}}{{if .WontFixRefires}}, {{.WontFixRefires}} while wont_fix{{end}}</dd>
+<dt>Created</dt><dd>{{ts .CreatedAt}}</dd>
+</dl>
+{{end}}
+
+<section>
+<h2>Suggested issue</h2>
+{{if or .Suggested.Target .Suggested.Summary}}
+<dl class="facts">
+<dt>Target</dt><dd>{{with .Suggested.Target}}{{.}} {{if $.Suggested.TargetAllowed}}<span class="badge ok">allowed</span>{{else}}<span class="badge warn">not allowed</span>{{end}}{{else}}<span class="muted">none</span>{{end}}</dd>
+<dt>Summary</dt><dd class="text">{{with .Suggested.Summary}}{{.}}{{else}}<span class="muted">none</span>{{end}}</dd>
+</dl>
+{{else}}
+<p class="empty">The rule suggests no issue target or summary.</p>
+{{end}}
+</section>
+
+<section>
+<h2>Issues</h2>
+{{if .Issues}}{{template "issuetable" .Issues}}{{else}}<p class="empty">No issues raised or held.</p>{{end}}
+{{if .IssuesTruncated}}<p class="pager"><a href="/issues?incident={{.Incident.Ref}}">All issues for this incident</a></p>{{end}}
+</section>
+
+<section>
+<h2>Links</h2>
+{{if .Incident.Links}}
+<ul class="links">
+{{range .Incident.Links}}<li>
+{{if eq .Direction "inbound"}}<a href="/incidents/{{.Ref}}">{{.Ref}}</a> is <strong>{{.Kind}}</strong> this incident{{else}}This incident is <strong>{{.Kind}}</strong> <a href="/incidents/{{.Ref}}">{{.Ref}}</a>{{end}}
+<span class="muted">· {{.Actor}} ({{.ActorClass}}) {{ts .CreatedAt}}</span>
+</li>{{end}}
+</ul>
+{{if .LinksTruncated}}<p class="muted">Older inbound links are not shown.</p>{{end}}
+{{else}}
+<p class="empty">No linked incidents.</p>
+{{end}}
+</section>
+
+<section>
+<h2>Timeline</h2>
+{{if .EventsTruncated}}<p class="muted">Older events are not shown.</p>{{end}}
+<ol class="timeline">
+{{range .Events}}<li>
+<span class="when">{{ts .CreatedAt}}</span>
+{{with .From}}<span class="badge triage-{{.}}">{{.}}</span> →{{end}} <span class="badge triage-{{.To}}">{{.To}}</span>
+<span class="who">{{.Actor}} ({{.ActorClass}})</span>
+{{with .Reason}}<p class="text">{{.}}</p>{{end}}
+</li>{{end}}
+</ol>
+</section>
+
+<section>
+<h2>Labels</h2>
+{{template "kv" .Incident.Labels}}
+<h2>Annotations</h2>
+{{template "kv" .Incident.Annotations}}
+</section>
+{{end}}
+{{define "kv"}}{{if .}}<table class="kv"><tbody>{{range $k, $v := .}}<tr><th>{{$k}}</th><td class="text">{{$v}}</td></tr>{{end}}</tbody></table>{{else}}<p class="empty">None.</p>{{end}}{{end}}

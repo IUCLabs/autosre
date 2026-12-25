@@ -51,3 +51,7 @@ oidc_groups_claim: ak_groups
 #oidc_approver_group: akP-autosre-approver
 # Extra PEM CA for the issuer's TLS.
 #oidc_ca_file: /etc/autosre/ca.pem
+# `autosre wiki` only: the API it reads and the file holding its delegate token.
+#wiki_api_url: http://autosre.autosre.svc:8080
+#wiki_api_token_file: /var/run/secrets/autosre/wiki-token
+wiki_api_timeout: 10s

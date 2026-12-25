@@ -27,7 +27,7 @@ AUTOSRE_DATABASE_URL=postgres://autosre:...@localhost:5432/autosre?sslmode=disab
 
 On SIGTERM the server fails readiness but keeps serving for `shutdown_delay`, so probes see the 503 and the Service drops the pod before the listener closes; it then drains in-flight requests for up to `shutdown_timeout`. A second SIGTERM or SIGINT exits immediately. Set the pod's `terminationGracePeriodSeconds` above `shutdown_delay` + `shutdown_timeout`.
 
-The image's entrypoint is the `autosre` binary with no default command (it prints usage and exits 2), matching the ko-built release image; the Deployment must pass `args: ["serve"]`.
+The image's entrypoint is the `autosre` binary with no default command (it prints usage and exits 2), matching the ko-built release image; the Deployment must pass `args: ["serve"]` (or `["wiki"]` for the [wiki](#wiki)).
 
 ## Configure
 
@@ -70,6 +70,9 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `oidc_user_group` | `AUTOSRE_OIDC_USER_GROUP` | required with an issuer; group a user must be in to act through a delegate, e.g. `akP-autosre-user` |
 | `oidc_approver_group` | `AUTOSRE_OIDC_APPROVER_GROUP` | unset; group that makes the user an approver, e.g. `akP-autosre-approver`. Unset: no delegated user approves. |
 | `oidc_ca_file` | `AUTOSRE_OIDC_CA_FILE` | unset; PEM CA added to the system pool for the issuer's TLS; must exist at startup |
+| `wiki_api_url` | `AUTOSRE_WIKI_API_URL` | unset; `autosre wiki` only, required there: http(s) base URL of the autosre API, no query, fragment or credentials |
+| `wiki_api_token_file` | `AUTOSRE_WIKI_API_TOKEN_FILE` | unset; `autosre wiki` only, required there: file holding the wiki's `delegate` token (read once at startup, trimmed, at least 16 characters, never logged) |
+| `wiki_api_timeout` | `AUTOSRE_WIKI_API_TIMEOUT` | `10s` (`1s` to `1m`); bound on each call the wiki makes to the API |
 
 Durations need a unit (`30s`); bare numbers and sub-second values are rejected.
 
@@ -420,6 +423,33 @@ Both moves go through the triage path: the alert's fingerprint lock, then the in
 3. Add its config and register it in `newProviders` in `cmd/autosre/main.go`; list its targets under its name in `issue_allowed_repos` (and `issue_private_repos`).
 4. To let the [issue poller](#issue-poller) follow its issues, also implement `provider.StatusReader` (`IssueStatus`: closed or not, when, the provider's reason, and whether autosre's own credentials made the close). Without it the provider's incidents are only ever set `fixed` by a person.
 5. Test it against an `httptest` server like `provider/github`; `providertest.Fake` stands in for providers in writer, poller and API tests.
+
+## Wiki
+
+`autosre wiki --config <file>` serves a read-only web UI from the same image, as its own Deployment. It is stateless and holds no database, Vault or GitHub credentials: every page is one call to the autosre API with the wiki's [delegate](#delegates) token. It uses `listen_addr`, `log_*`, `shutdown_*` and the `wiki_*` keys from [Configure](#configure); the other keys keep their defaults and are not used.
+
+```
+AUTOSRE_WIKI_API_URL=http://autosre.autosre.svc:8080 \
+AUTOSRE_WIKI_API_TOKEN_FILE=/var/run/secrets/autosre/wiki-token \
+  ./bin/autosre wiki
+```
+
+| Route | Shows |
+| --- | --- |
+| `GET /` | redirects to `/incidents` |
+| `GET /incidents` | incident list newest first, with search (`q`), `label` (`name=value`), `alert_status`, `open` and triage `state` filters, 50 a page; empty fields are dropped and the rest passed to `GET /api/v1/incidents` |
+| `GET /incidents/{ref}` | one incident: alert and triage state, reason, suggested issue target and summary, its issues (linked to GitHub when created), links to other incidents, the timeline, labels and annotations |
+| `GET /issues` | issue list with `state`, `incident`, `provider` and `closed` filters; explains when autosre has no provider and so no issue list |
+| `GET /static/style.css` | the embedded stylesheet |
+| `GET /healthz`, `GET /readyz`, `GET /metrics` | as for `serve`; readiness does not call the API, so a busy autosre shows the busy page rather than taking the wiki out of the Service |
+
+- **Identity.** oauth2-proxy in front of the wiki runs with `--pass-authorization-header`, which sends the user's ID token upstream as `Authorization: Bearer <id_token>`. The wiki forwards it as `X-Autosre-User-Token` next to its own `Authorization: Bearer <delegate token>`. A request with no ID token gets `401` and no API call; the wiki never reads as the delegate alone. The wiki does not verify the token itself; autosre does, on writes. Reads by a delegate are not verified by autosre today, so only oauth2-proxy and the NetworkPolicy keep unsigned readers out.
+- **Errors.** API `503` becomes a `503` busy page that passes on `Retry-After` (1 to 60 s, default 1) and refreshes itself; a call past `wiki_api_timeout` is `504`; API `401` (bad delegate token) is a `502` and logged as an error; `403`, `404` and `400` (with the API's message) pass through; anything else is `502`. Redirects from the API are not followed, so the user token never leaves for another host.
+- **Pages.** Server-side `html/template` with templates and CSS embedded; no JavaScript, no external assets, no forms that change anything (non-GET requests get `405`). Every response carries `Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
+
+| Metric | Labels |
+| --- | --- |
+| `autosre_wiki_api_calls_total` | `page` (`incidents`, `incident`, `issues`), `outcome` (`ok`, `busy`, `timeout`, `unauthorized`, `forbidden`, `not_found`, `invalid`, `error`) |
 
 ## Schema
 

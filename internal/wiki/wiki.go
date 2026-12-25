@@ -1,0 +1,380 @@
+// Package wiki is autosre's read-only web UI: server-rendered pages over the
+// autosre API, called as the wiki's delegate on behalf of the signed-in person.
+package wiki
+
+import (
+	"bytes"
+	"context"
+	"embed"
+	"errors"
+	"html/template"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/IUCLabs/autosre/internal/incident"
+	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
+	"github.com/IUCLabs/autosre/internal/issue"
+)
+
+//go:embed templates/*.html
+var templateFS embed.FS
+
+//go:embed static
+var staticFS embed.FS
+
+// SecurityHeaders go on every wiki response: no scripts, no framing, no third-party anything.
+var SecurityHeaders = map[string]string{
+	"Content-Security-Policy": "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+	"X-Content-Type-Options":  "nosniff",
+	"X-Frame-Options":         "DENY",
+	"Referrer-Policy":         "no-referrer",
+	"Cache-Control":           "no-store",
+}
+
+// pageSize is how many rows a list page asks the API for.
+const pageSize = "50"
+
+// maxUserToken bounds the forwarded ID token; Authentik's are a few KiB.
+const maxUserToken = 16 << 10
+
+// maxBusyRetry caps the retry hint the busy page passes on.
+const maxBusyRetry = 60
+
+var (
+	incidentParams = []string{"q", "state", "open", "alert_status", "label", "before"}
+	issueParams    = []string{"state", "incident", "provider", "closed", "before"}
+	repeatable     = []string{"state", "label"}
+)
+
+// Metrics are the wiki's collectors.
+type Metrics struct {
+	calls *prometheus.CounterVec
+}
+
+// NewMetrics registers the wiki collectors on reg.
+func NewMetrics(reg prometheus.Registerer) *Metrics {
+	m := &Metrics{calls: prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "autosre_wiki_api_calls_total",
+		Help: "Calls from the wiki to the autosre API, by page and outcome (ok, busy, timeout, unauthorized, forbidden, not_found, invalid, error).",
+	}, []string{"page", "outcome"})}
+	reg.MustRegister(m.calls)
+	return m
+}
+
+// Options configures a Handler.
+type Options struct {
+	Client  *Client
+	Metrics *Metrics
+	Log     *slog.Logger
+}
+
+// Handler serves the wiki pages.
+type Handler struct {
+	o     Options
+	pages map[string]*template.Template
+}
+
+// NewHandler parses the embedded templates.
+func NewHandler(o Options) (*Handler, error) {
+	if o.Client == nil || o.Metrics == nil {
+		return nil, errors.New("wiki needs a client and metrics")
+	}
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+	h := &Handler{o: o, pages: map[string]*template.Template{}}
+	for _, p := range []string{"incidents", "incident", "issues", "error"} {
+		t, err := template.New("layout.html").Funcs(funcs).ParseFS(templateFS, "templates/layout.html", "templates/"+p+".html")
+		if err != nil {
+			return nil, err
+		}
+		h.pages[p] = t
+	}
+	return h, nil
+}
+
+// Register mounts the pages on anything with a ServeMux-style Handle.
+func (h *Handler) Register(handle func(pattern string, handler http.Handler)) {
+	static, _ := fs.Sub(staticFS, "static")
+	handle("GET /{$}", secure(http.RedirectHandler("/incidents", http.StatusSeeOther)))
+	handle("GET /static/", secure(http.StripPrefix("/static/", http.FileServerFS(static))))
+	handle("GET /incidents", secure(http.HandlerFunc(h.incidents)))
+	handle("GET /incidents/{ref}", secure(http.HandlerFunc(h.incident)))
+	handle("GET /issues", secure(http.HandlerFunc(h.issues)))
+	handle("/", secure(http.HandlerFunc(h.notFound)))
+}
+
+func secure(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for k, v := range SecurityHeaders {
+			w.Header().Set(k, v)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+var funcs = template.FuncMap{
+	"ts": func(t time.Time) string {
+		if t.IsZero() {
+			return ""
+		}
+		return t.UTC().Format("2006-01-02 15:04:05 UTC")
+	},
+	"tsp": func(t *time.Time) string {
+		if t == nil {
+			return ""
+		}
+		return t.UTC().Format("2006-01-02 15:04:05 UTC")
+	},
+	"has": func(s []string, v string) bool { return slices.Contains(s, v) },
+	"title": func(labels map[string]string) string {
+		if n := labels["alertname"]; n != "" {
+			return n
+		}
+		return "(no alertname)"
+	},
+}
+
+// userToken is the person's Authentik ID token, which oauth2-proxy's --pass-authorization-header puts in Authorization.
+func userToken(r *http.Request) string {
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	tok = strings.TrimSpace(tok)
+	if !ok || tok == "" || len(tok) > maxUserToken || strings.ContainsFunc(tok, func(c rune) bool { return c <= ' ' || c > '~' }) {
+		return ""
+	}
+	return tok
+}
+
+// forward keeps the known, non-empty parameters, so an empty form field never reaches the API as a filter.
+func forward(q url.Values, known []string) url.Values {
+	out := url.Values{}
+	for _, k := range known {
+		for _, v := range q[k] {
+			if v = strings.TrimSpace(v); v == "" {
+				continue
+			}
+			out.Add(k, v)
+			if !slices.Contains(repeatable, k) {
+				break
+			}
+		}
+	}
+	return out
+}
+
+// nextURL is built from encoded values only, so it is safe to hand the template as a URL.
+func nextURL(path string, q url.Values, next string) template.URL {
+	if next == "" {
+		return ""
+	}
+	n := url.Values{}
+	for k, vs := range q {
+		if k != "limit" {
+			n[k] = vs
+		}
+	}
+	n.Set("before", next)
+	return template.URL(path + "?" + n.Encode()) //nolint:gosec // every part is url-encoded
+
+}
+
+type listPage struct {
+	Title  string
+	Nav    string
+	Query  url.Values
+	States []string
+	Next   template.URL
+}
+
+type incidentsPage struct {
+	listPage
+	Incidents []incident.View
+}
+
+type issuesPage struct {
+	listPage
+	Issues []issue.Summary
+}
+
+type incidentPage struct {
+	Title string
+	Nav   string
+	incidentapi.DetailResponse
+}
+
+type errorPage struct {
+	Title      string
+	Nav        string
+	Status     int
+	Heading    string
+	Message    string
+	Detail     string
+	RetryAfter int
+}
+
+func (h *Handler) incidents(w http.ResponseWriter, r *http.Request) {
+	tok, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	q := forward(r.URL.Query(), incidentParams)
+	api := cloneWithLimit(q)
+	resp, err := h.o.Client.ListIncidents(r.Context(), tok, api)
+	if err != nil {
+		h.apiFailed(w, r, "incidents", err)
+		return
+	}
+	h.o.Metrics.calls.WithLabelValues("incidents", "ok").Inc()
+	h.render(w, "incidents", http.StatusOK, incidentsPage{
+		listPage:  listPage{Title: "Incidents", Nav: "incidents", Query: q, States: incident.TriageStates, Next: nextURL("/incidents", q, resp.Next)},
+		Incidents: resp.Incidents,
+	})
+}
+
+func (h *Handler) incident(w http.ResponseWriter, r *http.Request) {
+	tok, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	ref := r.PathValue("ref")
+	if !incident.RefRE.MatchString(ref) {
+		h.o.Metrics.calls.WithLabelValues("incident", "not_found").Inc()
+		h.fail(w, http.StatusNotFound, "Not found", "There is no incident with that reference.", "", 0)
+		return
+	}
+	resp, err := h.o.Client.Incident(r.Context(), tok, ref)
+	if err != nil {
+		h.apiFailed(w, r, "incident", err)
+		return
+	}
+	h.o.Metrics.calls.WithLabelValues("incident", "ok").Inc()
+	h.render(w, "incident", http.StatusOK, incidentPage{Title: resp.Incident.Ref, Nav: "incidents", DetailResponse: resp})
+}
+
+func (h *Handler) issues(w http.ResponseWriter, r *http.Request) {
+	tok, ok := h.requireUser(w, r)
+	if !ok {
+		return
+	}
+	q := forward(r.URL.Query(), issueParams)
+	resp, err := h.o.Client.ListIssues(r.Context(), tok, cloneWithLimit(q))
+	var ae *APIError
+	if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+		h.o.Metrics.calls.WithLabelValues("issues", "not_found").Inc()
+		h.fail(w, http.StatusNotFound, "No issue list", "autosre has no issue provider configured, so it serves no issue list.", "", 0)
+		return
+	}
+	if err != nil {
+		h.apiFailed(w, r, "issues", err)
+		return
+	}
+	h.o.Metrics.calls.WithLabelValues("issues", "ok").Inc()
+	h.render(w, "issues", http.StatusOK, issuesPage{
+		listPage: listPage{Title: "Issues", Nav: "issues", Query: q, States: issue.States, Next: nextURL("/issues", q, resp.Next)},
+		Issues:   resp.Issues,
+	})
+}
+
+func (h *Handler) notFound(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		h.fail(w, http.StatusMethodNotAllowed, "Read only", "The wiki only reads; it changes nothing.", "", 0)
+		return
+	}
+	h.fail(w, http.StatusNotFound, "Not found", "There is no page here.", "", 0)
+}
+
+func cloneWithLimit(q url.Values) url.Values {
+	out := url.Values{}
+	for k, vs := range q {
+		out[k] = slices.Clone(vs)
+	}
+	out.Set("limit", pageSize)
+	return out
+}
+
+// requireUser refuses a request with no ID token rather than reading anonymously as the delegate.
+func (h *Handler) requireUser(w http.ResponseWriter, r *http.Request) (string, bool) {
+	tok := userToken(r)
+	if tok == "" {
+		h.o.Log.Info("wiki request without a user token", "path", r.URL.Path)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="autosre-wiki"`)
+		h.fail(w, http.StatusUnauthorized, "Sign-in required",
+			"This request carried no identity token. Open the wiki through its sign-in proxy.", "", 0)
+		return "", false
+	}
+	return tok, true
+}
+
+func (h *Handler) apiFailed(w http.ResponseWriter, r *http.Request, page string, err error) {
+	var ae *APIError
+	switch {
+	case errors.Is(err, ErrTimeout):
+		h.o.Metrics.calls.WithLabelValues(page, "timeout").Inc()
+		h.o.Log.Warn("autosre api timed out", "page", page)
+		h.fail(w, http.StatusGatewayTimeout, "autosre is slow", "autosre did not answer in time. Try again in a moment.", "", 0)
+	case errors.As(err, &ae):
+		h.apiError(w, page, ae)
+	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
+		h.o.Metrics.calls.WithLabelValues(page, "error").Inc()
+		h.o.Log.Debug("wiki request cancelled", "page", page)
+	default:
+		h.o.Metrics.calls.WithLabelValues(page, "error").Inc()
+		h.o.Log.Warn("autosre api unreachable", "page", page)
+		h.o.Log.Debug("autosre api error", "page", page, "err", err)
+		h.fail(w, http.StatusBadGateway, "autosre unreachable", "The wiki could not read from autosre.", "", 0)
+	}
+}
+
+func (h *Handler) apiError(w http.ResponseWriter, page string, ae *APIError) {
+	switch ae.Status {
+	case http.StatusServiceUnavailable:
+		h.o.Metrics.calls.WithLabelValues(page, "busy").Inc()
+		h.o.Log.Info("autosre api busy", "page", page, "retry_after", ae.RetryAfter)
+		retry := min(max(ae.RetryAfter, 1), maxBusyRetry)
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		h.fail(w, http.StatusServiceUnavailable, "autosre is busy", "autosre is busy right now; this page retries by itself.", "", retry)
+	case http.StatusUnauthorized:
+		h.o.Metrics.calls.WithLabelValues(page, "unauthorized").Inc()
+		h.o.Log.Error("autosre api refused the wiki's delegate token", "page", page)
+		h.fail(w, http.StatusBadGateway, "Wiki misconfigured", "autosre refused the wiki's credentials.", "", 0)
+	case http.StatusForbidden:
+		h.o.Metrics.calls.WithLabelValues(page, "forbidden").Inc()
+		h.fail(w, http.StatusForbidden, "Not permitted", "autosre refused this request for your account.", ae.Message, 0)
+	case http.StatusNotFound:
+		h.o.Metrics.calls.WithLabelValues(page, "not_found").Inc()
+		h.fail(w, http.StatusNotFound, "Not found", "autosre has no such record.", "", 0)
+	case http.StatusBadRequest:
+		h.o.Metrics.calls.WithLabelValues(page, "invalid").Inc()
+		h.fail(w, http.StatusBadRequest, "Invalid search", "autosre did not accept these filters.", ae.Message, 0)
+	default:
+		h.o.Metrics.calls.WithLabelValues(page, "error").Inc()
+		h.o.Log.Warn("autosre api error", "page", page, "status", ae.Status)
+		h.fail(w, http.StatusBadGateway, "autosre error", "autosre could not answer this request.", "", 0)
+	}
+}
+
+func (h *Handler) fail(w http.ResponseWriter, status int, heading, msg, detail string, retry int) {
+	h.render(w, "error", status, errorPage{Title: heading, Status: status, Heading: heading, Message: msg, Detail: detail, RetryAfter: retry})
+}
+
+// render executes into a buffer first, so a template error never leaves half a page behind a 200.
+func (h *Handler) render(w http.ResponseWriter, page string, status int, data any) {
+	var buf bytes.Buffer
+	if err := h.pages[page].Execute(&buf, data); err != nil {
+		h.o.Log.Error("wiki template failed", "page", page, "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(buf.Bytes())
+}
