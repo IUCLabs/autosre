@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/pgfake"
 )
 
@@ -17,7 +18,7 @@ const testRef = "inc-00000000000000aa"
 
 func viewRow(state, triage string, reason any) []any {
 	return []any{int64(7), testRef, state, map[string]string{"alertname": "X"}, map[string]string{}, t0, t0, nil, 0, 2,
-		triage, reason, "autosre", "system", t0, t0}
+		triage, reason, "autosre", "system", nil, nil, t0, t0}
 }
 
 type triageDB struct {
@@ -97,10 +98,10 @@ func TestTriageStoreRecordsTransitionAndEvent(t *testing.T) {
 	if v.AlertStatus != "firing" || v.WontFixRefires != 2 {
 		t.Fatalf("alert fields = %s %d", v.AlertStatus, v.WontFixRefires)
 	}
-	if !reflect.DeepEqual(d.updates, [][]any{{int64(7), TriageWontFix, "known flake", "ben", "human"}}) {
+	if !reflect.DeepEqual(d.updates, [][]any{{int64(7), TriageWontFix, "known flake", "ben", "human", nil, nil}}) {
 		t.Fatalf("update args = %v", d.updates)
 	}
-	if !reflect.DeepEqual(d.events, [][]any{{int64(7), TriageInvestigating, TriageWontFix, "ben", "human", "known flake", now}}) {
+	if !reflect.DeepEqual(d.events, [][]any{{int64(7), TriageInvestigating, TriageWontFix, "ben", "human", "known flake", now, nil, nil}}) {
 		t.Fatalf("event args = %v", d.events)
 	}
 	if !reflect.DeepEqual(d.healed, [][]any{{int64(7), "autosre", "system"}}) {
@@ -114,6 +115,26 @@ func TestTriageStoreRecordsTransitionAndEvent(t *testing.T) {
 	}
 	if !reflect.DeepEqual(d.locks, [][]any{{lockClass, lockKey("fp-x")}}) {
 		t.Fatalf("lock args = %v, want the processor's fingerprint lock", d.locks)
+	}
+}
+
+// A person acting through a delegate is stored with the delegate and their OIDC sub on the incident and the event.
+func TestTriageStoreRecordsDelegation(t *testing.T) {
+	d := &triageDB{row: viewRow(StateOpen, TriageInvestigating, nil)}
+	s, _ := newTriageStore(d)
+	alice := auth.Actor{Name: "alice", Class: auth.ClassHuman, Approver: true, Via: "wiki", Subject: "sub-alice"}
+	v, changed, err := s.Triage(context.Background(), Transition{Ref: testRef, To: TriageWillFix, Actor: alice})
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	if v.TriageActor != "alice" || v.TriageVia != "wiki" || v.TriageSubject != "sub-alice" {
+		t.Fatalf("view = %+v", v)
+	}
+	if !reflect.DeepEqual(d.updates, [][]any{{int64(7), TriageWillFix, nil, "alice", "human", "wiki", "sub-alice"}}) {
+		t.Fatalf("update args = %v", d.updates)
+	}
+	if !reflect.DeepEqual(d.events, [][]any{{int64(7), TriageInvestigating, TriageWillFix, "alice", "human", nil, now, "wiki", "sub-alice"}}) {
+		t.Fatalf("event args = %v", d.events)
 	}
 }
 

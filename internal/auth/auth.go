@@ -47,6 +47,8 @@ type Actor struct {
 	Approver bool
 	// Via names the delegate a human acted through; empty for direct callers.
 	Via string
+	// Subject is the OIDC sub of a human acting through a delegate.
+	Subject string
 }
 
 // System is autosre acting on its own, as in the incident processor.
@@ -78,8 +80,8 @@ func (a Actor) Validate() error {
 	if _, err := ParseClass(string(a.Class)); err != nil {
 		return err
 	}
-	if a.Via != "" {
-		return fmt.Errorf("actor %s: a configured actor has no via", a.Name)
+	if a.Via != "" || a.Subject != "" {
+		return fmt.Errorf("actor %s: a configured actor has no via or subject", a.Name)
 	}
 	if a.Approver && a.Class != ClassHuman {
 		return fmt.Errorf("actor %s: only a human may be an approver", a.Name)
@@ -94,8 +96,9 @@ type entry struct {
 
 // Tokens authenticates bearer tokens against a fixed set of actors.
 type Tokens struct {
-	entries []entry
-	users   UserVerifier
+	entries  []entry
+	users    UserVerifier
+	reserved []string
 }
 
 // NewTokens builds the set from token to actor; every token must be long enough and every actor valid.
@@ -142,16 +145,19 @@ func (t *Tokens) Lookup(token string) (Actor, bool) {
 	return found, ok == 1
 }
 
-// SetUserVerifier lets delegates write on behalf of a verified user; call it before serving.
-func (t *Tokens) SetUserVerifier(v UserVerifier) { t.users = v }
-
-// HasDelegate reports whether any token belongs to a delegate.
-func (t *Tokens) HasDelegate() bool {
-	if t == nil {
-		return false
-	}
+// SetUserVerifier lets delegates write on behalf of a verified user; call it before serving. A user whose name matches
+// a token's actor, autosre or any reserved name is refused, so a delegated write cannot be audited as a static actor.
+func (t *Tokens) SetUserVerifier(v UserVerifier, reserved ...string) {
+	t.users = v
+	t.reserved = append([]string{System.Name}, reserved...)
 	for _, e := range t.entries {
-		if e.actor.Class == ClassDelegate {
+		t.reserved = append(t.reserved, e.actor.Name)
+	}
+}
+
+func (t *Tokens) isReserved(name string) bool {
+	for _, r := range t.reserved {
+		if strings.EqualFold(r, name) {
 			return true
 		}
 	}
@@ -188,6 +194,10 @@ func (t *Tokens) ForWrite(r *http.Request) (Actor, error) {
 		return Actor{}, fmt.Errorf("%w: %w", ErrUnauthorized, err)
 	case u.Class != ClassHuman:
 		return Actor{}, fmt.Errorf("%w: user token did not yield a human", ErrForbidden)
+	case u.Subject == "":
+		return Actor{}, fmt.Errorf("%w: user token has no subject", ErrUnauthorized)
+	case t.isReserved(u.Name):
+		return Actor{}, fmt.Errorf("%w: user name %q is a configured actor's", ErrForbidden, u.Name)
 	}
 	u.Via = a.Name
 	return u, nil

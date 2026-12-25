@@ -31,6 +31,7 @@ const (
 	// discoveryRetry stops a down issuer from being asked on every request.
 	discoveryRetry = 10 * time.Second
 	maxNameLen     = 128
+	maxSubjectLen  = 255
 )
 
 // Config describes the issuer and how its claims map to an actor.
@@ -52,6 +53,8 @@ type Config struct {
 type Verifier struct {
 	cfg    Config
 	client *http.Client
+	// gate lets one caller discover at a time while the others can still give up on their own context.
+	gate chan struct{}
 
 	mu       sync.Mutex
 	verifier *gooidc.IDTokenVerifier
@@ -79,7 +82,7 @@ func New(cfg Config) (*Verifier, error) {
 			return nil, err
 		}
 	}
-	return &Verifier{cfg: cfg, client: client}, nil
+	return &Verifier{cfg: cfg, client: client, gate: make(chan struct{}, 1)}, nil
 }
 
 func httpClient(caFile string) (*http.Client, error) {
@@ -101,8 +104,7 @@ func httpClient(caFile string) (*http.Client, error) {
 	return &http.Client{Transport: tr, Timeout: DefaultTimeout}, nil
 }
 
-// idVerifier discovers the issuer once; the key set it holds refetches the JWKS when it meets an unknown key ID.
-func (v *Verifier) idVerifier(ctx context.Context) (*gooidc.IDTokenVerifier, error) {
+func (v *Verifier) cached() (*gooidc.IDTokenVerifier, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.verifier != nil {
@@ -111,17 +113,58 @@ func (v *Verifier) idVerifier(ctx context.Context) (*gooidc.IDTokenVerifier, err
 	if !v.failedAt.IsZero() && v.cfg.Now().Sub(v.failedAt) < discoveryRetry {
 		return nil, fmt.Errorf("%w: discovery failed recently", auth.ErrUnavailable)
 	}
-	p, err := gooidc.NewProvider(gooidc.ClientContext(context.WithoutCancel(ctx), v.client), v.cfg.IssuerURL)
-	if err != nil {
-		v.failedAt = v.cfg.Now()
-		return nil, fmt.Errorf("%w: %w", auth.ErrUnavailable, err)
+	return nil, nil
+}
+
+// idVerifier discovers the issuer once, outside the state lock and with the caller's context.
+func (v *Verifier) idVerifier(ctx context.Context) (*gooidc.IDTokenVerifier, error) {
+	if iv, err := v.cached(); iv != nil || err != nil {
+		return iv, err
 	}
+	select {
+	case v.gate <- struct{}{}:
+		defer func() { <-v.gate }()
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w: %w", auth.ErrUnavailable, ctx.Err())
+	}
+	if iv, err := v.cached(); iv != nil || err != nil {
+		return iv, err
+	}
+	iv, err := v.discover(ctx)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	switch {
+	case err == nil:
+		v.verifier = iv
+		return iv, nil
+	case ctx.Err() == nil:
+		v.failedAt = v.cfg.Now()
+	}
+	return nil, fmt.Errorf("%w: %w", auth.ErrUnavailable, err)
+}
+
+func (v *Verifier) discover(ctx context.Context) (*gooidc.IDTokenVerifier, error) {
+	p, err := gooidc.NewProvider(gooidc.ClientContext(ctx, v.client), v.cfg.IssuerURL)
+	if err != nil {
+		return nil, err
+	}
+	var meta struct {
+		JWKSURL string   `json:"jwks_uri"`
+		Algs    []string `json:"id_token_signing_alg_values_supported"`
+	}
+	if err := p.Claims(&meta); err != nil {
+		return nil, err
+	}
+	if meta.JWKSURL == "" {
+		return nil, errors.New("discovery document has no jwks_uri")
+	}
+	keys := newKeySet(meta.JWKSURL, v.client, v.cfg.Now)
 	leeway := v.cfg.Leeway
-	v.verifier = p.Verifier(&gooidc.Config{
-		ClientID: v.cfg.Audience,
-		Now:      func() time.Time { return v.cfg.Now().Add(-leeway) },
-	})
-	return v.verifier, nil
+	return gooidc.NewVerifier(v.cfg.IssuerURL, keys, &gooidc.Config{
+		ClientID:             v.cfg.Audience,
+		SupportedSigningAlgs: signingAlgs(meta.Algs),
+		Now:                  func() time.Time { return v.cfg.Now().Add(-leeway) },
+	}), nil
 }
 
 // Verify checks the token's signature, issuer, audience and lifetime, then maps its claims to a human.
@@ -130,13 +173,23 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (auth.Actor, error) {
 	if err != nil {
 		return auth.Actor{}, err
 	}
-	tok, err := iv.Verify(ctx, raw)
+	fail := &fetchFailure{}
+	tok, err := iv.Verify(context.WithValue(ctx, fetchFailureKey{}, fail), raw)
 	if err != nil {
+		if fail.err != nil {
+			return auth.Actor{}, fmt.Errorf("%w: %w", auth.ErrUnavailable, fail.err)
+		}
 		return auth.Actor{}, err
 	}
 	var claims map[string]json.RawMessage
 	if err := tok.Claims(&claims); err != nil {
 		return auth.Actor{}, err
+	}
+	if err := v.checkNotBefore(claims["nbf"]); err != nil {
+		return auth.Actor{}, err
+	}
+	if !printable(tok.Subject, maxSubjectLen) {
+		return auth.Actor{}, errors.New("token has no usable sub")
 	}
 	groups, err := stringList(claims[v.cfg.GroupsClaim])
 	if err != nil {
@@ -146,14 +199,29 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (auth.Actor, error) {
 		return auth.Actor{}, fmt.Errorf("%w: not in group %s", auth.ErrForbidden, v.cfg.UserGroup)
 	}
 	name := claimString(claims["preferred_username"])
-	if name == "" {
+	if name == "" && claimBool(claims["email_verified"]) {
 		name = claimString(claims["email"])
 	}
 	if !validName(name) {
-		return auth.Actor{}, errors.New("token has no usable preferred_username or email")
+		return auth.Actor{}, errors.New("token has no usable preferred_username or verified email")
 	}
 	approver := v.cfg.ApproverGroup != "" && slices.Contains(groups, v.cfg.ApproverGroup)
-	return auth.Actor{Name: name, Class: auth.ClassHuman, Approver: approver}, nil
+	return auth.Actor{Name: name, Class: auth.ClassHuman, Approver: approver, Subject: tok.Subject}, nil
+}
+
+// checkNotBefore holds nbf to the configured leeway; go-oidc alone allows five minutes.
+func (v *Verifier) checkNotBefore(raw json.RawMessage) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var nbf float64
+	if err := json.Unmarshal(raw, &nbf); err != nil {
+		return errors.New("claim nbf is not a number")
+	}
+	if at := time.Unix(int64(nbf), 0); at.After(v.cfg.Now().Add(v.cfg.Leeway)) {
+		return fmt.Errorf("token not valid before %s", at.UTC().Format(time.RFC3339))
+	}
+	return nil
 }
 
 func stringList(raw json.RawMessage) ([]string, error) {
@@ -175,9 +243,18 @@ func claimString(raw json.RawMessage) string {
 	return strings.TrimSpace(s)
 }
 
+func claimBool(raw json.RawMessage) bool {
+	var b bool
+	return json.Unmarshal(raw, &b) == nil && b
+}
+
 // validName keeps audit values printable and off the system actor's name.
 func validName(s string) bool {
-	if s == "" || s == auth.System.Name || utf8.RuneCountInString(s) > maxNameLen {
+	return !strings.EqualFold(s, auth.System.Name) && printable(s, maxNameLen)
+}
+
+func printable(s string, maxLen int) bool {
+	if s == "" || utf8.RuneCountInString(s) > maxLen {
 		return false
 	}
 	for _, r := range s {

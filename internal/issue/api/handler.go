@@ -141,8 +141,7 @@ func (h *Handler) writer(w http.ResponseWriter, r *http.Request) bool {
 		h.o.Log.Info("issue request refused: user token", "err", err)
 		h.reject(w, http.StatusForbidden, OutcomeForbidden, "a verified user token in "+auth.UserTokenHeader+" from a permitted user is required", nil)
 	case errors.Is(err, auth.ErrUnavailable):
-		h.o.Log.Warn("issue request refused: identity provider unavailable")
-		h.o.Log.Debug("identity provider error", "err", err)
+		h.o.Log.Warn("issue request refused: identity provider unavailable", "err", err)
 		h.reject(w, http.StatusServiceUnavailable, OutcomeError, "identity provider unavailable", nil)
 	default:
 		h.o.Metrics.requests.WithLabelValues(OutcomeUnauthorized).Inc()

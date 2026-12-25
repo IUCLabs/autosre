@@ -165,8 +165,7 @@ func (h *Handler) writer(w http.ResponseWriter, r *http.Request) (auth.Actor, bo
 		h.o.Log.Info("triage refused: user token", "err", err)
 		h.reject(w, http.StatusForbidden, OutcomeForbidden, "a verified user token in "+auth.UserTokenHeader+" from a permitted user is required", "")
 	case errors.Is(err, auth.ErrUnavailable):
-		h.o.Log.Warn("triage refused: identity provider unavailable")
-		h.o.Log.Debug("identity provider error", "err", err)
+		h.o.Log.Warn("triage refused: identity provider unavailable", "err", err)
 		h.reject(w, http.StatusServiceUnavailable, OutcomeError, "identity provider unavailable", "")
 	default:
 		h.o.Log.Debug("triage unauthorized", "err", err)

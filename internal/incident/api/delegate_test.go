@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -38,7 +39,9 @@ func TestDelegateWriteNeedsVerifiedUser(t *testing.T) {
 		"no user token":     {"", http.StatusForbidden},
 		"forged user token": {forged, http.StatusUnauthorized},
 		"outside user grp":  {is.Token(t, "eve", oidctest.ApproverGroup), http.StatusForbidden},
-		"non-approver":      {is.Token(t, "sam", oidctest.UserGroup), http.StatusForbidden},
+		"non-approver":      {is.Token(t, "carl", oidctest.UserGroup), http.StatusForbidden},
+		"named as static":   {is.Token(t, "ben", oidctest.UserGroup, oidctest.ApproverGroup), http.StatusForbidden},
+		"named as llm":      {is.Token(t, "investigator", oidctest.UserGroup, oidctest.ApproverGroup), http.StatusForbidden},
 	} {
 		if r, _ := f.triageAs(t, wikiTok, c.user, TriageRequest{State: incident.TriageWillFix}); r.code != c.code {
 			t.Errorf("%s: %d %s, want %d", name, r.code, r.body, c.code)
@@ -48,15 +51,48 @@ func TestDelegateWriteNeedsVerifiedUser(t *testing.T) {
 		t.Fatalf("refused calls recorded %v", f.store.events)
 	}
 	r, tr := f.triageAs(t, wikiTok, is.Token(t, "alice", oidctest.UserGroup, oidctest.ApproverGroup), TriageRequest{State: incident.TriageWillFix})
-	if r.code != http.StatusOK || !tr.Changed || tr.Incident.TriageActor != "alice" || tr.Incident.TriageActorClass != "human" {
+	if r.code != http.StatusOK || !tr.Changed || tr.Incident.TriageActor != "alice" || tr.Incident.TriageActorClass != "human" ||
+		tr.Incident.TriageVia != "wiki" || tr.Incident.TriageSubject != "sub-alice" {
 		t.Fatalf("approver via wiki: %d %s", r.code, r.body)
 	}
 	if want := (event{incident.TriageInvestigating, incident.TriageWillFix, "alice", "human", ""}); len(f.store.events) != 1 || f.store.events[0] != want {
 		t.Fatalf("events = %v", f.store.events)
 	}
-	if testutil.ToFloat64(f.metrics.requests.WithLabelValues(OutcomeForbidden)) != 3 ||
+	if testutil.ToFloat64(f.metrics.requests.WithLabelValues(OutcomeForbidden)) != 5 ||
 		testutil.ToFloat64(f.metrics.requests.WithLabelValues(OutcomeUnauthorized)) != 1 {
 		t.Fatal("refusals not counted")
+	}
+}
+
+func TestDelegateWriteIssuerDown(t *testing.T) {
+	f, is := delegateFixture(t, incident.TriageInvestigating)
+	is.FailJWKS(true)
+	r, _ := f.triageAs(t, wikiTok, is.Token(t, "alice", oidctest.UserGroup, oidctest.ApproverGroup), TriageRequest{State: incident.TriageWillFix})
+	if r.code != http.StatusServiceUnavailable {
+		t.Fatalf("jwks down: %d %s, want 503", r.code, r.body)
+	}
+	if len(f.store.events) != 0 || testutil.ToFloat64(f.metrics.requests.WithLabelValues(OutcomeError)) != 1 {
+		t.Fatalf("events %v, error outcome not counted once", f.store.events)
+	}
+
+	down, _ := delegateFixture(t, incident.TriageInvestigating)
+	gone := oidctest.New(t)
+	tok := gone.Token(t, "alice", oidctest.UserGroup, oidctest.ApproverGroup)
+	if r, _ := down.triageAs(t, wikiTok, tok, TriageRequest{State: incident.TriageWillFix}); r.code != http.StatusUnauthorized {
+		t.Fatalf("token from another issuer: %d %s, want 401", r.code, r.body)
+	}
+}
+
+func TestDelegateWriteDiscoveryDown(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	v, err := oidc.New(oidc.Config{IssuerURL: srv.URL + oidctest.Path, Audience: oidctest.Audience, UserGroup: oidctest.UserGroup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newFixtureWith(t, incident.TriageInvestigating, v)
+	if r, _ := f.triageAs(t, wikiTok, "x.y.z", TriageRequest{State: incident.TriageWillFix}); r.code != http.StatusServiceUnavailable {
+		t.Fatalf("discovery down: %d %s, want 503", r.code, r.body)
 	}
 }
 

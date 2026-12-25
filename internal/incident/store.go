@@ -51,7 +51,8 @@ WHERE i.id = $1 AND NOT EXISTS (SELECT 1 FROM incident_events e WHERE e.incident
 // closeDuplicateSQL closes a duplicate incident and records the event in one statement.
 const closeDuplicateSQL = `WITH closed AS (
     UPDATE incidents
-    SET triage_state = 'closed', triage_reason = $2, triage_actor = $3, triage_actor_class = $4, triage_at = now(), updated_at = now()
+    SET triage_state = 'closed', triage_reason = $2, triage_actor = $3, triage_actor_class = $4, triage_via = NULL, triage_subject = NULL,
+        triage_at = now(), updated_at = now()
     WHERE id = $1 AND triage_state = 'duplicate'
     RETURNING id, triage_at
 )

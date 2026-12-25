@@ -88,6 +88,7 @@ func (m *memStore) Triage(_ context.Context, t incident.Transition) (incident.Vi
 	}
 	m.events = append(m.events, event{v.TriageState, t.To, t.Actor.Name, string(t.Actor.Class), t.Reason})
 	v.TriageState, v.TriageReason, v.TriageActor, v.TriageActorClass, v.TriageAt = t.To, t.Reason, t.Actor.Name, string(t.Actor.Class), clock
+	v.TriageVia, v.TriageSubject = t.Actor.Via, t.Actor.Subject
 	out := *v
 	switch t.To {
 	case incident.TriageWillFix:

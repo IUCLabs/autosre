@@ -112,8 +112,9 @@ oidc_approver_group: akP-autosre-approver
 ```
 
 - A delegate token alone may read (`GET` endpoints) and acts as itself; the user token is not consulted.
-- A write (`POST` triage or issue) from a delegate without a user token is refused `403`. autosre verifies the user token itself: signature against the issuer's JWKS (discovered on first use, cached, refetched when a token names an unknown key; a failed discovery is retried after 10s), `iss` equal to `oidc_issuer_url`, `aud` containing `oidc_audience`, and `exp`/`nbf` with 30s leeway. A bad token is `401`; a user outside `oidc_user_group` is `403`; an unreachable issuer is `503`.
-- The verified user becomes the actor: class `human`, name from `preferred_username` (else `email`), `approver` only when the groups claim holds `oidc_approver_group`. Triage events record that name and class `human`; logs add `via=<delegate>`. Nothing else in the request names the actor.
+- A write (`POST` triage or issue) from a delegate without a user token is refused `403`. autosre verifies the user token itself: an asymmetric signature (RS, PS, ES or EdDSA; `none` and HMAC are refused whatever the issuer advertises) against the issuer's JWKS, `iss` equal to `oidc_issuer_url`, `aud` containing `oidc_audience`, a non-empty `sub`, and `exp` and `nbf` each with 30s leeway. Discovery happens on first use and a failed one is retried after 10s; the JWKS is cached and refetched when a token names a key it does not hold, at most once every 10s, so a key rotated in less than 10s after the last fetch is accepted once that window passes. A bad token is `401`; a user outside `oidc_user_group` is `403`; an issuer whose discovery or JWKS cannot be fetched is `503`.
+- The verified user becomes the actor: class `human`, name from `preferred_username` (else `email`, only when `email_verified` is `true`), `approver` only when the groups claim holds `oidc_approver_group`. A user whose name matches, ignoring case, any `api_actors` name, `api` or `autosre` is refused `403`, so a delegated write cannot be recorded as a static actor's. Nothing else in the request names the actor.
+- Triage by a delegated user records that name and class `human`, plus the delegate in `via` and the token's `sub` in `subject`, on both the `incident_events` row and the incident (`triage_via`, `triage_subject`, shown in the API when set); logs add `via=<delegate>`. Direct callers leave both empty.
 - Any other token's `X-Autosre-User-Token` header is ignored: static `human` and `llm` actors keep their configured identity.
 
 The database comes from the environment only, via [golib `pg.DSNFromEnv`](https://github.com/IUCLabs/golib#pg) with prefix `AUTOSRE_`: `AUTOSRE_DATABASE_URL`, else `AUTOSRE_DBHOST`, `AUTOSRE_DBPORT`, `AUTOSRE_DBUSER`, `AUTOSRE_DBPASS`, `AUTOSRE_DBNAME`, `AUTOSRE_DBSSL`, falling back to the libpq `PG*` variables.
@@ -200,7 +201,7 @@ Only the newest incident for an alert can be reopened from `closed`; reopening a
 | `409` | the move is not allowed from the current state, `expected_state` did not match, or reopening would give the alert a second open incident or the incident is not the alert's newest |
 | `503` | the store failed, or a delegate's user token could not be checked because the issuer is unreachable |
 
-Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_actor_class` and `triage_at` on the incident and inserts an `incident_events` row with the old and new state, actor, class, reason and time, in one transaction, together with releasing or cancelling the incident's held issues (see [will_fix gate](#will_fix-gate)). The move takes the alert's fingerprint lock before the incident's row lock, the same order as the incident processor, so a triage call and a processing pass on the same alert run one after the other.
+Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_actor_class`, `triage_via`, `triage_subject` and `triage_at` on the incident and inserts an `incident_events` row with the old and new state, actor, class, reason, time and, for a [delegated](#delegates) user, `via` and `subject`, in one transaction, together with releasing or cancelling the incident's held issues (see [will_fix gate](#will_fix-gate)). The move takes the alert's fingerprint lock before the incident's row lock, the same order as the incident processor, so a triage call and a processing pass on the same alert run one after the other.
 
 `GET /api/v1/incidents` lists incidents newest first. Query parameters, all optional; unknown or repeated ones are refused:
 
@@ -324,6 +325,8 @@ Migration `0005` converted the `issues` table from one row per incident to this 
 ## Schema
 
 `migrations/NNNN_*.sql` are embedded and applied at startup under a Postgres advisory lock, so replicas can start together. Every `CREATE` must be `IF NOT EXISTS`-guarded.
+
+Migration `0012` adds nullable `via` and `subject` to `incident_events` and `triage_via` and `triage_subject` to `incidents`, each pair set together or not at all; existing rows keep both empty.
 
 Migration `0007` adds the `held` and `cancelled` issue states and `issues.triage_event_id`, and sets `issues.incident_id` on API issues from their request's `incident_ref`. Those still `pending` for an incident not in `will_fix` become `held` (their lease is dropped; an in-flight create is adopted by marker after release). It only touches issues with no `incident_id` yet, so a re-run is a no-op. Issues linked to an `iss-` ref, which the API no longer accepts, are left as they are.
 

@@ -58,15 +58,16 @@ func TestFromRequest(t *testing.T) {
 
 func TestNewTokensValidates(t *testing.T) {
 	for name, m := range map[string]map[string]Actor{
-		"short token":       {"short": {Name: "ben", Class: ClassHuman}},
-		"bad name":          {benTok: {Name: "Ben!", Class: ClassHuman}},
-		"reserved name":     {benTok: {Name: "autosre", Class: ClassHuman}},
-		"system class":      {benTok: {Name: "ben", Class: ClassSystem}},
-		"unknown class":     {benTok: {Name: "ben", Class: "robot"}},
-		"llm approver":      {llmTok: {Name: "investigator", Class: ClassLLM, Approver: true}},
-		"delegate approver": {wikiTok: {Name: "wiki", Class: ClassDelegate, Approver: true}},
-		"configured via":    {benTok: {Name: "ben", Class: ClassHuman, Via: "wiki"}},
-		"one actor, two ok": {benTok: {Name: "ben", Class: ClassHuman}, llmTok: {Name: "ben", Class: ClassHuman}},
+		"short token":        {"short": {Name: "ben", Class: ClassHuman}},
+		"bad name":           {benTok: {Name: "Ben!", Class: ClassHuman}},
+		"reserved name":      {benTok: {Name: "autosre", Class: ClassHuman}},
+		"system class":       {benTok: {Name: "ben", Class: ClassSystem}},
+		"unknown class":      {benTok: {Name: "ben", Class: "robot"}},
+		"llm approver":       {llmTok: {Name: "investigator", Class: ClassLLM, Approver: true}},
+		"delegate approver":  {wikiTok: {Name: "wiki", Class: ClassDelegate, Approver: true}},
+		"configured via":     {benTok: {Name: "ben", Class: ClassHuman, Via: "wiki"}},
+		"configured subject": {benTok: {Name: "ben", Class: ClassHuman, Subject: "s"}},
+		"one actor, two ok":  {benTok: {Name: "ben", Class: ClassHuman}, llmTok: {Name: "ben", Class: ClassHuman}},
 	} {
 		if _, err := NewTokens(m); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -103,14 +104,21 @@ func delegateTokens(t *testing.T, users UserVerifier) *Tokens {
 		t.Fatal(err)
 	}
 	if users != nil {
-		tok.SetUserVerifier(users)
+		tok.SetUserVerifier(users, "api", "offline-human")
 	}
 	return tok
 }
 
 func TestForWrite(t *testing.T) {
 	users := fakeUsers{
-		"alice-jwt":    {a: Actor{Name: "alice", Class: ClassHuman, Approver: true}},
+		"alice-jwt":    {a: Actor{Name: "alice", Class: ClassHuman, Approver: true, Subject: "sub-alice"}},
+		"ben-jwt":      {a: Actor{Name: "Ben", Class: ClassHuman, Approver: true, Subject: "sub-ben"}},
+		"llm-name-jwt": {a: Actor{Name: "investigator", Class: ClassHuman, Subject: "sub-i"}},
+		"api-jwt":      {a: Actor{Name: "api", Class: ClassHuman, Subject: "sub-api"}},
+		"reserved-jwt": {a: Actor{Name: "offline-human", Class: ClassHuman, Subject: "sub-o"}},
+		"system-jwt":   {a: Actor{Name: "autosre", Class: ClassHuman, Subject: "sub-s"}},
+		"delegate-jwt": {a: Actor{Name: "wiki", Class: ClassHuman, Subject: "sub-w"}},
+		"nosub-jwt":    {a: Actor{Name: "carol", Class: ClassHuman}},
 		"outsider-jwt": {err: fmt.Errorf("%w: not in group", ErrForbidden)},
 		"down-jwt":     {err: fmt.Errorf("%w: discovery", ErrUnavailable)},
 		"llm-jwt":      {a: Actor{Name: "x", Class: ClassLLM}},
@@ -121,7 +129,14 @@ func TestForWrite(t *testing.T) {
 		want         Actor
 		err          error
 	}{
-		"delegate with user":      {wikiTok, "alice-jwt", Actor{Name: "alice", Class: ClassHuman, Approver: true, Via: "wiki"}, nil},
+		"delegate with user":      {wikiTok, "alice-jwt", Actor{Name: "alice", Class: ClassHuman, Approver: true, Via: "wiki", Subject: "sub-alice"}, nil},
+		"user named as human":     {wikiTok, "ben-jwt", Actor{}, ErrForbidden},
+		"user named as llm":       {wikiTok, "llm-name-jwt", Actor{}, ErrForbidden},
+		"user named api":          {wikiTok, "api-jwt", Actor{}, ErrForbidden},
+		"user named reserved":     {wikiTok, "reserved-jwt", Actor{}, ErrForbidden},
+		"user named autosre":      {wikiTok, "system-jwt", Actor{}, ErrForbidden},
+		"user named as delegate":  {wikiTok, "delegate-jwt", Actor{}, ErrForbidden},
+		"user without subject":    {wikiTok, "nosub-jwt", Actor{}, ErrUnauthorized},
 		"delegate alone":          {wikiTok, "", Actor{}, ErrForbidden},
 		"delegate forged user":    {wikiTok, "forged-jwt", Actor{}, ErrUnauthorized},
 		"delegate outsider":       {wikiTok, "outsider-jwt", Actor{}, ErrForbidden},
@@ -153,9 +168,6 @@ func TestDelegateReadsAsItself(t *testing.T) {
 	r.Header.Set(UserTokenHeader, "alice-jwt")
 	if a, ok := tok.FromRequest(r); !ok || a != (Actor{Name: "wiki", Class: ClassDelegate}) {
 		t.Fatalf("got %+v %v", a, ok)
-	}
-	if !tok.HasDelegate() || tokens(t).HasDelegate() {
-		t.Fatal("HasDelegate wrong")
 	}
 }
 

@@ -31,6 +31,7 @@ type Issuer struct {
 	kid       string
 	jwksHits  atomic.Int64
 	discovery atomic.Int64
+	jwksDown  atomic.Bool
 }
 
 // NewKey returns a fresh RSA key, e.g. to forge tokens with.
@@ -63,6 +64,10 @@ func New(t testing.TB) *Issuer {
 	})
 	mux.HandleFunc("GET "+Path+"jwks/", func(w http.ResponseWriter, _ *http.Request) {
 		is.jwksHits.Add(1)
+		if is.jwksDown.Load() {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
 		is.mu.Lock()
 		defer is.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &is.key.PublicKey, KeyID: is.kid, Algorithm: "RS256", Use: "sig"}}})
@@ -105,6 +110,13 @@ func (is *Issuer) KeyID() string {
 	return is.kid
 }
 
+// PublicKey is the issuer's current public key, e.g. to try it as an HMAC secret.
+func (is *Issuer) PublicKey() *rsa.PublicKey {
+	is.mu.Lock()
+	defer is.mu.Unlock()
+	return &is.key.PublicKey
+}
+
 // Rotate replaces the signing key and its key ID.
 func (is *Issuer) Rotate(t testing.TB, kid string) {
 	k := NewKey(t)
@@ -112,6 +124,9 @@ func (is *Issuer) Rotate(t testing.TB, kid string) {
 	defer is.mu.Unlock()
 	is.key, is.kid = k, kid
 }
+
+// FailJWKS makes the key set endpoint answer 500 while down is true; discovery still works.
+func (is *Issuer) FailJWKS(down bool) { is.jwksDown.Store(down) }
 
 // JWKSHits and DiscoveryHits count requests served.
 func (is *Issuer) JWKSHits() int64      { return is.jwksHits.Load() }

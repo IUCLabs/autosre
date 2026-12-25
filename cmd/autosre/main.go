@@ -207,7 +207,11 @@ func newTokens(cfg config.Config) (*auth.Tokens, error) {
 	if err != nil {
 		return nil, err
 	}
-	tokens.SetUserVerifier(v)
+	reserved := []string{config.LegacyAPIActor}
+	for _, a := range cfg.APIActors {
+		reserved = append(reserved, a.Name)
+	}
+	tokens.SetUserVerifier(v, reserved...)
 	return tokens, nil
 }
 
