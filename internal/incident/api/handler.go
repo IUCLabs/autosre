@@ -146,31 +146,38 @@ type TriageResponse struct {
 	IssuesCancelled int64         `json:"issues_cancelled,omitempty"`
 }
 
+// actor authenticates a read; a delegate reads only as the verified person in its user token.
 func (h *Handler) actor(w http.ResponseWriter, r *http.Request) (auth.Actor, bool) {
-	a, ok := h.o.Tokens.FromRequest(r)
-	if !ok {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="autosre"`)
-		writeJSON(w, http.StatusUnauthorized, errorBody{Error: "unauthorized"})
-	}
-	return a, ok
+	return h.authenticate(w, r, h.o.Tokens.ForRead, "read", false)
 }
 
 // writer authenticates a triage call; a delegate needs a verified user token and acts as that person.
 func (h *Handler) writer(w http.ResponseWriter, r *http.Request) (auth.Actor, bool) {
-	a, err := h.o.Tokens.ForWrite(r)
+	return h.authenticate(w, r, h.o.Tokens.ForWrite, "triage", true)
+}
+
+// authenticate maps auth errors to 401, 403 and 503; only triage calls count in the requests metric.
+func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request, check func(*http.Request) (auth.Actor, error), op string, count bool) (auth.Actor, bool) {
+	a, err := check(r)
+	refuse := func(code int, outcome, msg string) {
+		if count {
+			h.o.Metrics.requests.WithLabelValues(outcome).Inc()
+		}
+		writeJSON(w, code, errorBody{Error: msg})
+	}
 	switch {
 	case err == nil:
 		return a, true
 	case errors.Is(err, auth.ErrForbidden):
-		h.o.Log.Info("triage refused: user token", "err", err)
-		h.reject(w, http.StatusForbidden, OutcomeForbidden, "a verified user token in "+auth.UserTokenHeader+" from a permitted user is required", "")
+		h.o.Log.Info(op+" refused: user token", "err", err)
+		refuse(http.StatusForbidden, OutcomeForbidden, "a verified user token in "+auth.UserTokenHeader+" from a permitted user is required")
 	case errors.Is(err, auth.ErrUnavailable):
-		h.o.Log.Warn("triage refused: identity provider unavailable", "err", err)
-		h.reject(w, http.StatusServiceUnavailable, OutcomeError, "identity provider unavailable", "")
+		h.o.Log.Warn(op+" refused: identity provider unavailable", "err", err)
+		refuse(http.StatusServiceUnavailable, OutcomeError, "identity provider unavailable")
 	default:
-		h.o.Log.Debug("triage unauthorized", "err", err)
+		h.o.Log.Debug(op+" unauthorized", "err", err)
 		w.Header().Set("WWW-Authenticate", `Bearer realm="autosre"`)
-		h.reject(w, http.StatusUnauthorized, OutcomeUnauthorized, "unauthorized", "")
+		refuse(http.StatusUnauthorized, OutcomeUnauthorized, "unauthorized")
 	}
 	return auth.Actor{}, false
 }
