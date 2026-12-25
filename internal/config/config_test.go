@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -457,6 +458,79 @@ func TestAPIActorsInvalid(t *testing.T) {
 			}
 			if err != nil && strings.Contains(err.Error(), "0123456789abcdef") {
 				t.Fatalf("error quotes a token: %v", err)
+			}
+		})
+	}
+}
+
+const issuer = "https://identity.unkin.net/application/o/autosre/"
+
+func TestOIDCSettings(t *testing.T) {
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := writeFile(t, "api_actors: [{name: wiki, class: delegate}]\noidc_issuer_url: "+issuer+"\noidc_audience: autosre\noidc_user_group: akP-autosre-user\noidc_approver_group: akP-autosre-approver\n")
+	cfg, err := Load(p, env(map[string]string{"AUTOSRE_API_TOKEN_WIKI": "0123456789abcdef-wiki", "AUTOSRE_OIDC_CA_FILE": ca}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.OIDCEnabled() || cfg.OIDCGroupsClaim != "ak_groups" || cfg.OIDCApproverGroup != "akP-autosre-approver" || cfg.OIDCCAFile != ca {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+	if got := cfg.APITokens()["0123456789abcdef-wiki"]; got != (auth.Actor{Name: "wiki", Class: auth.ClassDelegate}) {
+		t.Fatalf("delegate actor = %+v", got)
+	}
+	cfg, err = Load("", env(map[string]string{
+		"AUTOSRE_API_ACTORS":        "wiki:delegate",
+		"AUTOSRE_API_TOKEN_WIKI":    "0123456789abcdef-wiki",
+		"AUTOSRE_OIDC_ISSUER_URL":   issuer,
+		"AUTOSRE_OIDC_AUDIENCE":     "autosre",
+		"AUTOSRE_OIDC_USER_GROUP":   "users",
+		"AUTOSRE_OIDC_GROUPS_CLAIM": "groups",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OIDCIssuerURL != issuer || cfg.OIDCGroupsClaim != "groups" || cfg.OIDCUserGroup != "users" || cfg.OIDCApproverGroup != "" {
+		t.Fatalf("env cfg = %+v", cfg)
+	}
+}
+
+func TestOIDCInvalid(t *testing.T) {
+	full := map[string]string{"AUTOSRE_OIDC_ISSUER_URL": issuer, "AUTOSRE_OIDC_AUDIENCE": "autosre", "AUTOSRE_OIDC_USER_GROUP": "users"}
+	with := func(kv ...string) map[string]string {
+		m := maps.Clone(full)
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return m
+	}
+	cases := map[string]struct {
+		file string
+		env  map[string]string
+		want string
+	}{
+		"delegate without oidc": {file: "api_actors: [{name: wiki, class: delegate}]\n", env: map[string]string{"AUTOSRE_API_TOKEN_WIKI": "0123456789abcdef-wiki"}, want: "delegate"},
+		"delegate approver":     {file: "api_actors: [{name: wiki, class: delegate, approver: true}]\n", env: with("AUTOSRE_API_TOKEN_WIKI", "0123456789abcdef-wiki"), want: "approver"},
+		"audience alone":        {env: map[string]string{"AUTOSRE_OIDC_AUDIENCE": "autosre"}, want: "oidc_issuer_url"},
+		"ca file alone":         {file: "oidc_ca_file: /etc/ca.pem\n", want: "oidc_issuer_url"},
+		"http issuer":           {env: with("AUTOSRE_OIDC_ISSUER_URL", "http://identity.unkin.net/application/o/autosre/"), want: "https"},
+		"issuer with query":     {env: with("AUTOSRE_OIDC_ISSUER_URL", issuer+"?x=1"), want: "oidc_issuer_url"},
+		"no audience":           {file: "oidc_issuer_url: " + issuer + "\noidc_user_group: users\n", want: "oidc_audience"},
+		"no user group":         {file: "oidc_issuer_url: " + issuer + "\noidc_audience: autosre\n", want: "oidc_user_group"},
+		"empty groups claim":    {file: "oidc_groups_claim: \"\"\n", env: full, want: "oidc_groups_claim"},
+		"missing ca file":       {env: with("AUTOSRE_OIDC_CA_FILE", "/nonexistent/ca.pem"), want: "oidc_ca_file"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := ""
+			if tc.file != "" {
+				p = writeFile(t, tc.file)
+			}
+			_, err := Load(p, env(tc.env))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want mention of %q", err, tc.want)
 			}
 		})
 	}

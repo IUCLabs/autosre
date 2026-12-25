@@ -45,7 +45,7 @@ func TestMarkFixedChecksIssuesUnderLocks(t *testing.T) {
 	if !reflect.DeepEqual(d.readyArgs, []any{int64(7)}) {
 		t.Fatalf("ready args = %v", d.readyArgs)
 	}
-	if !reflect.DeepEqual(d.events, [][]any{{int64(7), TriageWillFix, TriageFixed, "autosre", "system", FixedReason, now}}) {
+	if !reflect.DeepEqual(d.events, [][]any{{int64(7), TriageWillFix, TriageFixed, "autosre", "system", FixedReason, now, nil, nil}}) {
 		t.Fatalf("event args = %v", d.events)
 	}
 	if len(d.settled) != 0 {
@@ -63,7 +63,7 @@ func TestCloseFixedChecksAlertUnderLocks(t *testing.T) {
 	if d.readySQL != closeReadySQL || !reflect.DeepEqual(d.readyArgs, []any{int64(7), float64(5400)}) {
 		t.Fatalf("ready = %q %v", d.readySQL, d.readyArgs)
 	}
-	if !reflect.DeepEqual(d.events, [][]any{{int64(7), TriageFixed, TriageClosed, "autosre", "system", ClosedReason, now}}) {
+	if !reflect.DeepEqual(d.events, [][]any{{int64(7), TriageFixed, TriageClosed, "autosre", "system", ClosedReason, now, nil, nil}}) {
 		t.Fatalf("event args = %v", d.events)
 	}
 }
