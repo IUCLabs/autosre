@@ -13,6 +13,9 @@ type Metrics struct {
 	failed    *prometheus.CounterVec
 	errors    *prometheus.CounterVec
 	pending   prometheus.Gauge
+
+	breakerState *prometheus.GaugeVec
+	breakerTrips *prometheus.CounterVec
 }
 
 // NewMetrics registers the issue collectors on reg.
@@ -39,7 +42,15 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Issue rows still waiting to be written, read from the database after each pass.",
 		}),
 	}
-	reg.MustRegister(m.created, m.recovered, m.failed, m.errors, m.pending)
+	m.breakerState = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "autosre_issues_breaker_state",
+		Help: "Issue provider circuit on this replica, by provider: 0 closed, 1 open (no calls until the cooldown ends), 2 half-open (one probe).",
+	}, []string{"provider"})
+	m.breakerTrips = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "autosre_issues_breaker_trips_total",
+		Help: "Times an issue provider circuit opened, by provider.",
+	}, []string{"provider"})
+	reg.MustRegister(m.created, m.recovered, m.failed, m.errors, m.pending, m.breakerState, m.breakerTrips)
 	for _, s := range []string{provider.StageClaim, provider.StageToken, provider.StageSearch, provider.StageCreate, provider.StageRecord, provider.StageProvider} {
 		m.errors.WithLabelValues(s)
 	}

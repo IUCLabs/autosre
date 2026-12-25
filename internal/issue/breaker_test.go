@@ -1,0 +1,146 @@
+package issue
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/IUCLabs/autosre/internal/issue/provider"
+	"github.com/IUCLabs/autosre/internal/issue/provider/providertest"
+)
+
+func failWhile(down *atomic.Bool) func(int) *providertest.Result {
+	return func(int) *providertest.Result {
+		if down.Load() {
+			return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 502}}
+		}
+		return nil
+	}
+}
+
+// Consecutive failures open the circuit: the provider's rows wait out the cooldown, one probe is tried, and a
+// failed probe reopens it while a good one lets the backlog through. Other providers carry on throughout.
+func TestWriterCircuitOpensProbesAndCloses(t *testing.T) {
+	h := newHarness()
+	var down atomic.Bool
+	down.Store(true)
+	h.gh.OnCreate(failWhile(&down))
+	h.gh.OnSearch(failWhile(&down))
+	w, m := h.writer(t, func(o *Options) { o.BreakerFailures = 5; o.BreakerCooldown = 5 * time.Minute })
+	for range 8 {
+		h.store.add(ghTarget, "t")
+	}
+	h.store.add(wikiTarget, "w")
+	state := func() float64 { return testutil.ToFloat64(m.breakerState.WithLabelValues("github")) }
+	trips := func() float64 { return testutil.ToFloat64(m.breakerTrips.WithLabelValues("github")) }
+
+	w.RunOnce(context.Background())
+	if h.gh.Creates() != 5 || h.wiki.Total() != 1 {
+		t.Fatalf("creates %d wiki %d; want 5 calls before the circuit opens and wiki unaffected", h.gh.Creates(), h.wiki.Total())
+	}
+	if state() != circuitOpen || trips() != 1 {
+		t.Fatalf("state %v trips %v", state(), trips())
+	}
+
+	h.clock.Advance(time.Minute)
+	w.RunOnce(context.Background())
+	if h.gh.Creates() != 5 || h.gh.Searches() != 0 || !slices.Contains(h.store.excluded[len(h.store.excluded)-1], "github") {
+		t.Fatal("open circuit still called the provider")
+	}
+
+	h.clock.Advance(5 * time.Minute)
+	w.RunOnce(context.Background())
+	if calls := h.gh.Creates() + h.gh.Searches(); calls != 6 {
+		t.Fatalf("half-open made %d calls in all, want one probe", calls)
+	}
+	if state() != circuitOpen || trips() != 2 {
+		t.Fatalf("failed probe: state %v trips %v", state(), trips())
+	}
+
+	down.Store(false)
+	h.clock.Advance(5 * time.Minute)
+	w.RunOnce(context.Background())
+	if state() != circuitClosed || len(h.gh.All(ghTarget.Path)) != 8 {
+		t.Fatalf("after recovery: state %v issues %d", state(), len(h.gh.All(ghTarget.Path)))
+	}
+}
+
+// A permanent refusal means the provider answered, so it never opens the circuit.
+func TestWriterCircuitIgnoresPermanentErrors(t *testing.T) {
+	h := newHarness()
+	h.gh.OnCreate(func(int) *providertest.Result {
+		return &providertest.Result{Err: &provider.Error{Stage: provider.StageCreate, Status: 422, Permanent: true}}
+	})
+	w, m := h.writer(t, func(o *Options) { o.BreakerFailures = 2 })
+	for range 6 {
+		h.store.add(ghTarget, "t")
+	}
+	w.RunOnce(context.Background())
+	if h.gh.Creates() != 6 || testutil.ToFloat64(m.breakerTrips.WithLabelValues("github")) != 0 {
+		t.Fatalf("creates %d trips %v", h.gh.Creates(), testutil.ToFloat64(m.breakerTrips.WithLabelValues("github")))
+	}
+}
+
+func TestBreakersCountConsecutiveFailures(t *testing.T) {
+	m := NewMetrics(prometheus.NewRegistry())
+	bs := newBreakers(3, time.Minute, []string{"github"}, m)
+	t0 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	bs.failure("github", t0)
+	bs.failure("github", t0)
+	if bs.success("github") {
+		t.Fatal("success on a closed circuit reported a change")
+	}
+	bs.failure("github", t0)
+	if bs.failure("github", t0) || !bs.allow("github", t0) {
+		t.Fatal("a success did not reset the streak")
+	}
+	if !bs.failure("github", t0) || bs.allow("github", t0.Add(59*time.Second)) {
+		t.Fatal("third failure in a row did not open the circuit")
+	}
+	if !bs.allow("github", t0.Add(time.Minute)) || testutil.ToFloat64(m.breakerState.WithLabelValues("github")) != circuitHalfOpen {
+		t.Fatal("cooldown did not half-open the circuit")
+	}
+	if !bs.success("github") || testutil.ToFloat64(m.breakerState.WithLabelValues("github")) != circuitClosed {
+		t.Fatal("good probe did not close the circuit")
+	}
+}
+
+func TestCircuitFailureClassifies(t *testing.T) {
+	live := context.Background()
+	stopped, cancel := context.WithCancel(live)
+	cancel()
+	cases := []struct {
+		ctx  context.Context
+		err  error
+		want bool
+	}{
+		{live, &provider.Error{Stage: provider.StageCreate, Status: 502}, true},
+		{live, &provider.Error{Stage: provider.StageToken, Status: 401}, true},
+		{live, context.DeadlineExceeded, true},
+		{live, &provider.Error{Stage: provider.StageCreate, Status: 429, RetryAfter: time.Minute}, false},
+		{live, &provider.Error{Stage: provider.StageCreate, Status: 422, Permanent: true}, false},
+		{stopped, errors.New("context canceled"), false},
+	}
+	for i, c := range cases {
+		if got := circuitFailure(c.ctx, c.err); got != c.want {
+			t.Errorf("case %d: circuitFailure = %v, want %v", i, got, c.want)
+		}
+	}
+}
+
+func TestNewWriterBreakerDefaults(t *testing.T) {
+	h := newHarness()
+	w, m := h.writer(t, nil)
+	if w.circuits.threshold != DefaultBreakerFailures || w.circuits.cooldown != DefaultBreakerCooldown {
+		t.Fatalf("defaults = %d %s", w.circuits.threshold, w.circuits.cooldown)
+	}
+	if testutil.CollectAndCount(m.breakerState) != 2 {
+		t.Fatal("circuit state not exported for every provider")
+	}
+}

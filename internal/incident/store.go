@@ -15,9 +15,10 @@ import (
 )
 
 // claimSQL skips rows another replica holds, so two processors split the backlog instead of queueing on it.
+// A row a storm holds is skipped until its deferred_until.
 const claimSQL = `SELECT id, fingerprint, status, starts_at, ends_at, labels, annotations
 FROM inbox
-WHERE processed_at IS NULL
+WHERE processed_at IS NULL AND (deferred_until IS NULL OR deferred_until <= $2)
 ORDER BY id
 LIMIT $1
 FOR UPDATE SKIP LOCKED`
@@ -87,14 +88,19 @@ type stateTx interface {
 	healCreated(ctx context.Context, id int64) error
 	closeDuplicate(ctx context.Context, id int64, reason string) error
 	markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error
+	admit(ctx context.Context, rule string, now time.Time) (admission, error)
+	deferEvent(ctx context.Context, inboxID int64, a admission) error
 }
 
+// pgState is one fingerprint's savepoint; a nil storm admits every new incident.
 type pgState struct {
-	tx pgx.Tx
+	tx    pgx.Tx
+	storm *StormLimits
+	tally *stormTally
 }
 
-func claim(ctx context.Context, tx pgx.Tx, limit int) ([]Event, error) {
-	rows, err := tx.Query(ctx, claimSQL, limit)
+func claim(ctx context.Context, tx pgx.Tx, limit int, now time.Time) ([]Event, error) {
+	rows, err := tx.Query(ctx, claimSQL, limit, now.UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +242,7 @@ func processGroup(ctx context.Context, st stateTx, events []Event, now time.Time
 	}
 	counts := map[Outcome]int{}
 	closedResolved := 0
-	for _, ev := range events {
+	for i, ev := range events {
 		if cur != nil && cur.SupersededBy(ev) {
 			if err := CheckTransition(cur.TriageState, TriageClosed, auth.System, DuplicateRefireReason); err != nil {
 				return nil, 0, err
@@ -256,6 +262,21 @@ func processGroup(ctx context.Context, st stateTx, events []Event, now time.Time
 			closedResolved++
 		}
 		next, out := Apply(cur, ev, now)
+		if next != cur && next.ID == 0 {
+			adm, err := st.admit(ctx, next.Labels[ruleLabel], now)
+			if err != nil {
+				return nil, 0, err
+			}
+			if adm.held {
+				// Later events of this fingerprint wait with it, so it is replayed in alert-time order.
+				for _, rest := range events[i:] {
+					if err := st.deferEvent(ctx, rest.InboxID, adm); err != nil {
+						return nil, 0, err
+					}
+				}
+				return counts, closedResolved, nil
+			}
+		}
 		if next != cur {
 			if next.ID == 0 {
 				id, err := st.insert(ctx, next)

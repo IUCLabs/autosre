@@ -46,6 +46,9 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `poll_receiver` | `AUTOSRE_POLL_RECEIVER` | empty (all receivers); regexp passed as the v2 API `receiver` filter |
 | `incident_cooldown` | - | unused; still accepted (any duration) so configs from earlier releases load |
 | `incident_interval` | `AUTOSRE_INCIDENT_INTERVAL` | `10s` (at least `1s`) |
+| `storm_window` | `AUTOSRE_STORM_WINDOW` | `10m` (`1m` to `24h`); see [Storm limits](#storm-limits) |
+| `storm_rule_limit` | `AUTOSRE_STORM_RULE_LIMIT` | `5` (1 to `storm_global_limit`); new incidents per `alertname` in any `storm_window` |
+| `storm_global_limit` | `AUTOSRE_STORM_GLOBAL_LIMIT` | `20` (1 to 10000); new incidents overall in any `storm_window` |
 | `github_app_id` | `AUTOSRE_GITHUB_APP_ID` | empty (GitHub provider off; with no provider the writer and API are off); the App's numeric ID or client ID |
 | `github_installation_id` | `AUTOSRE_GITHUB_INSTALLATION_ID` | unset; required with `github_app_id` |
 | `github_private_key_file` | `AUTOSRE_GITHUB_PRIVATE_KEY_FILE` | unset; path to the App's PEM key |
@@ -58,6 +61,8 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `issue_label` | `AUTOSRE_ISSUE_LABEL` | `sre-incident` (1 to 50 characters, no newline or surrounding space); added to every issue on providers with labels |
 | `issue_interval` | `AUTOSRE_ISSUE_INTERVAL` | `30s` (at least `1s`) |
 | `issue_max_attempts` | `AUTOSRE_ISSUE_MAX_ATTEMPTS` | `20` (1 to 1000); tries per issue row before the writer fails it with stage `attempts`. Rate-limit waits and an unconfigured provider do not count. |
+| `issue_breaker_failures` | `AUTOSRE_ISSUE_BREAKER_FAILURES` | `5` (1 to 100); provider failures in a row that open its circuit |
+| `issue_breaker_cooldown` | `AUTOSRE_ISSUE_BREAKER_COOLDOWN` | `5m` (`1s` to `1h`); how long an open circuit sends nothing before one probe |
 | `api_actors` | `AUTOSRE_API_ACTORS` (`name:class[:approver],...`) | empty; API callers, see [API actors](#api-actors) |
 | - | `AUTOSRE_API_TOKEN_<NAME>` | each `api_actors` entry's token (name upper-cased, `-` as `_`); env only, required, at least 16 characters, unique |
 | - | `AUTOSRE_API_TOKEN` | unset; legacy token held by the `llm` actor `api`; env only, surrounding whitespace trimmed, at least 16 characters; separate from the webhook token |
@@ -139,6 +144,25 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 | `autosre_incidents_resolved_total` | - (includes `closed` incidents still firing that the next episode resolved; per replica and reset on restart, so use the gauges for current counts) |
 | `autosre_incidents_processing_errors_total` | `stage` (`batch`: nothing committed; `fingerprint`: one fingerprint's rows left pending) |
 | `autosre_incidents_inbox_rows_processed_total` | `outcome` (`ignored`, `attached`, `opened`, `reopened`, `resolved`, `opened_resolved`, `reopened_resolved`, `refired_wont_fix`, `refired_wont_fix_resolved`) |
+
+### Storm limits
+
+A burst of alerts must not become a burst of incidents. Before the processor creates an incident (a first firing, a resolve with no incident, or a new episode after `closed`) it counts the incidents created in the last `storm_window`, overall and for the alert's `alertname`. At `storm_global_limit` or `storm_rule_limit` the limit trips:
+
+- A row in `storms` records the storm (`scope` `global` or `rule`, the rule for a per-rule storm, `hold_until`). New incidents in that scope are held until `hold_until`, one window after the trip: the inbox row, and every later row of its fingerprint in the batch, stays unprocessed with `deferred_until` and `storm_id` set, and the processor skips it until the hold ends. Nothing is dropped; an event that only attaches to an existing incident is never held unless an earlier event of its fingerprint in the batch was. A held alert that resolves meanwhile still gets its (resolved) incident once the hold ends.
+- **One storm notice.** The storm opened while no other storm is active is the notice: `storms.notice` is true, a single `warn` log line `incident storm: new incidents are held` (scope, hold end, limits; never the rule name, which is a label value and only logged at `debug`) and `autosre_storm_notices_total`. A limit tripping again within a window after the hold ends extends the same storm (`trips` goes up) instead of opening another, and a second scope tripping during a storm adds its row without a notice. A storm ends (`ended_at`) once it has been calm for a full window after its hold.
+- After a hold, held rows come back in arrival order and are admitted up to the limits again, so fifty alerts at once give at most `storm_global_limit` incidents per window and one notice.
+- Admission runs under a transaction-scoped advisory lock taken with `pg_try_advisory_xact_lock`, so replicas count each other's committed incidents exactly. A replica that finds the lock taken never waits (it holds fingerprint locks, so waiting could deadlock): it leaves that fingerprint for the next pass and counts it in `autosre_storm_lock_busy_total`. Logs and counters for a storm are written only after its transaction commits.
+- Window counts compare incidents' `created_at` with the database clock that set it, so a batch's own new incidents always count; holds (`hold_until`, `deferred_until`) run on the processor's clock.
+
+| Metric | Labels |
+| --- | --- |
+| `autosre_storm_notices_total` | - (one per storm) |
+| `autosre_storm_trips_total` | `scope` (limits tripped, opening or extending a storm) |
+| `autosre_storm_deferred_rows_total` | - (inbox rows held; a row held twice counts twice) |
+| `autosre_storm_lock_busy_total` | - (fingerprints left for the next pass while another replica held the storm lock) |
+| `autosre_storms_holding` | `scope` (gauge: storms whose hold is in force, read from the database after each pass) |
+| `autosre_storm_held_rows` | - (gauge: inbox rows waiting for a hold to end, read from the database after each pass) |
 
 ## Triage API
 
@@ -276,7 +300,8 @@ With at least one provider configured (today: `github_app_id`), every replica ru
 - **Crash recovery.** Every attempt after the first asks the provider for an issue created since the first attempt whose body holds the row's hidden marker `<!-- sre-incident:<ref> -->`, and adopts it instead of creating another. This covers a process dying between the create and the database write, and a create answered with a 5xx or a timeout, which is never retried blindly. GitHub lists the repo's issues newest first (all states, at most 10 pages, failing closed past that) because the search index lags new issues.
 - **Retries.** A failed row backs off from 30s, doubling up to 1h. An error the provider marks permanent ends the row in `failed`. For GitHub that is an invalid repo, or a create answered 400, or 422 with a field validation body (`Validation Failed` with an `errors` list, including a `custom` "is too long" error on a field); a create 422 that may be its spam refusal, and every token or list 4xx, back off and retry. After `issue_max_attempts` tries the row ends in `failed` with stage `attempts`; that last claim still searches for the marker first, so an issue an earlier try created is adopted rather than orphaned. A row whose provider is no longer configured is retried without spending an attempt, so restoring the provider recovers it. A rate limit (GitHub: 429, or 403 with `Retry-After`, `x-ratelimit-remaining: 0` or a secondary-limit message) waits as the provider asks: inline up to 30s, otherwise as the row's next attempt. Until it lifts the provider sends nothing, and the writer claims none of that provider's rows while other providers carry on. GitHub creates go out at least 1s apart; token and list calls retry 5xx inline. Response bodies are never logged.
 - **Labels.** Providers with labels get `issue_label` plus the request's labels.
-- Storm limits (2.5) and leader election (2.6) are not here yet; every replica runs the writer, which the lease makes safe.
+- **Circuit breaker.** `issue_breaker_failures` provider failures in a row (5xx, timeouts, token or network errors) open that provider's circuit: the writer claims none of its rows for `issue_breaker_cooldown`, then lets one row through as a probe. A failed probe reopens the circuit; any successful call closes it. Rate limits, permanent refusals of one row and shutdown do not count. The circuit is per replica and other providers carry on.
+- Leader election is not here yet; every replica runs the writer, which the lease makes safe.
 
 | Metric | Labels |
 | --- | --- |
@@ -285,6 +310,8 @@ With at least one provider configured (today: `github_app_id`), every replica ru
 | `autosre_issues_failed_total` | `provider` (given up on after a permanent error or `issue_max_attempts`) |
 | `autosre_issues_errors_total` | `stage` (`claim`, `token`, `search`, `create`, `record`, `provider`) |
 | `autosre_issues_pending` | - (gauge, read from the database after each pass) |
+| `autosre_issues_breaker_state` | `provider` (gauge on this replica: 0 closed, 1 open, 2 half-open) |
+| `autosre_issues_breaker_trips_total` | `provider` |
 
 Migration `0005` converted the `issues` table from one row per incident to this shape. Rows already created keep their GitHub number as `external_id`, alert rows still pending are marked `failed` with stage `retired`, each incident gets its existing `inc-` ref, incidents that never had an issue get a fresh `inc-<16 hex>`, and `incidents.ref` becomes `NOT NULL`. Every statement is guarded, so re-running `0005` is a no-op. The old `repo`, `number`, `fired` and `skip_reason` columns remain as history and are no longer written.
 
@@ -298,6 +325,8 @@ Migration `0005` converted the `issues` table from one row per incident to this 
 ## Schema
 
 `migrations/NNNN_*.sql` are embedded and applied at startup under a Postgres advisory lock, so replicas can start together. Every `CREATE` must be `IF NOT EXISTS`-guarded.
+
+Migration `0010` adds the `storms` table (one not-ended storm per scope and rule), `inbox.deferred_until` and `inbox.storm_id`, and an index on `incidents.created_at` for the window counts. During a rolling deploy a replica still on the previous release ignores `deferred_until` and may process held rows early.
 
 Migration `0007` adds the `held` and `cancelled` issue states and `issues.triage_event_id`, and sets `issues.incident_id` on API issues from their request's `incident_ref`. Those still `pending` for an incident not in `will_fix` become `held` (their lease is dropped; an in-flight create is adopted by marker after release). It only touches issues with no `incident_id` yet, so a re-run is a no-op. Issues linked to an `iss-` ref, which the API no longer accepts, are left as they are.
 

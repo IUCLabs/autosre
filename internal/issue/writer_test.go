@@ -185,7 +185,7 @@ func (h *harness) writer(t *testing.T, mod func(*Options)) (*Writer, *Metrics) {
 		t.Fatal(err)
 	}
 	m := NewMetrics(prometheus.NewRegistry())
-	o := Options{Store: h.store, Providers: reg, Label: "sre", Interval: time.Hour, Metrics: m, Log: quietLog()}
+	o := Options{Store: h.store, Providers: reg, Label: "sre", Interval: time.Hour, Metrics: m, Log: quietLog(), Now: h.clock.Now}
 	if mod != nil {
 		mod(&o)
 	}

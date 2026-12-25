@@ -1,0 +1,142 @@
+package incident
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+)
+
+const inboxInsertSQL = `INSERT INTO inbox (fingerprint, status, starts_at, labels, annotations, source, raw)
+VALUES ($1, 'firing', $2, jsonb_build_object('alertname', $3::text), '{}', 'webhook', '{}')`
+
+func stormProcessor(t *testing.T, db *pgxpool.Pool, clock *time.Time) (*Processor, *Metrics) {
+	t.Helper()
+	m := NewMetrics(prometheus.NewRegistry())
+	limits := StormLimits{Window: 10 * time.Minute, RuleLimit: 5, GlobalLimit: 20}
+	p, err := NewProcessor(Options{DB: db, Interval: time.Hour, Metrics: m, Log: quietLog(), Now: func() time.Time { return *clock }, Storm: &limits})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, m
+}
+
+func TestIntegrationStormLimits(t *testing.T) {
+	srv := newPGServer(t)
+	ctx := context.Background()
+
+	t.Run("fifty alerts give bounded incidents, one notice and no lost row", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		start := time.Now().UTC().Truncate(time.Second)
+		for i := range 50 {
+			exec(t, db, inboxInsertSQL, fmt.Sprintf("fp%02d", i), start, fmt.Sprintf("R%d", i%25))
+		}
+		clock := start.Add(time.Minute)
+		p, m := stormProcessor(t, db, &clock)
+		step := 11 * time.Minute
+		// Windows are counted on the database clock and holds on the processor's, so both move on together.
+		advance := func() {
+			clock = clock.Add(step)
+			exec(t, db, `UPDATE incidents SET created_at = created_at - make_interval(secs => $1)`, step.Seconds())
+		}
+
+		var perPass []int
+		for range 4 {
+			st, err := p.ProcessOnce(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			perPass = append(perPass, st.Outcomes[Opened])
+			pending := scalar[int](t, db, `SELECT count(*) FROM inbox WHERE processed_at IS NULL`)
+			if n := scalar[int](t, db, `SELECT count(*) FROM incidents`); n+pending != 50 {
+				t.Fatalf("incidents %d + pending %d != 50", n, pending)
+			}
+			// Held rows are not claimed again until their hold ends.
+			if again, err := p.ProcessOnce(ctx); err != nil || again.Claimed != 0 {
+				t.Fatalf("held rows reclaimed: %+v %v", again, err)
+			}
+			advance()
+		}
+		if fmt.Sprint(perPass) != "[20 20 10 0]" {
+			t.Fatalf("incidents per window = %v", perPass)
+		}
+		if got := scalar[string](t, db, `SELECT string_agg(scope || ':' || notice || ':' || trips, ',') FROM storms`); got != "global:true:2" {
+			t.Fatalf("storms = %s", got)
+		}
+		if n := scalar[int](t, db, `SELECT count(*) FROM inbox WHERE storm_id IS NOT NULL AND processed_at IS NOT NULL AND incident_id IS NOT NULL`); n != 30 {
+			t.Fatalf("rows recorded against the storm = %d, want 30", n)
+		}
+		if testutil.ToFloat64(m.storm.notices) != 1 || testutil.ToFloat64(m.storm.trips.WithLabelValues(ScopeGlobal)) != 2 || testutil.ToFloat64(m.storm.deferred) != 40 {
+			t.Fatalf("metrics: notices %v trips %v deferred %v", testutil.ToFloat64(m.storm.notices), testutil.ToFloat64(m.storm.trips.WithLabelValues(ScopeGlobal)), testutil.ToFloat64(m.storm.deferred))
+		}
+		// The next admission after a calm window ends the storm.
+		exec(t, db, inboxInsertSQL, "late", start, "R0")
+		advance()
+		if _, err := p.ProcessOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n := scalar[int](t, db, `SELECT count(*) FROM storms WHERE ended_at IS NULL`); n != 0 {
+			t.Fatal("storm not ended")
+		}
+	})
+
+	t.Run("per-rule limit holds one rule only", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		start := time.Now().UTC().Truncate(time.Second)
+		for i := range 8 {
+			exec(t, db, inboxInsertSQL, fmt.Sprintf("a%d", i), start, "A")
+		}
+		exec(t, db, inboxInsertSQL, "b0", start, "B")
+		clock := start.Add(time.Minute)
+		p, m := stormProcessor(t, db, &clock)
+		st, err := p.ProcessOnce(ctx)
+		if err != nil || st.Outcomes[Opened] != 6 || st.Deferred != 3 {
+			t.Fatalf("stats = %+v %v", st, err)
+		}
+		if got := scalar[string](t, db, `SELECT scope || ':' || rule || ':' || notice FROM storms`); got != "rule:A:true" {
+			t.Fatalf("storm = %s", got)
+		}
+		p.refreshStorms(ctx)
+		if testutil.ToFloat64(m.storm.holding.WithLabelValues(ScopeRule)) != 1 || testutil.ToFloat64(m.storm.held) != 3 {
+			t.Fatal("storm gauges not read from the tables")
+		}
+	})
+
+	t.Run("busy storm lock leaves the fingerprint pending without error", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		start := time.Now().UTC().Truncate(time.Second)
+		exec(t, db, inboxInsertSQL, "aa", start, "A")
+		clock := start.Add(time.Minute)
+		p, _ := stormProcessor(t, db, &clock)
+
+		other, err := db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := (pgStorms{tx: other}).tryLock(ctx); err != nil || !ok {
+			t.Fatalf("lock: %v %v", ok, err)
+		}
+		st, err := p.ProcessOnce(ctx)
+		if err != nil || st.Contended != 1 || st.FailedGroups != 0 {
+			t.Fatalf("stats = %+v %v", st, err)
+		}
+		if n := scalar[int](t, db, `SELECT count(*) FROM inbox WHERE processed_at IS NULL AND deferred_until IS NULL`); n != 1 {
+			t.Fatal("row not left pending")
+		}
+		if err := other.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := p.ProcessOnce(ctx); err != nil || st.Outcomes[Opened] != 1 {
+			t.Fatalf("after release: %+v %v", st, err)
+		}
+	})
+
+	t.Run("0010 is idempotent", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		applyMigrations(t, db, "0010_storm_limits.sql")
+	})
+}

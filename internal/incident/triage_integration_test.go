@@ -80,7 +80,7 @@ func (s *pgServer) db(t *testing.T, migs ...string) *pgxpool.Pool {
 	return pool
 }
 
-var allMigrations = []string{"0001_meta.sql", "0002_inbox.sql", "0003_incidents.sql", "0004_issues.sql", "0005_issue_requests.sql", "0006_triage.sql", "0007_will_fix_gate.sql"}
+var allMigrations = []string{"0001_meta.sql", "0002_inbox.sql", "0003_incidents.sql", "0004_issues.sql", "0005_issue_requests.sql", "0006_triage.sql", "0007_will_fix_gate.sql", "0010_storm_limits.sql"}
 
 func applyMigrations(t *testing.T, db *pgxpool.Pool, names ...string) {
 	t.Helper()
