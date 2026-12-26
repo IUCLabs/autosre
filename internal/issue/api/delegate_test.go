@@ -59,7 +59,7 @@ func TestDelegateReadNeedsVerifiedUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := newFixtureWith(t, v)
-	const path = "/api/v1/issues/iss-0000000000000001"
+	reads := map[string]int{"/api/v1/issues/iss-0000000000000001": http.StatusNotFound, CreatePath: http.StatusOK}
 	for name, c := range map[string]struct {
 		user string
 		code int
@@ -67,19 +67,27 @@ func TestDelegateReadNeedsVerifiedUser(t *testing.T) {
 		"no user token":     {"", http.StatusUnauthorized},
 		"garbage":           {"garbage", http.StatusUnauthorized},
 		"outside user grp":  {is.Token(t, "eve", oidctest.ApproverGroup), http.StatusForbidden},
-		"non-approver user": {is.Token(t, "alice", oidctest.UserGroup), http.StatusNotFound},
+		"non-approver user": {is.Token(t, "alice", oidctest.UserGroup), 0},
 	} {
 		f.userTok = c.user
-		if r := f.do(http.MethodGet, path, wikiToken, "", nil); r.code != c.code {
-			t.Errorf("%s: %d %s, want %d", name, r.code, r.raw, c.code)
+		for path, ok := range reads {
+			want := c.code
+			if want == 0 {
+				want = ok
+			}
+			if r := f.do(http.MethodGet, path, wikiToken, "", nil); r.code != want {
+				t.Errorf("%s %s: %d %s, want %d", name, path, r.code, r.raw, want)
+			}
 		}
 	}
 	f.userTok = ""
-	if r := f.do(http.MethodGet, path, testToken, "", nil); r.code != http.StatusNotFound {
-		t.Fatalf("llm read: %d %s", r.code, r.raw)
+	for path, ok := range reads {
+		if r := f.do(http.MethodGet, path, testToken, "", nil); r.code != ok {
+			t.Fatalf("llm read %s: %d %s", path, r.code, r.raw)
+		}
 	}
-	if testutil.ToFloat64(f.metrics.requests.WithLabelValues(OutcomeUnauthorized)) != 2 ||
-		testutil.ToFloat64(f.metrics.requests.WithLabelValues(OutcomeForbidden)) != 1 {
+	if testutil.ToFloat64(f.metrics.requests.WithLabelValues(OutcomeUnauthorized)) != 4 ||
+		testutil.ToFloat64(f.metrics.requests.WithLabelValues(OutcomeForbidden)) != 2 {
 		t.Fatal("read refusals not counted")
 	}
 
@@ -91,10 +99,12 @@ func TestDelegateReadNeedsVerifiedUser(t *testing.T) {
 	down := newFixtureWith(t, dv)
 	dis.FailJWKS(true)
 	down.userTok = dis.Token(t, "alice", oidctest.UserGroup)
-	if r := down.do(http.MethodGet, path, wikiToken, "", nil); r.code != http.StatusServiceUnavailable {
-		t.Fatalf("jwks down: %d %s, want 503", r.code, r.raw)
+	for path := range reads {
+		if r := down.do(http.MethodGet, path, wikiToken, "", nil); r.code != http.StatusServiceUnavailable {
+			t.Fatalf("jwks down %s: %d %s, want 503", path, r.code, r.raw)
+		}
 	}
-	if testutil.ToFloat64(down.metrics.requests.WithLabelValues(OutcomeError)) != 1 {
+	if testutil.ToFloat64(down.metrics.requests.WithLabelValues(OutcomeError)) != 2 {
 		t.Fatal("unavailable read not counted")
 	}
 }

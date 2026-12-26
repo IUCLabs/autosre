@@ -543,6 +543,106 @@ func TestOIDCInvalid(t *testing.T) {
 	}
 }
 
+func TestWikiSettings(t *testing.T) {
+	tokFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokFile, []byte("  0123456789abcdef-wiki\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(t.TempDir(), "csrf")
+	if err := os.WriteFile(keyFile, []byte("0123456789abcdef0123456789abcdef-csrf\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(writeFile(t, "wiki_api_url: http://autosre.autosre.svc:8080\nwiki_api_token_file: /nope\nwiki_csrf_key_file: /nope\n"), env(map[string]string{
+		"AUTOSRE_WIKI_API_TOKEN_FILE": tokFile,
+		"AUTOSRE_WIKI_API_TIMEOUT":    "20s",
+		"AUTOSRE_WIKI_CSRF_KEY_FILE":  keyFile,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WikiAPIURL != "http://autosre.autosre.svc:8080" || cfg.WikiAPITokenFile != tokFile || cfg.WikiAPITimeout != 20*time.Second || cfg.WikiCSRFKeyFile != keyFile {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+	if err := cfg.ValidateWiki(); err != nil {
+		t.Fatal(err)
+	}
+	if tok, err := cfg.WikiAPIToken(); err != nil || tok != "0123456789abcdef-wiki" {
+		t.Fatalf("token = %q, %v", tok, err)
+	}
+	if key, err := cfg.WikiCSRFKey(); err != nil || string(key) != "0123456789abcdef0123456789abcdef-csrf" {
+		t.Fatalf("csrf key = %q, %v", key, err)
+	}
+	if def := Default(); def.WikiAPITimeout != 10*time.Second || def.ValidateWiki() == nil {
+		t.Fatalf("defaults: %+v", def)
+	}
+}
+
+func TestWikiInvalid(t *testing.T) {
+	for name, tc := range map[string]struct {
+		env  map[string]string
+		want string
+	}{
+		"ftp url":         {env: map[string]string{"AUTOSRE_WIKI_API_URL": "ftp://autosre"}, want: "wiki_api_url"},
+		"url credentials": {env: map[string]string{"AUTOSRE_WIKI_API_URL": "http://u:p@autosre"}, want: "wiki_api_url"},
+		"url query":       {env: map[string]string{"AUTOSRE_WIKI_API_URL": "http://autosre/?x=1"}, want: "wiki_api_url"},
+		"short timeout":   {env: map[string]string{"AUTOSRE_WIKI_API_TIMEOUT": "500ms"}, want: "wiki_api_timeout"},
+		"long timeout":    {env: map[string]string{"AUTOSRE_WIKI_API_TIMEOUT": "2m"}, want: "wiki_api_timeout"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load("", env(tc.env)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want mention of %q", err, tc.want)
+			}
+		})
+	}
+	cfg := Default()
+	cfg.WikiAPIURL = "http://autosre"
+	if err := cfg.ValidateWiki(); err == nil || !strings.Contains(err.Error(), "wiki_api_token_file") {
+		t.Fatalf("missing token file: %v", err)
+	}
+	cfg.WikiAPITokenFile = "/token"
+	if err := cfg.ValidateWiki(); err == nil || !strings.Contains(err.Error(), "wiki_csrf_key_file") {
+		t.Fatalf("missing csrf key file: %v", err)
+	}
+}
+
+func TestWikiCSRFKeyNeverInErrors(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Default()
+	for name, body := range map[string]string{"short": "secret-short-key", "two": "0123456789abcdef0123456789abcdef secret-other"} {
+		cfg.WikiCSRFKeyFile = filepath.Join(dir, name)
+		if err := os.WriteFile(cfg.WikiCSRFKeyFile, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := cfg.WikiCSRFKey()
+		if err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("%s: err = %v", name, err)
+		}
+	}
+	cfg.WikiCSRFKeyFile = filepath.Join(dir, "missing")
+	if _, err := cfg.WikiCSRFKey(); err == nil {
+		t.Fatal("read a missing file")
+	}
+}
+
+func TestWikiTokenNeverInErrors(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Default()
+	for name, body := range map[string]string{"short": "secret-x", "two": "0123456789abcdef-wiki other-secret-token"} {
+		cfg.WikiAPITokenFile = filepath.Join(dir, name)
+		if err := os.WriteFile(cfg.WikiAPITokenFile, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := cfg.WikiAPIToken()
+		if err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("%s: err = %v", name, err)
+		}
+	}
+	cfg.WikiAPITokenFile = filepath.Join(dir, "missing")
+	if _, err := cfg.WikiAPIToken(); err == nil {
+		t.Fatal("read a missing file")
+	}
+}
+
 func TestLeaderSettings(t *testing.T) {
 	p := writeFile(t, "leader_election: enabled\nleader_election_lease: autosre-test\nleader_election_namespace: sre\n")
 	cfg, err := Load(p, env(map[string]string{

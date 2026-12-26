@@ -160,7 +160,7 @@ func (h *Handler) authenticated(w http.ResponseWriter, err error, op string) boo
 		h.reject(w, http.StatusForbidden, OutcomeForbidden, "a verified user token in "+auth.UserTokenHeader+" from a permitted user is required", nil)
 	case errors.Is(err, auth.ErrUnavailable):
 		h.o.Log.Warn(op+" refused: identity provider unavailable", "err", err)
-		h.reject(w, http.StatusServiceUnavailable, OutcomeError, "identity provider unavailable", nil)
+		h.reject(w, http.StatusServiceUnavailable, OutcomeError, auth.ErrUnavailable.Error(), nil)
 	default:
 		h.o.Metrics.requests.WithLabelValues(OutcomeUnauthorized).Inc()
 		w.Header().Set("WWW-Authenticate", `Bearer realm="autosre"`)

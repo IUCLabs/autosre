@@ -243,6 +243,75 @@ func TestNewTokensWiresUserVerifier(t *testing.T) {
 	}
 }
 
+func TestWikiRequiresItsSettings(t *testing.T) {
+	t.Setenv("AUTOSRE_CONFIG", "")
+	t.Setenv("AUTOSRE_WIKI_API_URL", "")
+	code, _, stderr := runArgs(t, "wiki")
+	if code != 1 || !strings.Contains(stderr, "wiki_api_url") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	p := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(p, []byte("short-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AUTOSRE_WIKI_API_URL", "http://127.0.0.1:1")
+	t.Setenv("AUTOSRE_WIKI_API_TOKEN_FILE", p)
+	t.Setenv("AUTOSRE_WIKI_CSRF_KEY_FILE", "")
+	code, _, stderr = runArgs(t, "wiki")
+	if code != 1 || !strings.Contains(stderr, "wiki_csrf_key_file") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	key := filepath.Join(t.TempDir(), "csrf")
+	if err := os.WriteFile(key, []byte("short-csrf-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AUTOSRE_WIKI_CSRF_KEY_FILE", key)
+	code, _, stderr = runArgs(t, "wiki")
+	if code != 1 || !strings.Contains(stderr, "wiki_api_token_file") || strings.Contains(stderr, "short-secret") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	if err := os.WriteFile(p, []byte("0123456789abcdef-wiki"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = runArgs(t, "wiki")
+	if code != 1 || !strings.Contains(stderr, "wiki_csrf_key_file") || strings.Contains(stderr, "short-csrf-secret") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	if code, _, stderr := runArgs(t, "wiki", "-h"); code != 0 || !strings.Contains(stderr, "-config") {
+		t.Fatalf("help: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestNewWikiServesProbesAndPages(t *testing.T) {
+	var seen http.Header
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.Header.Clone()
+		_, _ = io.WriteString(w, `{"incidents":[]}`)
+	}))
+	defer api.Close()
+	cfg := config.Default()
+	cfg.WikiAPIURL = api.URL
+	srv, err := newWiki(cfg, "0123456789abcdef-wiki", []byte("0123456789abcdef0123456789abcdef"), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	for path, want := range map[string]int{"/healthz": http.StatusOK, "/readyz": http.StatusOK, "/metrics": http.StatusOK, "/incidents": http.StatusUnauthorized} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != want {
+			t.Fatalf("%s: %d, want %d", path, w.Code, want)
+		}
+	}
+	r := httptest.NewRequest(http.MethodGet, "/incidents", nil)
+	r.Header.Set("Authorization", "Bearer user.id.token")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || seen.Get("Authorization") != "Bearer 0123456789abcdef-wiki" || seen.Get(auth.UserTokenHeader) != "user.id.token" {
+		t.Fatalf("code %d, api saw %v", w.Code, seen)
+	}
+}
+
 func TestNewElectorModes(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	outside := func() (*rest.Config, error) { return nil, rest.ErrNotInCluster }

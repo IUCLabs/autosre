@@ -205,6 +205,9 @@ func TestIntegrationIssuePoller(t *testing.T) {
 	t.Run("a refire while fixed moves the incident back to investigating", func(t *testing.T) {
 		db := srv.db(t, pollerMigrations...)
 		id := seedTriaged(t, db, "fp-poll-refire", StateResolved, TriageFixed, start, ptr(start.Add(time.Minute)), "inc-0000000000000f04")
+		if _, err := db.Exec(ctx, `UPDATE incidents SET triage_actor = 'alice', triage_actor_class = 'human', triage_via = 'wiki', triage_subject = 'sub-alice' WHERE id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
 		got := runGroup(t, db, Event{Fingerprint: "fp-poll-refire", Status: statusFiring, StartsAt: start.Add(time.Hour),
 			Labels: map[string]string{"alertname": "X"}, Annotations: map[string]string{}})
 		if got[Reopened] != 1 {
@@ -215,6 +218,9 @@ func TestIntegrationIssuePoller(t *testing.T) {
 		}
 		if ev := lastEvent(t, db, id); ev != "fixed->investigating autosre/system "+FixedRefireReason {
 			t.Fatalf("event = %s", ev)
+		}
+		if got := scalar[string](t, db, `SELECT format('%s:%s:%s', triage_actor, coalesce(triage_via, '-'), coalesce(triage_subject, '-')) FROM incidents WHERE id = $1`, id); got != "autosre:-:-" {
+			t.Fatalf("system reopen kept the delegated mover: %s", got)
 		}
 		if refs, _ := NewTriageStore(db).ReadyToClose(ctx, 0, 10); len(refs) != 0 {
 			t.Fatalf("refired incident ready to close: %v", refs)
