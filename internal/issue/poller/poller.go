@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/IUCLabs/autosre/internal/incident"
@@ -21,6 +22,9 @@ const (
 	callTimeout = time.Minute
 	dbTimeout   = 30 * time.Second
 )
+
+// recordGrace bounds a record write once ctx is cancelled, inside the leader contract's 5s to return.
+var recordGrace = 3 * time.Second
 
 // Incidents makes the poller's system triage moves; *incident.TriageStore satisfies it.
 type Incidents interface {
@@ -44,7 +48,7 @@ type Options struct {
 	Log       *slog.Logger
 }
 
-// Poller is one plain loop; any number of replicas may run one, though leader election may gate it to one.
+// Poller is one plain loop, run on the leader only.
 type Poller struct{ o Options }
 
 // Stats describes one pass.
@@ -167,7 +171,7 @@ func (p *Poller) pollOne(ctx context.Context, st *Stats, r provider.StatusReader
 		p.fail(ctx, st, StagePoll, "issue status read failed", err)
 		return limited
 	}
-	dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), dbTimeout)
+	dctx, dcancel := recordContext(ctx)
 	defer dcancel()
 	switch {
 	case s.Closed && s.BySelf:
@@ -198,6 +202,27 @@ func (p *Poller) pollOne(ctx context.Context, st *Stats, r provider.StatusReader
 		}
 	}
 	return false
+}
+
+// recordContext outlives ctx so a status already read is still recorded, but for at most recordGrace after cancellation.
+func recordContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dbTimeout)
+	var mu sync.Mutex
+	var grace *time.Timer
+	stop := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		grace = time.AfterFunc(recordGrace, cancel)
+		mu.Unlock()
+	})
+	return dctx, func() {
+		stop()
+		mu.Lock()
+		if grace != nil {
+			grace.Stop()
+		}
+		mu.Unlock()
+		cancel()
+	}
 }
 
 // reclosed reports a close later than the recorded one: the issue was reopened and closed again between polls. A
