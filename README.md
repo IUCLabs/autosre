@@ -16,7 +16,7 @@ AUTOSRE_DATABASE_URL=postgres://autosre:...@localhost:5432/autosre?sslmode=disab
 | --- | --- |
 | `GET /healthz` | Liveness; does not check dependencies. |
 | `GET /readyz` | Readiness; pings Postgres, fails while shutting down. |
-| `GET /metrics` | Prometheus metrics, including `autosre_build_info`. |
+| `GET /metrics` | Prometheus metrics, including `autosre_build_info` and [`autosre_leader`](#leader-election). |
 | `POST /api/v1/alertmanager` | Alertmanager webhook intake (payload version 4); only mounted when `AUTOSRE_WEBHOOK_TOKEN` is set. |
 | `POST /api/v1/issues` | Queue an issue ([Issue API](#issue-api)); only mounted when a provider is configured and an [API token](#api-actors) is set. |
 | `GET /api/v1/issues/{ref}` | Read an issue's state back. |
@@ -74,6 +74,10 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `wiki_api_token_file` | `AUTOSRE_WIKI_API_TOKEN_FILE` | unset; `autosre wiki` only, required there: file holding the wiki's `delegate` token (read once at startup, trimmed, at least 16 characters, never logged) |
 | `wiki_api_timeout` | `AUTOSRE_WIKI_API_TIMEOUT` | `10s` (`1s` to `1m`); bound on each call the wiki makes to the API |
 | `wiki_csrf_key_file` | `AUTOSRE_WIKI_CSRF_KEY_FILE` | unset; `autosre wiki` only, required there: file holding the key the wiki signs its [form tokens](#wiki) with (read once at startup, trimmed, at least 32 characters with no whitespace, never logged; the same on every replica, e.g. `openssl rand -hex 32`) |
+| `leader_election` | `AUTOSRE_LEADER_ELECTION` | `auto` (`auto`: a Lease when running in a cluster, off otherwise; `enabled`: a Lease, startup fails outside a cluster; `disabled`: this process is always leader, for local single-instance runs) |
+| `leader_election_lease` | `AUTOSRE_LEADER_ELECTION_LEASE` | `autosre`; the `coordination.k8s.io` Lease name (DNS subdomain) |
+| `leader_election_namespace` | `AUTOSRE_LEADER_ELECTION_NAMESPACE` | empty (the pod's service account namespace) |
+| - | `AUTOSRE_POD_NAME` | unset (the hostname, which Kubernetes sets to the pod name); the Lease holder identity, env only, set from the downward API `metadata.name` |
 
 Durations need a unit (`30s`); bare numbers and sub-second values are rejected.
 
@@ -130,7 +134,7 @@ The database comes from the environment only, via [golib `pg.DSNFromEnv`](https:
 Alerts reach the `inbox` table two ways:
 
 - **Webhook.** Point an Alertmanager `webhook_configs` entry at `/api/v1/alertmanager` with `http_config.authorization.credentials` set to the same token as `AUTOSRE_WEBHOOK_TOKEN`. The handler validates the payload, stores every alert in one transaction and only then returns 200. An alert containing a NUL character (`\u0000`), which Postgres cannot store, is skipped and counted while the rest of the batch is stored. A bad token is 401, an oversized body 413, an invalid payload 400 (Alertmanager does not retry 4xx), a database failure 503 (Alertmanager retries 5xx).
-- **Poll.** Every `poll_interval`, `GET <url>/api/v2/alerts/groups?silenced=false&inhibited=false&muted=false` on each of `alertmanager_urls` repairs gaps from missed webhooks. The groups endpoint is used because `/api/v2/alerts` ignores `mute_time_intervals`/`active_time_intervals`; an alert in several groups is stored once, and malformed or unstorable alerts are skipped and counted. A store failure, including a write that exceeds `poll_timeout`, counts in `store_errors_total`, not `poll_errors_total`. List every Alertmanager replica: they gossip, but a replica can lag. A failing URL is logged and counted; the others still run. Every replica polls until leader election lands.
+- **Poll.** Every `poll_interval`, `GET <url>/api/v2/alerts/groups?silenced=false&inhibited=false&muted=false` on each of `alertmanager_urls` repairs gaps from missed webhooks. The groups endpoint is used because `/api/v2/alerts` ignores `mute_time_intervals`/`active_time_intervals`; an alert in several groups is stored once, and malformed or unstorable alerts are skipped and counted. A store failure, including a write that exceeds `poll_timeout`, counts in `store_errors_total`, not `poll_errors_total`. List every Alertmanager replica: they gossip, but a replica can lag. A failing URL is logged and counted; the others still run. Only the [leader](#leader-election) polls.
 
 Each row is keyed on `(fingerprint, status, starts_at)`, with `starts_at` truncated to milliseconds because the v2 API renders times in milliseconds while the webhook sends nanoseconds. A repeat notification, the other Alertmanager replica, or a poll of the same firing episode updates `last_seen` and `seen_count`; the resolve of that episode is its own row; a refire after resolve has a new `starts_at` and so a new row. `source` records which path stored the row first, so `source = 'poll'` rows are alerts first seen by poll: ones the webhook missed, or ones still in `group_wait` when polled. `ends_at` is only set on resolved rows; a firing alert's `endsAt` is a provisional expiry. Batches are written in key order so concurrent webhook and poll transactions cannot deadlock.
 
@@ -379,13 +383,13 @@ No issue reaches a git host until a person accepts its incident.
 
 ## Issues
 
-With at least one provider configured (today: `github_app_id`), every replica runs an issue writer that, each `issue_interval`, turns up to 20 pending `issues` rows into provider issues. The GitHub provider mints an installation token from an RS256 JWT (`iat` 60s back, 9 minute life), narrowed to `issues: write`, and caches it until 5 minutes before it expires. Neither the key nor tokens are logged.
+With at least one provider configured (today: `github_app_id`), the [leader](#leader-election) runs an issue writer that, each `issue_interval`, turns up to 20 pending `issues` rows into provider issues. The GitHub provider mints an installation token from an RS256 JWT (`iat` 60s back, 9 minute life), narrowed to `issues: write`, and caches it until 5 minutes before it expires. Neither the key nor tokens are logged.
 
 - **One writer path.** A writer claims one row at a time with `FOR UPDATE SKIP LOCKED` and a 5 minute lease (its provider calls are bounded to 2 minutes), and every later write is fenced by the lease token, so two replicas never work on one row. Each row carries its `provider`, `target` and, once written, `external_id`.
 - **Crash recovery.** Every attempt after the first asks the provider for an issue created since the first attempt whose body holds the row's hidden marker `<!-- sre-incident:<ref> -->`, and adopts it instead of creating another. This covers a process dying between the create and the database write, and a create answered with a 5xx or a timeout, which is never retried blindly. GitHub lists the repo's issues newest first (all states, at most 10 pages, failing closed past that) because the search index lags new issues.
 - **Retries.** A failed row backs off from 30s, doubling up to 1h. An error the provider marks permanent ends the row in `failed`. For GitHub that is an invalid repo, or a create answered 400, or 422 with a field validation body (`Validation Failed` with an `errors` list, including a `custom` "is too long" error on a field); a create 422 that may be its spam refusal, and every token or list 4xx, back off and retry. After `issue_max_attempts` tries the row ends in `failed` with stage `attempts`; that last claim still searches for the marker first, so an issue an earlier try created is adopted rather than orphaned. A row whose provider is no longer configured is retried without spending an attempt, so restoring the provider recovers it. A rate limit (GitHub: 429, or 403 with `Retry-After`, `x-ratelimit-remaining: 0` or a secondary-limit message) waits as the provider asks: inline up to 30s, otherwise as the row's next attempt. Until it lifts the provider sends nothing, and the writer claims none of that provider's rows while other providers carry on. GitHub creates go out at least 1s apart; token and list calls retry 5xx inline. Response bodies are never logged.
 - **Labels.** Providers with labels get `issue_label` plus the request's labels.
-- Storm limits (2.5) and leader election (2.6) are not here yet; every replica runs the writer, which the lease makes safe.
+- Only the leader runs the writer; the row lease above still keeps a brief overlap during a leader handover safe.
 
 | Metric | Labels |
 | --- | --- |
@@ -399,9 +403,9 @@ Migration `0005` converted the `issues` table from one row per incident to this 
 
 ### Issue poller
 
-Every replica runs an issue poller (leader election will gate it to one) that, each `issue_poll_interval`:
+The leader runs the issue poller, which, each `issue_poll_interval`:
 
-1. **Reads issue states.** It claims up to 50 created issues whose provider can report status (`provider.StatusReader`; GitHub does) and is not rate limited, least recently polled first, stamping `issues.polled_at` as it claims with `FOR UPDATE SKIP LOCKED` so replicas split the rows and no issue is read twice within half an interval. It follows open issues until their incident is `closed`, and closed ones while their incident is still `will_fix`, so a reopen before the incident is fixed is seen. GitHub reads `GET /repos/{owner}/{repo}/issues/{number}` with the writer's installation token, retries 5xx, and shares the writer's rate-limit gate: once GitHub rate limits, neither the writer nor the poller sends anything until it lifts, and the rest of that pass's rows for the provider are skipped. Each replica reads at most 50 issues a pass: at the default `5m` that is 600 an hour per replica, and at the `2m` minimum 1500 per replica, so the two replicas that run the poller until leader election lands read at most 3000 of the installation's 5000 an hour shared by all replicas and the writer.
+1. **Reads issue states.** It claims up to 50 created issues whose provider can report status (`provider.StatusReader`; GitHub does) and is not rate limited, least recently polled first, stamping `issues.polled_at` as it claims with `FOR UPDATE SKIP LOCKED` so an old and new leader overlapping during a handover split the rows and no issue is read twice within half an interval. It follows open issues until their incident is `closed`, and closed ones while their incident is still `will_fix`, so a reopen before the incident is fixed is seen. GitHub reads `GET /repos/{owner}/{repo}/issues/{number}` with the writer's installation token, retries 5xx, and shares the writer's rate-limit gate: once GitHub rate limits, neither the writer nor the poller sends anything until it lifts, and the rest of that pass's rows for the provider are skipped. The poller reads at most 50 issues a pass: at the default `5m` that is 600 an hour, and at the `2m` minimum 1500, of the installation's 5000 an hour shared with the writer.
 2. **Records closes.** A close sets `issues.closed_at` (GitHub's `closed_at`) and `close_reason` (`completed`, `not_planned`, ...); a reopen clears both. An issue reopened and closed again between two passes is never seen open, so a close later than the recorded `closed_at` replaces it and its reason; this lets the close count for the incident's current `will_fix` cycle. A response whose `state` is neither `open` nor `closed` is a read error, retried on a later pass. An issue GitHub answers `410 Gone` with the message that it was deleted is recorded closed with reason `deleted`, since it can never be closed otherwise. Any other `410` (GitHub also answers `410` when a repo has issues disabled) and a `404` (issue moved, repo renamed or the App lost access) are read errors: nothing is recorded, the issue is read again on a later pass, and each failure counts in `autosre_issue_poller_errors_total{stage="poll"}` and logs a warning with the HTTP status. A close made by autosre's own App (`closed_by` is `<app-slug>[bot]`, the slug read from `GET /app` and cached after the first success; a `401` there rejects the App JWT and leaves the installation token cached) is ignored and counted: only someone else closing an issue counts.
 3. **Moves `will_fix` to `fixed`** as `autosre` (class `system`, reason `every issue raised from it is closed`) once none of its issues is `pending`, `held`, `failed` or still open, and at least one was closed at or after the incident last entered `will_fix` (`issues.closed_at >= incidents.triage_at`); `cancelled` and `skipped` issues do not count. Issues closed in an earlier fix cycle only count as not open, so an incident that refired, went back to `investigating` and was accepted again stays `will_fix` until an issue of the new cycle (a new one, or an old one reopened) is closed. A `failed` issue was meant to be raised, so it leaves the incident for a person to settle.
 4. **Moves `fixed` to `closed`** as `autosre` (reason `fixed and the alert stayed resolved past the cooldown`) once the alert has been resolved and the incident `fixed` for `incident_cooldown`, timed from the later of `resolved_at` and the move to `fixed` (`GREATEST(resolved_at, triage_at)`), by the database clock, so a fix made after the resolve still waits out the cooldown.
@@ -459,6 +463,39 @@ AUTOSRE_WIKI_CSRF_KEY_FILE=/var/run/secrets/autosre/wiki-csrf-key \
 | --- | --- |
 | `autosre_wiki_api_calls_total` | `page` (`incidents`, `incident`, `issues`, `triage`, `issue`), `outcome` (`ok`, `busy`, `idp_unavailable`, `timeout`, `unauthorized`, `forbidden`, `not_found`, `invalid`, `conflict`, `error`) |
 | `autosre_wiki_forms_rejected_total` | `reason` (`cross_origin`, `missing`, `invalid`, `expired`, `no_subject`); forms refused before any API call |
+
+## Leader election
+
+Webhook intake, the incident processor, the triage and issue APIs, probes and metrics run on every replica. The Alertmanager poller, the issue writer and the issue poller run only on the replica holding a `coordination.k8s.io` Lease (client-go `leaderelection`: 15s lease, 10s renew deadline, 2s retry). The leader cancels its leader-only tasks 10s (the renew deadline) after its last successful renew was sent, even if the API server hangs rather than failing, then waits for them, releases the Lease and campaigns again. It keeps renewing while the tasks stop and only releases once they have returned, so if the API server recovers a standby cannot start alongside them; a task that ignores its context therefore keeps the Lease. If renewals keep failing, a standby can take the Lease 15s after the last renew, so tasks have 5s to return once cancelled. On shutdown the leader cancels the tasks and releases the Lease at the same time so a standby takes over within a retry period; the old and new leader can overlap while a task is still stopping, and all are idempotent (inbox upserts, fenced writer claims, `SKIP LOCKED` poll claims and conditional records), so this only costs a duplicate poll.
+
+Leader-only work is registered in `cmd/autosre/main.go` with `elector.Add(name, run)` (`alertmanager-poller`, `issue-poller`, `issue-writer`), where `run` loops until its context is cancelled; it is started on every acquisition and cancelled and awaited on every loss, and must return within 5s of cancellation. The issue poller may spend up to 3s recording an issue state already read. The issue writer is the exception: it may spend up to 10s recording the outcome of a provider call already in flight. That is safe because each row is claimed under its own Postgres lease token and every write is fenced on it, so a new leader's writer cannot take the same row.
+
+The Deployment's service account needs, in its own namespace:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: autosre-leader-election
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["autosre"]
+    verbs: ["get", "update"]
+```
+
+(`resourceNames` must match `leader_election_lease`; `create` cannot be scoped by name) bound with a RoleBinding, plus `AUTOSRE_POD_NAME` from `fieldRef: metadata.name`. The service account token must be mounted (the default), which also supplies the namespace.
+
+| Metric | Labels |
+| --- | --- |
+| `autosre_leader` | - (gauge: 1 while this replica runs the leader-only tasks; always 1 with election off) |
+| `autosre_leader_acquired_total` | - (times this replica became leader) |
+| `autosre_leader_lost_total` | - (times it stopped leading while still running, such as a failed renewal) |
+
+Exactly one replica should report `autosre_leader 1`; alert on `sum(autosre_leader) != 1`. `autosre_incidents_active{triage_state}` (not-closed incidents by triage state) and `autosre_incidents_firing` are read from the database by every replica's processor, so aggregate them with `max`, not `sum`. `autosre_issues_pending` is only refreshed by the writer, so read it from the leader: `autosre_issues_pending and on(pod) (autosre_leader == 1)`.
 
 ## Schema
 

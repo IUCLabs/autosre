@@ -57,3 +57,8 @@ oidc_groups_claim: ak_groups
 #wiki_api_token_file: /var/run/secrets/autosre/wiki-token
 #wiki_csrf_key_file: /var/run/secrets/autosre/wiki-csrf-key
 wiki_api_timeout: 10s
+# auto: a coordination.k8s.io Lease in-cluster, off outside one; enabled; disabled (single instance).
+# Only the leader polls Alertmanager, writes issues and polls issue states; the identity is AUTOSRE_POD_NAME, else the hostname.
+leader_election: auto
+leader_election_lease: autosre
+leader_election_namespace: ""
