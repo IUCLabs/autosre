@@ -14,7 +14,7 @@ import (
 	"github.com/IUCLabs/autosre/internal/issue"
 )
 
-var pollerMigrations = append(slices.Clone(allMigrations), "0009_issue_poller.sql")
+var pollerMigrations = slices.Sorted(slices.Values(append(slices.Clone(allMigrations), "0009_issue_poller.sql")))
 
 // writeIssues marks an incident's queued issues written, as the writer does, and returns their ids.
 func writeIssues(t *testing.T, db *pgxpool.Pool, incidentID int64) []int64 {
