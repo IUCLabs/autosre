@@ -277,8 +277,10 @@ No field may hold control or invisible format characters, an HTML comment (`<!--
 | --- | --- |
 | `202` `{"ref", "state": "pending"\|"held", "target", "provider", "repo"}` | stored: `pending` when queued for the writer, `held` when its incident is not `will_fix` |
 | `200` the existing issue's status | same `idempotency_key` and the same request (after trimming, and with the target in canonical form) |
+| `400` `{"error", "fields": [{"field", "message"}]}` | any field invalid, including an unknown `incident_ref`, a target that is unknown, unconfigured or not allowlisted, and `evidence` for a public target; every invalid field is listed |
 | `401` | missing or wrong token, or a delegate's user token failed verification |
 | `403` | a delegate sent no user token, or one for a user outside `oidc_user_group` |
+| `409` | same `idempotency_key`, different request |
 | `413`, `415` | body over 256 KiB; not `application/json` |
 | `422` `{"error", "fields"}` | public target and a field failed the scrub; each field names the rule it broke, never the value |
 | `503` | database unavailable, or the OIDC issuer is unreachable for a delegate's user token |
