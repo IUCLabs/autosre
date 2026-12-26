@@ -50,6 +50,10 @@ type memDB struct {
 	byKey map[string]*memIssue
 	// incidents maps an incident ref to its triage state.
 	incidents map[string]string
+	// filters records List calls; listed and listErr answer them.
+	filters []issue.ListFilter
+	listed  []issue.Summary
+	listErr error
 }
 
 type memIssue struct {

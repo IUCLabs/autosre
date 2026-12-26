@@ -1,0 +1,133 @@
+{{define "main"}}
+{{with .Flash}}<p class="flash" role="status">{{.}}</p>{{end}}
+{{with .Problem}}<div class="problem" role="alert"><strong>{{.Heading}}</strong> {{.Message}}{{with .Detail}}<p class="detail">{{.}}</p>{{end}}</div>{{end}}
+{{with .Incident}}
+<h1>{{title .Labels}} <span class="ref">{{.Ref}}</span></h1>
+<dl class="facts">
+<dt>Alert</dt><dd><span class="badge alert-{{.AlertStatus}}">{{.AlertStatus}}</span>{{with .ResolvedAt}} resolved {{tsp .}}{{end}}</dd>
+<dt>Triage</dt><dd><span class="badge triage-{{.TriageState}}">{{.TriageState}}</span> by {{.TriageActor}} ({{.TriageActorClass}}{{with .TriageVia}} via {{.}}{{end}}) at {{ts .TriageAt}}</dd>
+{{with .TriageReason}}<dt>Reason</dt><dd class="text">{{.}}</dd>{{end}}
+<dt>First fired</dt><dd>{{ts .FirstStartsAt}}</dd>
+<dt>Current episode</dt><dd>{{ts .EpisodeStartsAt}}</dd>
+<dt>Refires</dt><dd>{{.ReopenCount}}{{if .WontFixRefires}}, {{.WontFixRefires}} while wont_fix{{end}}</dd>
+<dt>Created</dt><dd>{{ts .CreatedAt}}</dd>
+</dl>
+{{end}}
+
+<section id="triage">
+<h2>Triage</h2>
+{{if not .Moves}}
+<p class="empty">No move is open to a person from {{.Incident.TriageState}}.</p>
+{{else if not .CSRF}}
+<p class="empty">Your sign-in token names no subject, so the wiki cannot sign a form for you.</p>
+{{else}}
+<form class="action" method="post" action="/incidents/{{.Incident.Ref}}/triage">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="expected_state" value="{{.Incident.TriageState}}">
+<button type="submit" disabled hidden aria-hidden="true"></button>
+<label>Reason <textarea name="reason" rows="3" maxlength="2000">{{.Triage.Reason}}</textarea></label>
+{{range .Moves}}{{if eq .State "duplicate"}}<label>Duplicate of <input type="text" name="duplicate_of" value="{{$.Triage.DuplicateOf}}" maxlength="20" pattern="inc-[0-9a-f]{16}" placeholder="inc-..."></label>{{end}}{{end}}
+<p class="moves">Move to:
+{{range .Moves}}<button type="submit" name="state" value="{{.State}}" class="triage-{{.State}}">{{.State}}{{if .ApproverOnly}} <span class="note">approvers</span>{{end}}{{if .NeedsReason}} <span class="note">reason</span>{{end}}</button>
+{{end}}</p>
+</form>
+{{if .IssuesTruncated}}
+<p>will_fix releases held issues to their providers; wont_fix or duplicate cancels them. Not every issue is listed on this page: see <a href="/issues?incident={{.Incident.Ref}}&amp;state=held">all held issues</a>.</p>
+{{else if .Held}}
+<p>will_fix releases these held issues to their providers; wont_fix or duplicate cancels them:</p>
+{{end}}
+{{with .Held}}<ul class="held">{{range .}}<li>{{.Ref}} · {{.Target}} · {{.Title}}</li>{{end}}</ul>{{end}}
+{{end}}
+</section>
+
+<section>
+<h2>Suggested issue</h2>
+{{if or .Suggested.Target .Suggested.Summary}}
+<dl class="facts">
+<dt>Target</dt><dd>{{with .Suggested.Target}}{{.}} {{if $.Suggested.TargetAllowed}}<span class="badge ok">allowed</span>{{else}}<span class="badge warn">not allowed</span>{{end}}{{else}}<span class="muted">none</span>{{end}}</dd>
+<dt>Summary</dt><dd class="text">{{with .Suggested.Summary}}{{.}}{{else}}<span class="muted">none</span>{{end}}</dd>
+</dl>
+{{else}}
+<p class="empty">The rule suggests no issue target or summary.</p>
+{{end}}
+</section>
+
+<section>
+<h2>Issues</h2>
+{{if .Issues}}{{template "issuetable" .Issues}}{{else}}<p class="empty">No issues raised or held.</p>{{end}}
+{{if .IssuesTruncated}}<p class="pager"><a href="/issues?incident={{.Incident.Ref}}">All issues for this incident</a></p>{{end}}
+</section>
+
+<section id="draft">
+<h2>Draft an issue</h2>
+{{if not .CanDraft}}
+<p class="empty">Issues are drafted while the incident is new, investigating, needs_info or will_fix.</p>
+{{else if not .CSRF}}
+<p class="empty">Your sign-in token names no subject, so the wiki cannot sign a form for you.</p>
+{{else}}
+<p class="muted">{{if eq .Incident.TriageState "will_fix"}}The incident is will_fix, so the issue is queued for its provider at once.{{else}}The issue is held until an approver sets the incident will_fix; wont_fix or duplicate cancels it.{{end}} Prefilled from the rule's suggestion. Text for a public target must pass autosre's scrub: no hostnames, addresses, links, mentions or tokens.</p>
+{{with .Draft}}
+<form class="action draft" method="post" action="/incidents/{{$.Incident.Ref}}/issues">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="key" value="{{.Key}}">
+<button type="submit" disabled hidden aria-hidden="true"></button>
+<div class="row">
+<label>Kind <select name="kind"><option value="bug"{{if eq .Kind "bug"}} selected{{end}}>bug</option><option value="feat"{{if eq .Kind "feat"}} selected{{end}}>feat</option></select></label>
+<label>Target <input type="text" name="target" value="{{.Target}}" maxlength="200" required placeholder="github:owner/repo"></label>
+<label>Severity <select name="severity"><option value="">none</option>{{$sev := .Severity}}{{range severities}}<option value="{{.}}"{{if eq $sev .}} selected{{end}}>{{.}}</option>{{end}}</select></label>
+</div>
+<label>Title <input type="text" name="title" value="{{.Title}}" maxlength="120" required></label>
+<fieldset><legend>bug</legend>
+<label>Problem <textarea name="problem" rows="3" maxlength="4000">{{.Problem}}</textarea></label>
+<label>Expected <textarea name="expected" rows="2" maxlength="4000">{{.Expected}}</textarea></label>
+<label>Actual <textarea name="actual" rows="2" maxlength="4000">{{.Actual}}</textarea></label>
+<label>Reproduce, one step per line <textarea name="reproduce" rows="3">{{.Reproduce}}</textarea></label>
+</fieldset>
+<fieldset><legend>feat</legend>
+<label>Need <textarea name="need" rows="3" maxlength="4000">{{.Need}}</textarea></label>
+<label>Proposal, one item per line <textarea name="proposal" rows="3">{{.Proposal}}</textarea></label>
+</fieldset>
+<label>Acceptance, one criterion per line <textarea name="acceptance" rows="3">{{.Acceptance}}</textarea></label>
+<p class="muted">Only the fields of the chosen kind are sent.</p>
+<button type="submit">Submit issue</button>
+</form>
+{{end}}
+{{end}}
+</section>
+
+<section>
+<h2>Links</h2>
+{{if .Incident.Links}}
+<ul class="links">
+{{range .Incident.Links}}<li>
+{{if eq .Direction "inbound"}}<a href="/incidents/{{.Ref}}">{{.Ref}}</a> is <strong>{{.Kind}}</strong> this incident{{else}}This incident is <strong>{{.Kind}}</strong> <a href="/incidents/{{.Ref}}">{{.Ref}}</a>{{end}}
+<span class="muted">· {{.Actor}} ({{.ActorClass}}) {{ts .CreatedAt}}</span>
+</li>{{end}}
+</ul>
+{{if .LinksTruncated}}<p class="muted">Older inbound links are not shown.</p>{{end}}
+{{else}}
+<p class="empty">No linked incidents.</p>
+{{end}}
+</section>
+
+<section>
+<h2>Timeline</h2>
+{{if .EventsTruncated}}<p class="muted">Older events are not shown.</p>{{end}}
+<ol class="timeline">
+{{range .Events}}<li>
+<span class="when">{{ts .CreatedAt}}</span>
+{{with .From}}<span class="badge triage-{{.}}">{{.}}</span> →{{end}} <span class="badge triage-{{.To}}">{{.To}}</span>
+<span class="who">{{.Actor}} ({{.ActorClass}}{{with .Via}} via {{.}}{{end}})</span>
+{{with .Reason}}<p class="text">{{.}}</p>{{end}}
+</li>{{end}}
+</ol>
+</section>
+
+<section>
+<h2>Labels</h2>
+{{template "kv" .Incident.Labels}}
+<h2>Annotations</h2>
+{{template "kv" .Incident.Annotations}}
+</section>
+{{end}}
+{{define "kv"}}{{if .}}<table class="kv"><tbody>{{range $k, $v := .}}<tr><th>{{$k}}</th><td class="text">{{$v}}</td></tr>{{end}}</tbody></table>{{else}}<p class="empty">None.</p>{{end}}{{end}}

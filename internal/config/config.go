@@ -91,6 +91,14 @@ type Config struct {
 	OIDCUserGroup     string `yaml:"oidc_user_group"`
 	OIDCApproverGroup string `yaml:"oidc_approver_group"`
 	OIDCCAFile        string `yaml:"oidc_ca_file"`
+
+	// WikiAPIURL is the autosre API the wiki reads from; only `autosre wiki` uses the wiki_* keys.
+	WikiAPIURL string `yaml:"wiki_api_url"`
+	// WikiAPITokenFile holds the wiki's delegate token; the token itself is never in config or logs.
+	WikiAPITokenFile string        `yaml:"wiki_api_token_file"`
+	WikiAPITimeout   time.Duration `yaml:"wiki_api_timeout"`
+	// WikiCSRFKeyFile holds the key the wiki signs its form tokens with; shared by every wiki replica.
+	WikiCSRFKeyFile string `yaml:"wiki_csrf_key_file"`
 	// LeaderElection is auto (a Lease when in-cluster), enabled or disabled.
 	LeaderElection          string `yaml:"leader_election"`
 	LeaderElectionLease     string `yaml:"leader_election_lease"`
@@ -175,7 +183,9 @@ func Default() Config {
 		IssueBreakerFailures: 5,
 		IssueBreakerCooldown: 5 * time.Minute,
 
-		OIDCGroupsClaim:     "ak_groups",
+		OIDCGroupsClaim: "ak_groups",
+
+		WikiAPITimeout:      10 * time.Second,
 		LeaderElection:      leader.ModeAuto,
 		LeaderElectionLease: "autosre",
 	}
@@ -280,6 +290,9 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		"OIDC_USER_GROUP":     &cfg.OIDCUserGroup,
 		"OIDC_APPROVER_GROUP": &cfg.OIDCApproverGroup,
 		"OIDC_CA_FILE":        &cfg.OIDCCAFile,
+		"WIKI_API_URL":        &cfg.WikiAPIURL,
+		"WIKI_API_TOKEN_FILE": &cfg.WikiAPITokenFile,
+		"WIKI_CSRF_KEY_FILE":  &cfg.WikiCSRFKeyFile,
 	} {
 		if v, ok := lookup(EnvPrefix + name); ok && v != "" {
 			*dst = strings.TrimSpace(v)
@@ -297,6 +310,7 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		"SHUTDOWN_DELAY":         &cfg.ShutdownDelay,
 		"SHUTDOWN_TIMEOUT":       &cfg.ShutdownTimeout,
 		"STORM_WINDOW":           &cfg.StormWindow,
+		"WIKI_API_TIMEOUT":       &cfg.WikiAPITimeout,
 	} {
 		if err := envDuration(lookup, name, dst); err != nil {
 			return err
@@ -481,7 +495,69 @@ func (c Config) Validate() error {
 	if err := c.validateIssues(); err != nil {
 		return err
 	}
+	if err := c.validateWikiShape(); err != nil {
+		return err
+	}
 	return c.validateOIDC()
+}
+
+// maxWikiAPITimeout keeps a wiki page from hanging on autosre well past the API's own 5s read deadline.
+const maxWikiAPITimeout = time.Minute
+
+func (c Config) validateWikiShape() error {
+	if c.WikiAPIURL != "" {
+		u, err := url.Parse(c.WikiAPIURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			return errors.New("wiki_api_url must be an http(s) base URL without query, fragment or credentials")
+		}
+	}
+	if c.WikiAPITimeout < minDuration || c.WikiAPITimeout > maxWikiAPITimeout {
+		return fmt.Errorf("wiki_api_timeout must be between %s and %s, got %s", minDuration, maxWikiAPITimeout, c.WikiAPITimeout)
+	}
+	return nil
+}
+
+// ValidateWiki checks what `autosre wiki` needs beyond Validate.
+func (c Config) ValidateWiki() error {
+	if c.WikiAPIURL == "" {
+		return errors.New("wiki_api_url must be set for the wiki")
+	}
+	if c.WikiAPITokenFile == "" {
+		return errors.New("wiki_api_token_file must be set for the wiki")
+	}
+	if c.WikiCSRFKeyFile == "" {
+		return errors.New("wiki_csrf_key_file must be set for the wiki")
+	}
+	return nil
+}
+
+// MinCSRFKeyLen is the shortest form-signing key the wiki accepts.
+const MinCSRFKeyLen = 32
+
+// WikiCSRFKey reads the form-signing key from wiki_csrf_key_file; errors never quote the file's contents.
+func (c Config) WikiCSRFKey() ([]byte, error) {
+	b, err := os.ReadFile(c.WikiCSRFKeyFile)
+	if err != nil {
+		return nil, errors.New("read wiki_csrf_key_file failed")
+	}
+	key := strings.TrimSpace(string(b))
+	if len(key) < MinCSRFKeyLen || strings.ContainsAny(key, " \t\r\n") {
+		return nil, fmt.Errorf("wiki_csrf_key_file must hold one key of at least %d characters", MinCSRFKeyLen)
+	}
+	return []byte(key), nil
+}
+
+// WikiAPIToken reads the delegate token from wiki_api_token_file; errors never quote the file's contents.
+func (c Config) WikiAPIToken() (string, error) {
+	b, err := os.ReadFile(c.WikiAPITokenFile)
+	if err != nil {
+		return "", errors.New("read wiki_api_token_file failed")
+	}
+	tok := strings.TrimSpace(string(b))
+	if len(tok) < auth.MinTokenLen || strings.ContainsAny(tok, " \t\r\n") {
+		return "", fmt.Errorf("wiki_api_token_file must hold one token of at least %d characters", auth.MinTokenLen)
+	}
+	return tok, nil
 }
 
 func (c Config) validateOIDC() error {

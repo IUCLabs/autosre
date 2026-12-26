@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -23,6 +24,7 @@ func delegateFixture(t *testing.T, state string) (*fixture, *oidctest.Issuer) {
 }
 
 func TestDelegateReadNeedsVerifiedUser(t *testing.T) {
+	readPaths := []string{ListPath, strings.Replace(DetailPath, "{ref}", ref, 1)}
 	f, is := delegateFixture(t, incident.TriageNew)
 	forged := oidctest.SignWith(t, oidctest.NewKey(t), is.KeyID(), is.Claims("mallory", oidctest.UserGroup))
 	for name, c := range map[string]struct {
@@ -35,12 +37,16 @@ func TestDelegateReadNeedsVerifiedUser(t *testing.T) {
 		"named as static":   {is.Token(t, "ben", oidctest.UserGroup), http.StatusForbidden},
 		"non-approver user": {is.Token(t, "carl", oidctest.UserGroup), http.StatusOK},
 	} {
-		if r := f.doAs(t, http.MethodGet, ListPath, wikiTok, c.user, nil); r.code != c.code {
-			t.Errorf("%s: %d %s, want %d", name, r.code, r.body, c.code)
+		for _, p := range readPaths {
+			if r := f.doAs(t, http.MethodGet, p, wikiTok, c.user, nil); r.code != c.code {
+				t.Errorf("%s %s: %d %s, want %d", name, p, r.code, r.body, c.code)
+			}
 		}
 	}
-	if r := f.do(t, http.MethodGet, ListPath, llmTok, nil); r.code != http.StatusOK {
-		t.Fatalf("llm list: %d %s", r.code, r.body)
+	for _, p := range readPaths {
+		if r := f.do(t, http.MethodGet, p, llmTok, nil); r.code != http.StatusOK {
+			t.Fatalf("llm %s: %d %s", p, r.code, r.body)
+		}
 	}
 	for _, o := range []string{OutcomeForbidden, OutcomeUnauthorized, OutcomeError} {
 		if testutil.ToFloat64(f.metrics.requests.WithLabelValues(o)) != 0 {
@@ -49,8 +55,10 @@ func TestDelegateReadNeedsVerifiedUser(t *testing.T) {
 	}
 	down, dis := delegateFixture(t, incident.TriageNew)
 	dis.FailJWKS(true)
-	if r := down.doAs(t, http.MethodGet, ListPath, wikiTok, dis.Token(t, "carl", oidctest.UserGroup), nil); r.code != http.StatusServiceUnavailable {
-		t.Fatalf("jwks down: %d %s, want 503", r.code, r.body)
+	for _, p := range readPaths {
+		if r := down.doAs(t, http.MethodGet, p, wikiTok, dis.Token(t, "carl", oidctest.UserGroup), nil); r.code != http.StatusServiceUnavailable {
+			t.Fatalf("jwks down %s: %d %s, want 503", p, r.code, r.body)
+		}
 	}
 }
 

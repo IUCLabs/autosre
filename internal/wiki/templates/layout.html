@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="same-origin">
+{{block "head" .}}{{end}}
+<title>{{.Title}} · autosre</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+<a class="brand" href="/incidents">autosre</a>
+<nav>
+<a href="/incidents"{{if eq .Nav "incidents"}} aria-current="page"{{end}}>Incidents</a>
+<a href="/issues"{{if eq .Nav "issues"}} aria-current="page"{{end}}>Issues</a>
+</nav>
+</header>
+<main>
+{{block "main" .}}{{end}}
+</main>
+</body>
+</html>
+{{define "issuetable"}}
+<table>
+<thead><tr><th>Issue</th><th>State</th><th>Title</th><th>Target</th><th>Incident</th><th>Closed</th><th>Updated</th></tr></thead>
+<tbody>
+{{range .}}<tr>
+<td>{{.Ref}}</td>
+<td><span class="badge issue-{{.State}}">{{.State}}</span>{{with .LastErrorStage}} <span class="muted">({{.}})</span>{{end}}</td>
+<td>{{.Title}}</td>
+<td>{{if and (eq .Provider "github") .Number}}<a href="https://github.com/{{.Repo}}/issues/{{.Number}}" rel="noreferrer noopener">{{.Target}}#{{.Number}}</a>{{else}}{{.Target}}{{end}}</td>
+<td>{{with .IncidentRef}}<a href="/incidents/{{.}}">{{.}}</a>{{end}}</td>
+<td>{{with .ClosedAt}}{{tsp .}}{{end}}{{with .CloseReason}} ({{.}}){{end}}</td>
+<td>{{ts .UpdatedAt}}</td>
+</tr>{{end}}
+</tbody>
+</table>
+{{end}}

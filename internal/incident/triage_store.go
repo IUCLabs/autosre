@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/IUCLabs/autosre/internal/auth"
+	"github.com/IUCLabs/autosre/internal/dbread"
 )
 
 // WontFixReview is how long a wont_fix incident may keep firing before it is listed for review.
@@ -107,6 +108,10 @@ type Filter struct {
 	AlertStatus string
 	// StaleWontFix selects wont_fix incidents set at least WontFixReview ago whose alert is firing or fired after that.
 	StaleWontFix bool
+	// Query matches, case-insensitively, the ref, the triage reason, or part of any label or annotation value.
+	Query string
+	// Labels must all be present with exactly these values.
+	Labels map[string]string
 	// Before is the ref of the last incident on the previous page.
 	Before string
 	Limit  int
@@ -139,6 +144,10 @@ WHERE ($1::text[] IS NULL OR triage_state = ANY ($1))
   AND (NOT $4::boolean OR (triage_state = 'wont_fix' AND triage_at <= $5
        AND (state = 'open' OR episode_starts_at >= triage_at + make_interval(secs => $6))))
   AND ($7::bigint IS NULL OR id < $7)
+  AND ($9::text IS NULL OR ref = lower($9) OR strpos(lower(coalesce(triage_reason, '')), lower($9)) > 0
+       OR EXISTS (SELECT 1 FROM jsonb_each_text(labels) l WHERE strpos(lower(l.value), lower($9)) > 0)
+       OR EXISTS (SELECT 1 FROM jsonb_each_text(annotations) a WHERE strpos(lower(a.value), lower($9)) > 0))
+  AND ($10::jsonb IS NULL OR labels @> $10)
 ORDER BY id DESC
 LIMIT $8`
 
@@ -265,7 +274,7 @@ func nullString(s string) any {
 	return s
 }
 
-// List returns incidents newest first.
+// List returns incidents newest first, in one read-only snapshot.
 func (s *TriageStore) List(ctx context.Context, f Filter) ([]View, error) {
 	var states any
 	if len(f.States) > 0 {
@@ -282,8 +291,15 @@ func (s *TriageStore) List(ctx context.Context, f Filter) ([]View, error) {
 	case statusResolved:
 		alert = StateResolved
 	}
+	var labels any
+	if len(f.Labels) > 0 {
+		labels = f.Labels
+	}
 	out := []View{}
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if err := dbread.Begin(ctx, tx); err != nil {
+			return err
+		}
 		var before any
 		if f.Before != "" {
 			var id int64
@@ -297,7 +313,7 @@ func (s *TriageStore) List(ctx context.Context, f Filter) ([]View, error) {
 			before = id
 		}
 		rows, err := tx.Query(ctx, listSQL, states, open, alert, f.StaleWontFix, f.Now.Add(-WontFixReview).UTC(),
-			WontFixReview.Seconds(), before, f.Limit)
+			WontFixReview.Seconds(), before, f.Limit, nullString(f.Query), labels)
 		if err != nil {
 			return err
 		}
@@ -324,17 +340,24 @@ func loadLinks(ctx context.Context, tx pgx.Tx, views []View) error {
 		return nil
 	}
 	ids := make([]int64, len(views))
-	byID := make(map[int64]*View, len(views))
 	for i := range views {
-		views[i].Links = []Link{}
 		ids[i] = views[i].ID
-		byID[views[i].ID] = &views[i]
 	}
 	rows, err := tx.Query(ctx, linksSQL, ids)
 	if err != nil {
 		return err
 	}
+	return scanLinks(rows, views)
+}
+
+// scanLinks adds each link row to the views it touches, once per direction.
+func scanLinks(rows pgx.Rows, views []View) error {
 	defer rows.Close()
+	byID := make(map[int64]*View, len(views))
+	for i := range views {
+		views[i].Links = []Link{}
+		byID[views[i].ID] = &views[i]
+	}
 	for rows.Next() {
 		var from, to int64
 		var l Link

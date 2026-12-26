@@ -71,6 +71,7 @@ func newStatus(ref, state string, prov, target, externalID *string) Status {
 type Store interface {
 	Submit(ctx context.Context, s Submission) (Status, Outcome, error)
 	Lookup(ctx context.Context, ref string) (Status, bool, error)
+	List(ctx context.Context, f issue.ListFilter) ([]issue.Summary, error)
 }
 
 const byKeySQL = `SELECT r.request_hash, i.ref, i.state, i.provider, i.target, i.external_id
@@ -190,4 +191,9 @@ func (s *PGStore) Lookup(ctx context.Context, ref string) (Status, bool, error) 
 		return nil
 	})
 	return st, found, err
+}
+
+// List reads issues newest first; see issue.PGStore.List.
+func (s *PGStore) List(ctx context.Context, f issue.ListFilter) ([]issue.Summary, error) {
+	return issue.NewPGStore(s.db).List(ctx, f)
 }

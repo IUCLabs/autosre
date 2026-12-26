@@ -105,6 +105,7 @@ func (m *memStore) Triage(_ context.Context, t incident.Transition) (incident.Vi
 
 type fixture struct {
 	store   *memStore
+	issues  *memIssues
 	metrics *Metrics
 	srv     *httptest.Server
 }
@@ -130,9 +131,10 @@ func newFixtureWith(t *testing.T, state string, users auth.UserVerifier) *fixtur
 	}
 	f := &fixture{
 		store:   &memStore{byRef: map[string]*incident.View{ref: {Ref: ref, AlertStatus: "firing", TriageState: state, TriageActor: "autosre", TriageActorClass: "system"}}},
+		issues:  &memIssues{},
 		metrics: NewMetrics(prometheus.NewRegistry()),
 	}
-	h, err := NewHandler(Options{Tokens: tokens, Store: f.store, Metrics: f.metrics, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: func() time.Time { return clock }})
+	h, err := NewHandler(Options{Tokens: tokens, Store: f.store, Issues: f.issues, Targets: testTargets(t), Metrics: f.metrics, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: func() time.Time { return clock }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,9 +425,10 @@ func TestNewHandlerValidates(t *testing.T) {
 	tokens, _ := auth.NewTokens(map[string]auth.Actor{llmTok: {Name: "investigator", Class: auth.ClassLLM}})
 	m := NewMetrics(prometheus.NewRegistry())
 	for name, o := range map[string]Options{
-		"no tokens":  {Store: &memStore{}, Metrics: m},
-		"no store":   {Tokens: tokens, Metrics: m},
-		"no metrics": {Tokens: tokens, Store: &memStore{}},
+		"no tokens":  {Store: &memStore{}, Issues: &memIssues{}, Metrics: m},
+		"no store":   {Tokens: tokens, Issues: &memIssues{}, Metrics: m},
+		"no issues":  {Tokens: tokens, Store: &memStore{}, Metrics: m},
+		"no metrics": {Tokens: tokens, Store: &memStore{}, Issues: &memIssues{}},
 	} {
 		if _, err := NewHandler(o); err == nil {
 			t.Errorf("%s: accepted", name)

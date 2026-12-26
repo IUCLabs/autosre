@@ -11,6 +11,10 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -18,6 +22,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/IUCLabs/autosre/internal/auth"
+	"github.com/IUCLabs/autosre/internal/dbread"
 	"github.com/IUCLabs/autosre/internal/issue"
 )
 
@@ -28,6 +33,12 @@ const (
 )
 
 const readTimeout = 30 * time.Second
+
+// List limits.
+const (
+	DefaultLimit = 100
+	MaxLimit     = 500
+)
 
 // Request outcomes, also the values of the requests metric's outcome label.
 const (
@@ -64,8 +75,10 @@ type Options struct {
 	Tokens  *auth.Tokens
 	Targets *issue.Targets
 	// Labels are the labels callers may ask for, in their configured spelling.
-	Labels  []string
-	Store   Store
+	Labels []string
+	Store  Store
+	// Reads bounds the list read; share one gate with every other API read.
+	Reads   *dbread.Gate
 	Metrics *Metrics
 	Log     *slog.Logger
 	NewRef  func() (string, error)
@@ -91,6 +104,9 @@ func NewHandler(o Options) (*Handler, error) {
 	if o.NewRef == nil {
 		o.NewRef = NewRef
 	}
+	if o.Reads == nil {
+		o.Reads = dbread.NewGate(0, 0)
+	}
 	h := &Handler{o: o, labels: map[string]string{}}
 	for _, l := range o.Labels {
 		h.labels[strings.ToLower(l)] = l
@@ -111,6 +127,7 @@ func NewRef() (string, error) {
 func (h *Handler) Register(handle func(pattern string, handler http.Handler)) {
 	handle("POST "+CreatePath, http.HandlerFunc(h.create))
 	handle("GET "+StatusPath, http.HandlerFunc(h.status))
+	handle("GET "+CreatePath, http.HandlerFunc(h.list))
 }
 
 type errorBody struct {
@@ -143,7 +160,7 @@ func (h *Handler) authenticated(w http.ResponseWriter, err error, op string) boo
 		h.reject(w, http.StatusForbidden, OutcomeForbidden, "a verified user token in "+auth.UserTokenHeader+" from a permitted user is required", nil)
 	case errors.Is(err, auth.ErrUnavailable):
 		h.o.Log.Warn(op+" refused: identity provider unavailable", "err", err)
-		h.reject(w, http.StatusServiceUnavailable, OutcomeError, "identity provider unavailable", nil)
+		h.reject(w, http.StatusServiceUnavailable, OutcomeError, auth.ErrUnavailable.Error(), nil)
 	default:
 		h.o.Metrics.requests.WithLabelValues(OutcomeUnauthorized).Inc()
 		w.Header().Set("WWW-Authenticate", `Bearer realm="autosre"`)
@@ -306,6 +323,108 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusOK, st)
 	}
+}
+
+// ListResponse is the body of GET /api/v1/issues; Next is the before value for the following page.
+type ListResponse struct {
+	Issues []issue.Summary `json:"issues"`
+	Next   string          `json:"next,omitempty"`
+}
+
+func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
+	if !h.authorized(w, r) {
+		return
+	}
+	f, field, msg := parseList(r.URL.Query())
+	if field != "" {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "invalid request", Fields: []FieldError{{Field: field, Message: msg}}})
+		return
+	}
+	ctx, done, err := h.o.Reads.Enter(r.Context())
+	var out []issue.Summary
+	if err == nil {
+		out, err = h.o.Store.List(ctx, f)
+	}
+	done()
+	switch {
+	case errors.Is(err, issue.ErrUnknownCursor):
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "invalid request", Fields: []FieldError{{Field: "before", Message: "names no issue"}}})
+		return
+	case dbread.TimedOut(err):
+		h.o.Log.Warn("issue list timed out")
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "read timed out or too many reads; retry"})
+		return
+	case err != nil:
+		h.o.Log.Warn("issue list failed")
+		h.o.Log.Debug("issue list error", "err", err)
+		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "store failed"})
+		return
+	}
+	resp := ListResponse{Issues: out}
+	if len(out) == f.Limit {
+		resp.Next = out[len(out)-1].Ref
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+var (
+	listParams = []string{"state", "incident", "provider", "closed", "before", "limit"}
+	providerRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
+)
+
+// parseList rejects unknown and repeated parameters so a typo cannot silently widen the list.
+func parseList(q url.Values) (issue.ListFilter, string, string) {
+	f := issue.ListFilter{Limit: DefaultLimit}
+	for k, vs := range q {
+		if !slices.Contains(listParams, k) {
+			return f, k, "is not a known parameter"
+		}
+		if k != "state" && len(vs) > 1 {
+			return f, k, "may be given once"
+		}
+	}
+	for _, v := range q["state"] {
+		for s := range strings.SplitSeq(v, ",") {
+			if s = strings.TrimSpace(s); !issue.ValidState(s) {
+				return f, "state", "must be one of " + strings.Join(issue.States, ", ")
+			}
+			f.States = append(f.States, s)
+		}
+	}
+	if v := q.Get("incident"); v != "" {
+		if !issue.IncidentRefRE.MatchString(v) {
+			return f, "incident", "must be an incident ref"
+		}
+		f.IncidentRef = v
+	}
+	if v := q.Get("provider"); v != "" {
+		if !providerRE.MatchString(v) {
+			return f, "provider", "must be a provider name"
+		}
+		f.Provider = v
+	}
+	if v := q.Get("closed"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return f, "closed", "must be true or false"
+		}
+		f.Closed = &b
+	}
+	if v := q.Get("before"); v != "" {
+		if !issue.RefRE.MatchString(v) {
+			return f, "before", "must be an issue ref"
+		}
+		f.Before = v
+	}
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > MaxLimit {
+			return f, "limit", "must be 1 to " + strconv.Itoa(MaxLimit)
+		}
+		f.Limit = n
+	}
+	return f, "", ""
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

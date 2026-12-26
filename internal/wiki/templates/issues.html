@@ -1,0 +1,23 @@
+{{define "main"}}
+<h1>Issues</h1>
+<form class="filters" method="get" action="/issues">
+<label>Incident <input type="text" name="incident" value="{{.Query.Get "incident"}}" maxlength="20" placeholder="inc-..."></label>
+<label>Provider <input type="text" name="provider" value="{{.Query.Get "provider"}}" maxlength="32" placeholder="github"></label>
+<label>Closed
+<select name="closed">
+<option value="">any</option>
+<option value="false"{{if eq (.Query.Get "closed") "false"}} selected{{end}}>open</option>
+<option value="true"{{if eq (.Query.Get "closed") "true"}} selected{{end}}>closed</option>
+</select></label>
+<fieldset><legend>State</legend>
+{{$sel := index .Query "state"}}{{range .States}}<label class="check"><input type="checkbox" name="state" value="{{.}}"{{if has $sel .}} checked{{end}}> {{.}}</label>{{end}}
+</fieldset>
+<button type="submit">Filter</button> <a href="/issues">Clear</a>
+</form>
+{{if .Issues}}
+{{template "issuetable" .Issues}}
+{{if .Next}}<p class="pager"><a href="{{.Next}}">Older issues</a></p>{{end}}
+{{else}}
+<p class="empty">No issues match.</p>
+{{end}}
+{{end}}

@@ -20,12 +20,14 @@ AUTOSRE_DATABASE_URL=postgres://autosre:...@localhost:5432/autosre?sslmode=disab
 | `POST /api/v1/alertmanager` | Alertmanager webhook intake (payload version 4); only mounted when `AUTOSRE_WEBHOOK_TOKEN` is set. |
 | `POST /api/v1/issues` | Queue an issue ([Issue API](#issue-api)); only mounted when a provider is configured and an [API token](#api-actors) is set. |
 | `GET /api/v1/issues/{ref}` | Read an issue's state back. |
-| `GET /api/v1/incidents` | List incidents ([Triage API](#triage-api)); mounted when an API token is set. |
+| `GET /api/v1/issues` | List issues ([Issue list](#issue-list)). |
+| `GET /api/v1/incidents` | List and search incidents ([Triage API](#triage-api)); mounted when an API token is set. |
+| `GET /api/v1/incidents/{ref}` | One incident with its timeline, links, issues and suggested issue target ([Incident detail](#incident-detail)). |
 | `POST /api/v1/incidents/{ref}/triage` | Move an incident to a triage state. |
 
 On SIGTERM the server fails readiness but keeps serving for `shutdown_delay`, so probes see the 503 and the Service drops the pod before the listener closes; it then drains in-flight requests for up to `shutdown_timeout`. A second SIGTERM or SIGINT exits immediately. Set the pod's `terminationGracePeriodSeconds` above `shutdown_delay` + `shutdown_timeout`.
 
-The image's entrypoint is the `autosre` binary with no default command (it prints usage and exits 2), matching the ko-built release image; the Deployment must pass `args: ["serve"]`.
+The image's entrypoint is the `autosre` binary with no default command (it prints usage and exits 2), matching the ko-built release image; the Deployment must pass `args: ["serve"]` (or `["wiki"]` for the [wiki](#wiki)).
 
 ## Configure
 
@@ -73,6 +75,10 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `oidc_user_group` | `AUTOSRE_OIDC_USER_GROUP` | required with an issuer; group a user must be in to act through a delegate, e.g. `akP-autosre-user` |
 | `oidc_approver_group` | `AUTOSRE_OIDC_APPROVER_GROUP` | unset; group that makes the user an approver, e.g. `akP-autosre-approver`. Unset: no delegated user approves. |
 | `oidc_ca_file` | `AUTOSRE_OIDC_CA_FILE` | unset; PEM CA added to the system pool for the issuer's TLS; must exist at startup |
+| `wiki_api_url` | `AUTOSRE_WIKI_API_URL` | unset; `autosre wiki` only, required there: http(s) base URL of the autosre API, no query, fragment or credentials |
+| `wiki_api_token_file` | `AUTOSRE_WIKI_API_TOKEN_FILE` | unset; `autosre wiki` only, required there: file holding the wiki's `delegate` token (read once at startup, trimmed, at least 16 characters, never logged) |
+| `wiki_api_timeout` | `AUTOSRE_WIKI_API_TIMEOUT` | `10s` (`1s` to `1m`); bound on each call the wiki makes to the API |
+| `wiki_csrf_key_file` | `AUTOSRE_WIKI_CSRF_KEY_FILE` | unset; `autosre wiki` only, required there: file holding the key the wiki signs its [form tokens](#wiki) with (read once at startup, trimmed, at least 32 characters with no whitespace, never logged; the same on every replica, e.g. `openssl rand -hex 32`) |
 | `leader_election` | `AUTOSRE_LEADER_ELECTION` | `auto` (`auto`: a Lease when running in a cluster, off otherwise; `enabled`: a Lease, startup fails outside a cluster; `disabled`: this process is always leader, for local single-instance runs) |
 | `leader_election_lease` | `AUTOSRE_LEADER_ELECTION_LEASE` | `autosre`; the `coordination.k8s.io` Lease name (DNS subdomain) |
 | `leader_election_namespace` | `AUTOSRE_LEADER_ELECTION_NAMESPACE` | empty (the pod's service account namespace) |
@@ -226,7 +232,7 @@ Only the newest incident for an alert can be reopened from `closed`; reopening a
 | `200` `{"incident": {...}, "changed": true\|false, "issues_released": n, "issues_cancelled": n}` | moved, or already there; the counts appear only when the move released or cancelled held issues |
 | `400` `{"error", "field"}` | body not one JSON object of `state`, `reason`, `expected_state`, `duplicate_of`; unknown state; missing or invalid `reason` (at most 2000 characters, no control characters); `duplicate_of` missing for `duplicate`, given for another state, not an `inc-` ref, the incident itself, or naming no incident |
 | `401` | missing or unknown token, or a delegate's user token failed verification |
-| `403` | the actor's class (or missing approver right) may not set that state, or a delegate sent no user token or one for a user outside `oidc_user_group` |
+| `403` | the actor's class (or missing approver right) may not set that state, or a delegate sent no user token or one for a user outside `oidc_user_group` or whose name is reserved or matches a static actor |
 | `404` | no such incident |
 | `409` | the move is not allowed from the current state, `expected_state` did not match, reopening would give the alert a second open incident or the incident is not the alert's newest, `duplicate_of` would make a cycle, or the incident is already a duplicate of another incident |
 | `503` | the store failed, or a delegate's user token could not be checked because the issuer is unreachable |
@@ -241,10 +247,46 @@ Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_acto
 | `open` | `true`: not `closed`; `false`: `closed` |
 | `alert_status` | `firing` or `resolved` |
 | `stale_wont_fix` | `true`: `wont_fix` incidents set at least 30 days ago whose alert is firing now or fired again after those 30 days, for review |
+| `q` | search text, 1 to 200 characters on one line: matches the incident ref exactly, or appears (case-insensitive, literally; `%` and `_` are not wildcards) in the triage reason or any label or annotation value; keys are not searched |
+| `label` | `name=value`, repeated up to 10 times; every one must be a label with exactly that value |
 | `limit` | 1 to 500, default 100 |
 | `before` | the `next` value of the previous page (an `inc-` ref; one that names no incident is a 400) |
 
-The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields, `created_at` and `links`. A missing or unknown token, or a delegate's missing or failed user token, is `401`; a delegated user outside `oidc_user_group` `403`; an unreachable issuer `503`. Reads are not counted in `autosre_triage_requests_total`.
+The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields, `created_at` and `links`. A missing or unknown token, or a delegate's missing or failed user token, is `401`; a delegated user outside `oidc_user_group`, or one whose name is reserved or matches a static actor, `403`; an unreachable issuer `503`. Reads are not counted in `autosre_triage_requests_total`. Filters combine with AND, and a search pages like any other list. `q` has no index behind it, so a rare term walks the table back from `before` until the page fills.
+
+Reads are bounded so they never starve the processor, triage or the issue writer, which share the database pool: the incident list, incident detail and issue list run read-only, each with a 5 s deadline that is also set as the transaction's `statement_timeout`, and at most half the pool's connections (at least one) serve them at once. A read that waits past its deadline for a slot, or runs past it, gets `503` with `Retry-After: 1`.
+
+### Incident detail
+
+`GET /api/v1/incidents/{ref}` takes any API token, as the list does; it takes no locks and writes nothing (one `REPEATABLE READ, READ ONLY` transaction for the incident, links, timeline and issues).
+
+```json
+{
+  "incident": {"ref": "inc-3f6c...", "alert_status": "firing", "labels": {...}, "annotations": {...}, "triage_state": "investigating", "links": [...], ...},
+  "links_truncated": false,
+  "events": [
+    {"to_state": "new", "actor": "autosre", "actor_class": "system", "created_at": "..."},
+    {"from_state": "new", "to_state": "investigating", "actor": "sam", "actor_class": "human", "reason": "...", "created_at": "..."}
+  ],
+  "events_truncated": false,
+  "issues": [{"ref": "iss-91c2...", "state": "held", "title": "bug: ...", "target": "github:IUCLabs/argocd-apps", ...}],
+  "issues_truncated": false,
+  "suggested": {"target": "github:IUCLabs/argocd-apps", "target_allowed": true, "summary": "Pods restart in a loop"}
+}
+```
+
+- `incident` is the same object the list returns. Its `links` hold every outbound link and the newest 1000 inbound ones; past that `links_truncated` is `true`.
+- `events` is the `incident_events` timeline oldest first; the creation event has no `from_state`. An event made by a person through a [delegate](#delegates) also carries `via` and `subject`. Past 1000 events only the newest 1000 are returned and `events_truncated` is `true`.
+- `issues` are the incident's issues newest first, as in the [issue list](#issue-list), at most 100; past that `issues_truncated` is `true` and `GET /api/v1/issues?incident=<ref>` pages the rest.
+- `suggested` comes from the firing rule's annotations: `target` is `sre_issue_repo` in `provider:path` form (a bare `owner/repo` means `github`), spelt as in `issue_allowed_repos` when listed there; `target_allowed` says whether the issue API would accept it (`false` when no provider is configured, the target is not allowlisted, or the annotation does not parse, in which case `target` is absent). `summary` is `sre_public_summary`, trimmed. Both only pre-fill: a submitted issue is checked and scrubbed like any other.
+
+| Response | When |
+| --- | --- |
+| `200` | the body above |
+| `401` | missing or unknown token, or a delegate's missing or failed user token |
+| `403` | a delegated user outside `oidc_user_group`, or one whose name is reserved or matches a static actor |
+| `404` | not an `inc-` ref, or no such incident |
+| `503` | the store failed, the read timed out (with `Retry-After`), or the OIDC issuer is unreachable for a delegate's user token |
 
 ### Incident links
 
@@ -276,7 +318,7 @@ Every incident the API returns carries `links`, its active links in both directi
 
 ## Issue API
 
-`POST /api/v1/issues` with any [API token](#api-actors) (a [delegate](#delegates) also needs a verified `X-Autosre-User-Token`, here and on `GET`, else `401`/`403`/`503` as for triage) as `Authorization: Bearer <token>` and `Content-Type: application/json` queues an issue. autosre checks every field, scrubs text bound for a public target, renders the body from a fixed layout and creates the issue itself; callers never write to the provider. The body is at most 256 KiB, unknown fields are rejected, and every string is trimmed.
+`POST /api/v1/issues` with any [API token](#api-actors) (a [delegate](#delegates) also needs a verified `X-Autosre-User-Token`, here and on `GET`: without one a submission is `403` and a `GET` `401`; a failed token is `401`, a user outside `oidc_user_group` or with a reserved name `403`, an unreachable issuer `503`) as `Authorization: Bearer <token>` and `Content-Type: application/json` queues an issue. autosre checks every field, scrubs text bound for a public target, renders the body from a fixed layout and creates the issue itself; callers never write to the provider. The body is at most 256 KiB, unknown fields are rejected, and every string is trimmed.
 
 | Field | | Rules |
 | --- | --- | --- |
@@ -304,13 +346,28 @@ No field may hold control or invisible format characters, an HTML comment (`<!--
 | `200` the existing issue's status | same `idempotency_key` and the same request (after trimming, and with the target in canonical form) |
 | `400` `{"error", "fields": [{"field", "message"}]}` | any field invalid, including an unknown `incident_ref`, a target that is unknown, unconfigured or not allowlisted, and `evidence` for a public target; every invalid field is listed |
 | `401` | missing or wrong token, or a delegate's user token failed verification |
-| `403` | a delegate sent no user token, or one for a user outside `oidc_user_group` |
+| `403` | a delegate sent no user token (`401` on a `GET`), or one for a delegated user outside `oidc_user_group` or whose name is reserved or matches a static actor |
 | `409` | same `idempotency_key`, different request |
 | `413`, `415` | body over 256 KiB; not `application/json` |
 | `422` `{"error", "fields"}` | public target and a field failed the scrub; each field names the rule it broke, never the value |
 | `503` | database unavailable, or the OIDC issuer is unreachable for a delegate's user token |
 
 `GET /api/v1/issues/{ref}` returns `{"ref", "state", "target", "provider", "repo", "external_id", "number"}`: `state` is `held`, `pending`, `created`, `failed` or `cancelled`, and `external_id` is the provider's id (for GitHub the issue number, also in `number`). The body is never returned.
+
+### Issue list
+
+`GET /api/v1/issues` takes any API token and lists issues newest first; it is mounted with the rest of the issue API, so only when a provider is configured. Query parameters, all optional; unknown or repeated ones (other than `state`) are a 400:
+
+| Parameter | Meaning |
+| --- | --- |
+| `state` | `held`, `pending`, `created`, `failed`, `cancelled`; comma-separated or repeated |
+| `incident` | an `inc-` ref: that incident's issues |
+| `provider` | a provider name, such as `github` |
+| `closed` | `true`: the issue poller recorded the issue closed; `false`: it did not |
+| `limit` | 1 to 500, default 100 |
+| `before` | the `next` value of the previous page (an `iss-` ref; one that names no issue is a 400) |
+
+The response is `{"issues": [...], "next": "<ref>"}`; `next` is present when the page is full. Each issue shows `ref`, `state`, `target`, `provider`, `repo`, `external_id`, `number`, the rendered `title`, `incident_ref`, `attempts`, `last_error_stage`, `closed_at`, `close_reason`, `created_at` and `updated_at`; never the body. Only issues filed through the API are listed; rows left from the removed alert path have no request to show. A bad parameter is `400` `{"error", "fields": [{"field", "message"}]}`, as for a submission; a read that times out is `503` with `Retry-After` (see [Triage API](#triage-api) on bounded reads). A missing or unknown token, or a delegate's missing or failed user token, is `401`; a delegated user outside `oidc_user_group`, or one whose name is reserved or matches a static actor, `403`; an unreachable issuer `503`.
 
 ```sh
 curl -sS -X POST https://autosre.example/api/v1/issues \
@@ -398,6 +455,41 @@ Both moves go through the triage path: the alert's fingerprint lock, then the in
 3. Add its config and register it in `newProviders` in `cmd/autosre/main.go`; list its targets under its name in `issue_allowed_repos` (and `issue_private_repos`).
 4. To let the [issue poller](#issue-poller) follow its issues, also implement `provider.StatusReader` (`IssueStatus`: closed or not, when, the provider's reason, and whether autosre's own credentials made the close). Without it the provider's incidents are only ever set `fixed` by a person.
 5. Test it against an `httptest` server like `provider/github`; `providertest.Fake` stands in for providers in writer, poller and API tests.
+
+## Wiki
+
+`autosre wiki --config <file>` serves a web UI from the same image, as its own Deployment: incident and issue pages, plus forms to triage an incident and draft an issue for it. It is stateless and holds no database, Vault or GitHub credentials: every page is one call to the autosre API, and every form one write followed by that page, with the wiki's [delegate](#delegates) token. autosre decides every write; the wiki only hides moves the state table never allows a person. It uses `listen_addr`, `log_*`, `shutdown_*` and the `wiki_*` keys from [Configure](#configure); the other keys keep their defaults and are not used.
+
+```
+AUTOSRE_WIKI_API_URL=http://autosre.autosre.svc:8080 \
+AUTOSRE_WIKI_API_TOKEN_FILE=/var/run/secrets/autosre/wiki-token \
+AUTOSRE_WIKI_CSRF_KEY_FILE=/var/run/secrets/autosre/wiki-csrf-key \
+  ./bin/autosre wiki
+```
+
+| Route | Shows |
+| --- | --- |
+| `GET /` | redirects to `/incidents` |
+| `GET /incidents` | incident list newest first, with search (`q`), `label` (`name=value`), `alert_status`, `open` and triage `state` filters, 50 a page; empty fields are dropped and the rest passed to `GET /api/v1/incidents` |
+| `GET /incidents/{ref}` | one incident: alert and triage state, reason, the triage form, suggested issue target and summary, its issues (linked to GitHub when created), the issue draft form, links to other incidents, the timeline, labels and annotations |
+| `POST /incidents/{ref}/triage` | `POST /api/v1/incidents/{ref}/triage` from the triage form, then `303` back to the incident |
+| `POST /incidents/{ref}/issues` | `POST /api/v1/issues` from the draft form, then `303` back to the incident |
+| `GET /issues` | issue list with `state`, `incident`, `provider` and `closed` filters; explains when autosre has no provider and so no issue list |
+| `GET /static/style.css` | the embedded stylesheet |
+| `GET /healthz`, `GET /readyz`, `GET /metrics` | as for `serve`; readiness does not call the API, so a busy autosre shows the busy page rather than taking the wiki out of the Service |
+
+- **Identity.** oauth2-proxy in front of the wiki runs with `--pass-authorization-header`, which sends the user's ID token upstream as `Authorization: Bearer <id_token>`. The wiki forwards it as `X-Autosre-User-Token` next to its own `Authorization: Bearer <delegate token>`. A request with no ID token gets `401` and no API call. The wiki does not verify the token itself; autosre verifies it on every call, reads included (see [Delegates](#delegates)), so the delegate token alone reads nothing and a reader must hold a valid ID token for a user in `oidc_user_group`. oauth2-proxy must request the `offline_access` scope, and the issuer must grant it (in Authentik, add the offline_access scope mapping to the provider), so it holds a refresh token, and run with `--cookie-refresh` shorter than the ID token lifetime, so it refreshes the token before autosre sees it expire.
+- **Triage.** The form offers one button per state a person may set from the current state, by the [state table](#triage-api); `will_fix`, `wont_fix`, `fixed` and reopening `wont_fix` are marked for approvers, since the wiki cannot see the right and autosre refuses others with `403`. It sends `state`, `reason`, `expected_state` (the state the page showed, so a move made meanwhile is refused with `409`) and, for `duplicate` only, `duplicate_of`. Before calling the API the wiki checks the state names, that `needs_info`, `wont_fix` and `duplicate` have a reason, the reason's length (`2000`) and characters, and that `duplicate_of` is another `inc-` ref given only with `duplicate`; it turns the CRLF browsers send into LF. The incident's held issues are listed beside the form: `will_fix` releases them, `wont_fix` or `duplicate` cancels them; when the incident has more issues than the detail read lists, the page says so and links `/issues?incident=<ref>&state=held`.
+- **Issue drafts.** While the incident is `new`, `investigating`, `needs_info` or `will_fix`, a form prefilled with the rule's suggested target and summary submits a `bug` or `feat` for it (`incident_ref` is always the page's incident). Only the chosen kind's fields are sent; list fields take one item per line. The wiki checks the kind, that the target parses as `provider:path`, the title (one line, at most 120 characters), severity, and the length limits; autosre checks the allowlist, required fields and the scrub. Each rendered form carries a random `idempotency_key` (`wiki-<32 hex>`), kept when the page is shown again after an error, so submitting twice or retrying after a timeout files one issue; after a `409` the form gets a fresh key. An issue for an incident that is not `will_fix` is stored `held` ([will_fix gate](#will_fix-gate)). Labels and evidence are not offered yet.
+- **Results.** Success redirects (`303`) to the incident with a flash rebuilt from query parameters (`done`, `to`, `changed`, `released`, `cancelled`, `issue`, `again`). A triage flash is shown only when `to` is the incident's triage state as just read, and an issue flash only when the issue is listed on the incident (its state is taken from that listing), so a crafted link cannot put arbitrary text on the page or claim a move or issue the incident does not show; the counts and `changed`/`again` are still taken from the link. A failed action shows the incident again with the form refilled and a banner: API `400` and `422` (with each field's message; `422` explains the public-target scrub) keep their status, `403` says the account may not do that, `409` says the incident changed or the move conflicts, an issue `404` says autosre has no issue provider, `503` says to try again (naming the identity provider when that is the cause), a timeout is `504` and anything else `502`, the last two warning that the change may have been made. If reading the incident back after a form post gets an API `503`, the busy or unavailable page links back to the incident instead of refreshing itself, which would fetch the form's URL. API `401` gives the sign-in page and a triage `404` the not-found page, as for reads.
+- **CSRF.** Every form carries a token `<expiry>.<HMAC-SHA256>` signed with `wiki_csrf_key_file` over the expiry and the ID token's `sub`, valid for 4 hours. A POST is refused with `403` and no API call when Go's `http.CrossOriginProtection` rejects it (`Sec-Fetch-Site` other than `same-origin` or `none`, or, without it, an `Origin` whose host is not the request's `Host`), when the ID token has no `sub`, or when the token is missing, signed for another user or key, or expired. The wiki reads `sub` without verifying the ID token; autosre verifies it on the write that follows, so a forged `sub` only binds a form to a token autosre refuses. No cookie is set: oauth2-proxy's session cookie is the only one, and the token is stateless, so any replica checks any form. oauth2-proxy must pass the `Host` header through (its default).
+- **Errors.** API `503` with `Retry-After` (a read that timed out) becomes a `503` busy page that passes it on (capped at 60 s) and refreshes itself; API `503` for an unreachable identity provider becomes a `503` page saying so, and any other API `503` a `503` unavailable page, both refreshing every 30 s; a call past `wiki_api_timeout` is `504`; API `401` (an expired or invalid ID token, or a wrong delegate token; autosre does not say which) is a `401` with a link to `/oauth2/sign_out?rd=/`, which clears the oauth2-proxy session so the user signs in afresh, logged as a warning; `403` (a user outside `oidc_user_group`, or one whose name is reserved or matches a static actor) says autosre does not permit the account, with the API's message; `404` and `400` (with the API's message) pass through; anything else is `502`. Redirects from the API are not followed, so the user token never leaves for another host.
+- **Pages.** Server-side `html/template` with templates and CSS embedded; no JavaScript, no external assets; forms are plain `POST`s to the wiki itself (other non-GET requests get `405`), bounded to 640 KiB (an issue draft with every field at its limit in four-byte characters, percent-encoded, fits). Every response carries `Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin` (so browsers without `Sec-Fetch-Site` still send a real `Origin` on a form post; nothing leaves for other sites) and `Cache-Control: no-store`.
+
+| Metric | Labels |
+| --- | --- |
+| `autosre_wiki_api_calls_total` | `page` (`incidents`, `incident`, `issues`, `triage`, `issue`), `outcome` (`ok`, `busy`, `idp_unavailable`, `timeout`, `unauthorized`, `forbidden`, `not_found`, `invalid`, `conflict`, `error`) |
+| `autosre_wiki_forms_rejected_total` | `reason` (`cross_origin`, `missing`, `invalid`, `expired`, `no_subject`); forms refused before any API call |
 
 ## Leader election
 

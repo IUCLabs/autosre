@@ -21,6 +21,7 @@ import (
 
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/config"
+	"github.com/IUCLabs/autosre/internal/dbread"
 	"github.com/IUCLabs/autosre/internal/inbox"
 	"github.com/IUCLabs/autosre/internal/incident"
 	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
@@ -32,6 +33,7 @@ import (
 	"github.com/IUCLabs/autosre/internal/leader"
 	"github.com/IUCLabs/autosre/internal/oidc"
 	"github.com/IUCLabs/autosre/internal/server"
+	"github.com/IUCLabs/autosre/internal/wiki"
 	"github.com/IUCLabs/autosre/migrations"
 )
 
@@ -41,6 +43,7 @@ const usage = `usage: autosre <command> [flags]
 
 commands:
   serve     run the HTTP server (probes, metrics, alert intake, incident and issue apis) after migrating the database
+  wiki      run the web UI, an autosre API client behind oauth2-proxy
   version   print the version
 `
 
@@ -61,6 +64,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "serve":
 		if err := serve(ctx, args[1:], stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			_, _ = fmt.Fprintln(stderr, "autosre:", err)
+			return 1
+		}
+		return 0
+	case "wiki":
+		if err := wikiCmd(ctx, args[1:], stderr); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return 0
 			}
@@ -172,11 +184,16 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := newIncidentAPI(tokens, pool, srv, log); err != nil {
+	reg, targets, err := newTargets(cfg)
+	if err != nil {
 		return err
 	}
-	writer, reg, err := newIssues(cfg, tokens, pool, srv, log)
+	reads := dbread.NewGate(readSlots(pool.Config().MaxConns), dbread.DefaultTimeout)
+	writer, err := newIssues(cfg, tokens, pool, reg, targets, reads, srv, log)
 	if err != nil {
+		return err
+	}
+	if err := newIncidentAPI(tokens, pool, targets, reads, srv, log); err != nil {
 		return err
 	}
 	if writer == nil {
@@ -262,8 +279,8 @@ func newElector(cfg config.Config, reg prometheus.Registerer, log *slog.Logger, 
 	return leader.New(opts)
 }
 
-// newIncidentAPI mounts the incident list and triage endpoints when any api token is set.
-func newIncidentAPI(tokens *auth.Tokens, db incident.Beginner, srv *server.Server, log *slog.Logger) error {
+// newIncidentAPI mounts the incident list, detail and triage endpoints when any api token is set; targets is nil with no provider.
+func newIncidentAPI(tokens *auth.Tokens, db incident.Beginner, targets *issue.Targets, reads *dbread.Gate, srv *server.Server, log *slog.Logger) error {
 	if tokens.Len() == 0 {
 		log.Warn("incident api disabled: no api tokens are set")
 		return nil
@@ -271,6 +288,9 @@ func newIncidentAPI(tokens *auth.Tokens, db incident.Beginner, srv *server.Serve
 	h, err := incidentapi.NewHandler(incidentapi.Options{
 		Tokens:  tokens,
 		Store:   incident.NewTriageStore(db),
+		Issues:  issue.NewPGStore(db),
+		Targets: targets,
+		Reads:   reads,
 		Metrics: incidentapi.NewMetrics(srv.Registry()),
 		Log:     log,
 	})
@@ -281,11 +301,29 @@ func newIncidentAPI(tokens *auth.Tokens, db incident.Beginner, srv *server.Serve
 	return nil
 }
 
-// newIssues builds the providers, the writer and, when a token is set, the issue API; it returns nils when no provider is configured.
-func newIssues(cfg config.Config, tokens *auth.Tokens, db issue.Beginner, srv *server.Server, log *slog.Logger) (*issue.Writer, *provider.Registry, error) {
+// newTargets builds the providers and the one allowlist both APIs check against; both are nil with no provider configured.
+func newTargets(cfg config.Config) (*provider.Registry, *issue.Targets, error) {
 	reg, err := newProviders(cfg)
 	if err != nil || reg == nil {
 		return nil, nil, err
+	}
+	targets, err := issue.NewTargets(reg, cfg.AllowedTargets(), cfg.PrivateTargets())
+	if err != nil {
+		return nil, nil, err
+	}
+	return reg, targets, nil
+}
+
+// readSlots caps API reads at half the pool, so the processor, triage and the issue writer always keep connections.
+func readSlots(maxConns int32) int {
+	return max(1, int(maxConns)/2)
+}
+
+// newIssues builds the writer and, when a token is set, the issue API; it returns nil when no provider is configured.
+func newIssues(cfg config.Config, tokens *auth.Tokens, db issue.Beginner, reg *provider.Registry, targets *issue.Targets, reads *dbread.Gate,
+	srv *server.Server, log *slog.Logger) (*issue.Writer, error) {
+	if reg == nil {
+		return nil, nil
 	}
 	writer, err := issue.NewWriter(issue.Options{
 		Store:           issue.NewPGStore(db),
@@ -299,29 +337,26 @@ func newIssues(cfg config.Config, tokens *auth.Tokens, db issue.Beginner, srv *s
 		Log:             log,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if tokens.Len() == 0 {
 		log.Warn("issue api disabled: no api tokens are set")
-		return writer, reg, nil
-	}
-	targets, err := issue.NewTargets(reg, cfg.AllowedTargets(), cfg.PrivateTargets())
-	if err != nil {
-		return nil, nil, err
+		return writer, nil
 	}
 	h, err := api.NewHandler(api.Options{
 		Tokens:  tokens,
 		Targets: targets,
 		Labels:  cfg.IssueAPILabels,
 		Store:   api.NewPGStore(db),
+		Reads:   reads,
 		Metrics: api.NewMetrics(srv.Registry()),
 		Log:     log,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	h.Register(srv.Handle)
-	return writer, reg, nil
+	return writer, nil
 }
 
 // newProviders registers every configured issue provider; key errors never quote the key.
@@ -352,4 +387,67 @@ func newProviders(cfg config.Config) (*provider.Registry, error) {
 		return nil, err
 	}
 	return provider.NewRegistry(gh)
+}
+
+// wikiCmd serves the wiki; it holds only the delegate token and reaches nothing but the autosre API.
+func wikiCmd(ctx context.Context, args []string, stderr io.Writer) error {
+	fs := flag.NewFlagSet("wiki", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", os.Getenv(config.EnvPrefix+"CONFIG"), "YAML config file (env "+config.EnvPrefix+"CONFIG)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*configPath, os.LookupEnv)
+	if err != nil {
+		return err
+	}
+	if err := cfg.ValidateWiki(); err != nil {
+		return err
+	}
+	log, err := cfg.Logger(os.Stdout)
+	if err != nil {
+		return err
+	}
+	token, err := cfg.WikiAPIToken()
+	if err != nil {
+		return err
+	}
+	key, err := cfg.WikiCSRFKey()
+	if err != nil {
+		return err
+	}
+	srv, err := newWiki(cfg, token, key, log)
+	if err != nil {
+		return err
+	}
+	log.Info("starting autosre wiki", "version", version, "api", cfg.WikiAPIURL)
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	return srv.Serve(ctx, ln)
+}
+
+// newWiki builds the wiki server; readiness does not depend on the API, so a busy autosre shows the busy page instead of no endpoints.
+func newWiki(cfg config.Config, token string, csrfKey []byte, log *slog.Logger) (*server.Server, error) {
+	client, err := wiki.NewClient(cfg.WikiAPIURL, token, cfg.WikiAPITimeout)
+	if err != nil {
+		return nil, err
+	}
+	csrf, err := wiki.NewCSRF(csrfKey, nil)
+	if err != nil {
+		return nil, err
+	}
+	srv := server.New(server.Options{
+		Log:             log,
+		Version:         version,
+		ShutdownDelay:   cfg.ShutdownDelay,
+		ShutdownTimeout: cfg.ShutdownTimeout,
+	})
+	h, err := wiki.NewHandler(wiki.Options{Client: client, CSRF: csrf, Metrics: wiki.NewMetrics(srv.Registry()), Log: log})
+	if err != nil {
+		return nil, err
+	}
+	h.Register(srv.Handle)
+	return srv, nil
 }

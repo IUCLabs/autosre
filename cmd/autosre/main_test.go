@@ -23,6 +23,7 @@ import (
 
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/config"
+	"github.com/IUCLabs/autosre/internal/issue"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/leader"
 	"github.com/IUCLabs/autosre/internal/oidc/oidctest"
@@ -103,12 +104,22 @@ func tokensFor(t *testing.T, cfg config.Config) *auth.Tokens {
 func TestNewIncidentAPI(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	get := func(srv *server.Server) int {
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/incidents", nil))
-		return rec.Code
+		codes := map[int]bool{}
+		for _, p := range []string{"/api/v1/incidents", "/api/v1/incidents/inc-00000000000000aa"} {
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+			codes[rec.Code] = true
+		}
+		if len(codes) != 1 {
+			t.Fatalf("list and detail mounted differently: %v", codes)
+		}
+		for c := range codes {
+			return c
+		}
+		return 0
 	}
 	srv := server.New(server.Options{Log: log})
-	if err := newIncidentAPI(tokensFor(t, config.Default()), &pgfake.DB{}, srv, log); err != nil {
+	if err := newIncidentAPI(tokensFor(t, config.Default()), &pgfake.DB{}, nil, nil, srv, log); err != nil {
 		t.Fatal(err)
 	}
 	if code := get(srv); code != http.StatusNotFound {
@@ -118,7 +129,7 @@ func TestNewIncidentAPI(t *testing.T) {
 	cfg.APIActors = []config.APIActor{{Name: "ben", Class: "human", Approver: true}}
 	cfg.APIActorTokens = map[string]string{"ben": "0123456789abcdef-ben"}
 	srv = server.New(server.Options{Log: log})
-	if err := newIncidentAPI(tokensFor(t, cfg), &pgfake.DB{}, srv, log); err != nil {
+	if err := newIncidentAPI(tokensFor(t, cfg), &pgfake.DB{}, nil, nil, srv, log); err != nil {
 		t.Fatal(err)
 	}
 	if code := get(srv); code != http.StatusUnauthorized {
@@ -128,11 +139,19 @@ func TestNewIncidentAPI(t *testing.T) {
 
 func TestNewIssues(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	build := func(cfg config.Config, tokens *auth.Tokens, db issue.Beginner, srv *server.Server, log *slog.Logger) (*issue.Writer, *provider.Registry, error) {
+		reg, targets, err := newTargets(cfg)
+		if err != nil {
+			return nil, nil, err
+		}
+		w, err := newIssues(cfg, tokens, db, reg, targets, nil, srv, log)
+		return w, reg, err
+	}
 	newSrv := func() *server.Server { return server.New(server.Options{Log: log}) }
 	cfg := config.Default()
 	cfg.APIToken = "0123456789abcdef-api"
 	srv := newSrv()
-	if w, reg, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w != nil || reg != nil || err != nil {
+	if w, reg, err := build(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w != nil || reg != nil || err != nil {
 		t.Fatalf("disabled writer built: %v %v %v", w, reg, err)
 	}
 	if code := apiStatus(srv); code != http.StatusNotFound {
@@ -145,7 +164,7 @@ func TestNewIssues(t *testing.T) {
 	cfg.GitHubAppID, cfg.GitHubInstallationID = "123", 9
 	cfg.GitHubPrivateKey = string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}))
 	srv = newSrv()
-	if w, reg, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w == nil || reg == nil || err != nil {
+	if w, reg, err := build(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w == nil || reg == nil || err != nil {
 		t.Fatalf("env key: %v", err)
 	} else if p, ok := reg.Get("github"); !ok {
 		t.Fatal("github provider not registered")
@@ -157,7 +176,7 @@ func TestNewIssues(t *testing.T) {
 	}
 	cfg.APIToken = ""
 	srv = newSrv()
-	if w, _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w == nil || err != nil {
+	if w, _, err := build(cfg, tokensFor(t, cfg), &pgfake.DB{}, srv, log); w == nil || err != nil {
 		t.Fatalf("writer without api token: %v", err)
 	}
 	if code := apiStatus(srv); code != http.StatusNotFound {
@@ -165,13 +184,13 @@ func TestNewIssues(t *testing.T) {
 	}
 	cfg.APIToken = "0123456789abcdef-api"
 	cfg.IssueAllowedRepos = map[string][]string{"github": {"not-a-repo"}}
-	if _, _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil {
+	if _, _, err := build(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil {
 		t.Fatal("invalid github target accepted")
 	}
 	cfg.IssueAllowedRepos = nil
 	cfg.GitHubPrivateKey = ""
 	cfg.GitHubPrivateKeyFile = filepath.Join(t.TempDir(), "absent.pem")
-	if _, _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil {
+	if _, _, err := build(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil {
 		t.Fatal("missing key file accepted")
 	}
 	p := filepath.Join(t.TempDir(), "bad.pem")
@@ -179,8 +198,17 @@ func TestNewIssues(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.GitHubPrivateKeyFile = p
-	if _, _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil || strings.Contains(err.Error(), "MIIsecret") {
+	if _, _, err := build(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil || strings.Contains(err.Error(), "MIIsecret") {
 		t.Fatalf("bad key: %v", err)
+	}
+}
+
+// API reads always leave connections for the processor, triage and the writer.
+func TestReadSlotsStayBelowThePool(t *testing.T) {
+	for pool, want := range map[int32]int{1: 1, 2: 1, 4: 2, 5: 2, 16: 8} {
+		if got := readSlots(pool); got != want || (pool > 1 && got >= int(pool)) {
+			t.Errorf("pool %d: %d read slots, want %d", pool, got, want)
+		}
 	}
 }
 
@@ -212,6 +240,75 @@ func TestNewTokensWiresUserVerifier(t *testing.T) {
 	}
 	if _, err := newTokens(cfg); err == nil {
 		t.Fatal("accepted a CA file with no certificate")
+	}
+}
+
+func TestWikiRequiresItsSettings(t *testing.T) {
+	t.Setenv("AUTOSRE_CONFIG", "")
+	t.Setenv("AUTOSRE_WIKI_API_URL", "")
+	code, _, stderr := runArgs(t, "wiki")
+	if code != 1 || !strings.Contains(stderr, "wiki_api_url") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	p := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(p, []byte("short-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AUTOSRE_WIKI_API_URL", "http://127.0.0.1:1")
+	t.Setenv("AUTOSRE_WIKI_API_TOKEN_FILE", p)
+	t.Setenv("AUTOSRE_WIKI_CSRF_KEY_FILE", "")
+	code, _, stderr = runArgs(t, "wiki")
+	if code != 1 || !strings.Contains(stderr, "wiki_csrf_key_file") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	key := filepath.Join(t.TempDir(), "csrf")
+	if err := os.WriteFile(key, []byte("short-csrf-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AUTOSRE_WIKI_CSRF_KEY_FILE", key)
+	code, _, stderr = runArgs(t, "wiki")
+	if code != 1 || !strings.Contains(stderr, "wiki_api_token_file") || strings.Contains(stderr, "short-secret") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	if err := os.WriteFile(p, []byte("0123456789abcdef-wiki"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = runArgs(t, "wiki")
+	if code != 1 || !strings.Contains(stderr, "wiki_csrf_key_file") || strings.Contains(stderr, "short-csrf-secret") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	if code, _, stderr := runArgs(t, "wiki", "-h"); code != 0 || !strings.Contains(stderr, "-config") {
+		t.Fatalf("help: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestNewWikiServesProbesAndPages(t *testing.T) {
+	var seen http.Header
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.Header.Clone()
+		_, _ = io.WriteString(w, `{"incidents":[]}`)
+	}))
+	defer api.Close()
+	cfg := config.Default()
+	cfg.WikiAPIURL = api.URL
+	srv, err := newWiki(cfg, "0123456789abcdef-wiki", []byte("0123456789abcdef0123456789abcdef"), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	for path, want := range map[string]int{"/healthz": http.StatusOK, "/readyz": http.StatusOK, "/metrics": http.StatusOK, "/incidents": http.StatusUnauthorized} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != want {
+			t.Fatalf("%s: %d, want %d", path, w.Code, want)
+		}
+	}
+	r := httptest.NewRequest(http.MethodGet, "/incidents", nil)
+	r.Header.Set("Authorization", "Bearer user.id.token")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || seen.Get("Authorization") != "Bearer 0123456789abcdef-wiki" || seen.Get(auth.UserTokenHeader) != "user.id.token" {
+		t.Fatalf("code %d, api saw %v", w.Code, seen)
 	}
 }
 
