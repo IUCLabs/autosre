@@ -48,6 +48,7 @@ const (
 	OutcomeInvalid           = "invalid"
 	OutcomeRejectedSanitiser = "rejected_sanitiser"
 	OutcomeUnauthorized      = "unauthorized"
+	OutcomeForbidden         = "forbidden"
 	OutcomeError             = "error"
 )
 
@@ -60,10 +61,10 @@ type Metrics struct {
 func NewMetrics(reg prometheus.Registerer) *Metrics {
 	m := &Metrics{requests: prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "autosre_issue_api_requests_total",
-		Help: "Issue API requests, by outcome (accepted, duplicate, conflict, invalid, rejected_sanitiser, unauthorized, error).",
+		Help: "Issue API requests, by outcome (accepted, duplicate, conflict, invalid, rejected_sanitiser, unauthorized, forbidden, error).",
 	}, []string{"outcome"})}
 	reg.MustRegister(m.requests)
-	for _, o := range []string{OutcomeAccepted, OutcomeDuplicate, OutcomeConflict, OutcomeInvalid, OutcomeRejectedSanitiser, OutcomeUnauthorized, OutcomeError} {
+	for _, o := range []string{OutcomeAccepted, OutcomeDuplicate, OutcomeConflict, OutcomeInvalid, OutcomeRejectedSanitiser, OutcomeUnauthorized, OutcomeForbidden, OutcomeError} {
 		m.requests.WithLabelValues(o)
 	}
 	return m
@@ -144,6 +145,29 @@ func (h *Handler) authorized(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+// writer authenticates a submission; a delegate needs a verified user token.
+func (h *Handler) writer(w http.ResponseWriter, r *http.Request) bool {
+	a, err := h.o.Tokens.ForWrite(r)
+	switch {
+	case err == nil:
+		if a.Via != "" {
+			h.o.Log.Info("issue submitted via delegate", "actor", a.Name, "via", a.Via)
+		}
+		return true
+	case errors.Is(err, auth.ErrForbidden):
+		h.o.Log.Info("issue request refused: user token", "err", err)
+		h.reject(w, http.StatusForbidden, OutcomeForbidden, "a verified user token in "+auth.UserTokenHeader+" from a permitted user is required", nil)
+	case errors.Is(err, auth.ErrUnavailable):
+		h.o.Log.Warn("issue request refused: identity provider unavailable", "err", err)
+		h.reject(w, http.StatusServiceUnavailable, OutcomeError, "identity provider unavailable", nil)
+	default:
+		h.o.Metrics.requests.WithLabelValues(OutcomeUnauthorized).Inc()
+		w.Header().Set("WWW-Authenticate", `Bearer realm="autosre"`)
+		writeJSON(w, http.StatusUnauthorized, errorBody{Error: "unauthorized"})
+	}
+	return false
+}
+
 func (h *Handler) reject(w http.ResponseWriter, code int, outcome, msg string, fields []FieldError) {
 	h.o.Metrics.requests.WithLabelValues(outcome).Inc()
 	if outcome == OutcomeInvalid || outcome == OutcomeRejectedSanitiser {
@@ -157,7 +181,7 @@ func (h *Handler) reject(w http.ResponseWriter, code int, outcome, msg string, f
 }
 
 func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
-	if !h.authorized(w, r) {
+	if !h.writer(w, r) {
 		return
 	}
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(readTimeout))
