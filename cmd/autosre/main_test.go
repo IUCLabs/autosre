@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -17,8 +18,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"k8s.io/client-go/rest"
+
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/config"
+	"github.com/IUCLabs/autosre/internal/leader"
 	"github.com/IUCLabs/autosre/internal/oidc/oidctest"
 	"github.com/IUCLabs/autosre/internal/pgfake"
 	"github.com/IUCLabs/autosre/internal/server"
@@ -202,5 +207,42 @@ func TestNewTokensWiresUserVerifier(t *testing.T) {
 	}
 	if _, err := newTokens(cfg); err == nil {
 		t.Fatal("accepted a CA file with no certificate")
+	}
+}
+
+func TestNewElectorModes(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	outside := func() (*rest.Config, error) { return nil, rest.ErrNotInCluster }
+	inCluster := func() (*rest.Config, error) { return &rest.Config{Host: "https://10.0.0.1:443"}, nil }
+	cfg := config.Default()
+
+	e, err := newElector(cfg, prometheus.NewRegistry(), log, outside)
+	if err != nil || e.Enabled() {
+		t.Fatalf("auto outside a cluster: enabled=%v err=%v", e != nil && e.Enabled(), err)
+	}
+
+	noToken := func() (*rest.Config, error) {
+		return nil, &fs.PathError{Op: "open", Path: "token", Err: fs.ErrPermission}
+	}
+	if _, err := newElector(cfg, prometheus.NewRegistry(), log, noToken); err == nil {
+		t.Fatal("auto with an unreadable service account token: want error")
+	}
+
+	cfg.LeaderElection = leader.ModeEnabled
+	if _, err := newElector(cfg, prometheus.NewRegistry(), log, outside); err == nil {
+		t.Fatal("enabled outside a cluster: want error")
+	}
+
+	cfg.LeaderElectionNamespace = "autosre"
+	cfg.PodName = "autosre-0"
+	e, err = newElector(cfg, prometheus.NewRegistry(), log, inCluster)
+	if err != nil || !e.Enabled() {
+		t.Fatalf("enabled in cluster: err=%v", err)
+	}
+
+	cfg.LeaderElection = leader.ModeDisabled
+	e, err = newElector(cfg, prometheus.NewRegistry(), log, inCluster)
+	if err != nil || e.Enabled() {
+		t.Fatalf("disabled: err=%v", err)
 	}
 }

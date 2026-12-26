@@ -136,6 +136,8 @@ type TriageRequest struct {
 	State         string `json:"state"`
 	Reason        string `json:"reason,omitempty"`
 	ExpectedState string `json:"expected_state,omitempty"`
+	// DuplicateOf names the incident a move to duplicate duplicates; required for that state and refused for any other.
+	DuplicateOf string `json:"duplicate_of,omitempty"`
 }
 
 // TriageResponse says whether the call moved the incident, and how many held issues the move released or cancelled.
@@ -285,11 +287,16 @@ func (h *Handler) triage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req, field, msg := decodeTriage(http.MaxBytesReader(w, r.Body, maxBody))
+	if field == "" && req.DuplicateOf == ref {
+		field, msg = "duplicate_of", "must name another incident"
+	}
 	if field != "" {
 		h.reject(w, http.StatusBadRequest, OutcomeInvalid, msg, field)
 		return
 	}
-	v, changed, err := h.o.Store.Triage(r.Context(), incident.Transition{Ref: ref, To: req.State, Reason: req.Reason, Expect: req.ExpectedState, Actor: a})
+	v, changed, err := h.o.Store.Triage(r.Context(), incident.Transition{
+		Ref: ref, To: req.State, Reason: req.Reason, Expect: req.ExpectedState, DuplicateOf: req.DuplicateOf, Actor: a,
+	})
 	switch {
 	case errors.Is(err, incident.ErrNotFound):
 		h.reject(w, http.StatusNotFound, OutcomeNotFound, "not found", "")
@@ -302,6 +309,11 @@ func (h *Handler) triage(w http.ResponseWriter, r *http.Request) {
 		h.reject(w, http.StatusConflict, OutcomeConflict, "cannot move to "+req.State+" from the current state", "state")
 	case errors.Is(err, incident.ErrStale):
 		h.reject(w, http.StatusConflict, OutcomeConflict, "incident is not in expected_state", "expected_state")
+	case errors.Is(err, incident.ErrTargetRequired), errors.Is(err, incident.ErrTargetUnexpected), errors.Is(err, incident.ErrTargetSelf),
+		errors.Is(err, incident.ErrTargetNotFound):
+		h.reject(w, http.StatusBadRequest, OutcomeInvalid, err.Error(), "duplicate_of")
+	case errors.Is(err, incident.ErrTargetCycle), errors.Is(err, incident.ErrTargetChanged):
+		h.reject(w, http.StatusConflict, OutcomeConflict, err.Error(), "duplicate_of")
 	case errors.Is(err, incident.ErrConflict):
 		h.reject(w, http.StatusConflict, OutcomeConflict, "only the newest incident for this alert can be reopened, and only while no other is open", "")
 	case err != nil:
@@ -314,7 +326,7 @@ func (h *Handler) triage(w http.ResponseWriter, r *http.Request) {
 	default:
 		h.o.Metrics.requests.WithLabelValues(OutcomeChanged).Inc()
 		h.o.Metrics.transitions.WithLabelValues(req.State, string(a.Class)).Inc()
-		h.o.Log.Info("incident triaged", "ref", ref, "to", req.State, "actor", a.Name, "actor_class", a.Class, "via", a.Via,
+		h.o.Log.Info("incident triaged", "ref", ref, "to", req.State, "duplicate_of", req.DuplicateOf, "actor", a.Name, "actor_class", a.Class, "via", a.Via,
 			"issues_released", v.IssuesReleased, "issues_cancelled", v.IssuesCancelled)
 		writeJSON(w, http.StatusOK, TriageResponse{Incident: v, Changed: true, IssuesReleased: v.IssuesReleased, IssuesCancelled: v.IssuesCancelled})
 	}
@@ -334,12 +346,13 @@ func decodeTriage(body io.Reader) (TriageRequest, string, string) {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
-		return req, "body", "must be one JSON object with state, reason and expected_state"
+		return req, "body", "must be one JSON object with state, reason, expected_state and duplicate_of"
 	}
 	if dec.More() {
 		return req, "body", "has data after the JSON object"
 	}
 	req.State, req.Reason, req.ExpectedState = strings.TrimSpace(req.State), strings.TrimSpace(req.Reason), strings.TrimSpace(req.ExpectedState)
+	req.DuplicateOf = strings.TrimSpace(req.DuplicateOf)
 	switch {
 	case req.State == "":
 		return req, "state", "is required"
@@ -347,6 +360,12 @@ func decodeTriage(body io.Reader) (TriageRequest, string, string) {
 		return req, "state", "must be one of " + strings.Join(incident.TriageStates, ", ")
 	case req.ExpectedState != "" && !incident.ValidState(req.ExpectedState):
 		return req, "expected_state", "must be one of " + strings.Join(incident.TriageStates, ", ")
+	case req.State == incident.TriageDuplicate && req.DuplicateOf == "":
+		return req, "duplicate_of", "is required for duplicate"
+	case req.State != incident.TriageDuplicate && req.DuplicateOf != "":
+		return req, "duplicate_of", "is only allowed with state duplicate"
+	case req.DuplicateOf != "" && !incident.RefRE.MatchString(req.DuplicateOf):
+		return req, "duplicate_of", "must be an incident ref"
 	case utf8.RuneCountInString(req.Reason) > MaxReason:
 		return req, "reason", "must be at most " + strconv.Itoa(MaxReason) + " characters"
 	case !cleanText(req.Reason):
