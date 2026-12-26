@@ -410,8 +410,9 @@ Exactly one replica should report `autosre_leader 1`; alert on `sum(autosre_lead
 
 `migrations/NNNN_*.sql` are embedded and applied at startup under a Postgres advisory lock, so replicas can start together. Every `CREATE` must be `IF NOT EXISTS`-guarded.
 
-Migration `0009` adds `issues.closed_at`, `close_reason` and `polled_at` for the [issue poller](#issue-poller), a check that only a `created` issue has a `closed_at`, and indexes for the poll walk and the close sweep. Existing issues start unpolled and open; the first passes read them. Every statement is guarded, so a re-run is a no-op.
 Migration `0012` adds nullable `via` and `subject` to `incident_events` and `triage_via` and `triage_subject` to `incidents`, each pair set together or not at all; existing rows keep both empty.
+
+Migration `0009` adds `issues.closed_at`, `close_reason` and `polled_at` for the [issue poller](#issue-poller), a check that only a `created` issue has a `closed_at`, and indexes for the poll walk and the close sweep. Existing issues start unpolled and open; the first passes read them. Every statement is guarded, so a re-run is a no-op.
 
 Migration `0008` adds `incident_links` and links every existing incident whose previous incident for the same alert is `closed` as `recurrence_of` it, citing its creation event where it has one; a re-run adds nothing. Existing `duplicate` incidents get no `duplicate_of` link, since none was recorded; repeating `duplicate` with `duplicate_of` adds it.
 
