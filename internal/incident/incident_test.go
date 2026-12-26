@@ -174,9 +174,11 @@ type memState struct {
 	failOn    string
 	healed    []int64
 	closures  []string
+	// recurs maps an incident id to the closed incident it recurs.
+	recurs map[int64]int64
 }
 
-func newMemState() *memState { return &memState{marked: map[int64]*int64{}} }
+func newMemState() *memState { return &memState{marked: map[int64]*int64{}, recurs: map[int64]int64{}} }
 
 func (m *memState) lock(_ context.Context, fp string) error {
 	m.locks = append(m.locks, fp)
@@ -225,6 +227,20 @@ func (m *memState) update(_ context.Context, inc *Incident) error {
 func (m *memState) healCreated(_ context.Context, id int64) error {
 	m.healed = append(m.healed, id)
 	return m.fail("heal")
+}
+
+func (m *memState) linkRecurrence(_ context.Context, id, prev int64) error {
+	if err := m.fail("link"); err != nil {
+		return err
+	}
+	if _, ok := m.recurs[id]; ok {
+		return errors.New("duplicate key value violates unique constraint incident_links_one_recurrence_of")
+	}
+	if !m.incidents[prev-1].Closed() || m.incidents[prev-1].Fingerprint != m.incidents[id-1].Fingerprint {
+		return errors.New("recurrence of an incident that is not the alert's closed one")
+	}
+	m.recurs[id] = prev
+	return nil
 }
 
 func (m *memState) closeDuplicate(_ context.Context, id int64, reason string) error {
@@ -380,6 +396,9 @@ func TestProcessGroupClosedAndReopened(t *testing.T) {
 	if len(m.incidents) != 2 || m.incidents[1].TriageState != TriageNew {
 		t.Fatalf("refire after closed: %+v", m.incidents)
 	}
+	if !reflect.DeepEqual(m.recurs, map[int64]int64{2: 1}) {
+		t.Fatalf("recurrence links = %v, want 2 recurrence_of 1", m.recurs)
+	}
 	m.incidents[1].TriageState = TriageClosed
 	m.incidents[0].TriageState = TriageInvestigating
 	got := m.run(t, []Event{withID(firing(at(3*time.Hour)), 5)})
@@ -470,6 +489,10 @@ func TestProcessGroupRefireOnDuplicateOpensNew(t *testing.T) {
 		t.Fatal("refire rows not linked to the new incident")
 	}
 
+	if !reflect.DeepEqual(m.recurs, map[int64]int64{2: 1}) {
+		t.Fatalf("incident opened after the closed duplicate not linked recurrence_of it: %v", m.recurs)
+	}
+
 	if r := m.incidents[0].ResolvedAt; r == nil || !r.Equal(end) {
 		t.Fatalf("resolved duplicate's resolved_at changed: %v", r)
 	}
@@ -483,6 +506,31 @@ func TestProcessGroupRefireOnDuplicateOpensNew(t *testing.T) {
 	}
 	if inc := m.incidents[1]; inc.State != StateResolved || inc.ResolvedAt == nil || !inc.ResolvedAt.Equal(at(3*time.Hour)) {
 		t.Fatalf("firing duplicate closed on a new episode was not resolved at its start: %+v", inc)
+	}
+	if !reflect.DeepEqual(m.recurs, map[int64]int64{2: 1, 3: 2}) {
+		t.Fatalf("recurrence links = %v", m.recurs)
+	}
+}
+
+// Only an incident opened after a closed one is a recurrence: the first incident and refires that attach link nothing.
+func TestProcessGroupRecurrenceOnlyAfterClosed(t *testing.T) {
+	end := at(5 * time.Minute)
+	m := newMemState()
+	m.run(t, []Event{withID(firing(t0), 1), withID(resolvedEv(t0, &end), 2)})
+	m.run(t, []Event{withID(firing(at(time.Hour)), 3)})
+	m.incidents[0].TriageState = TriageWontFix
+	m.run(t, []Event{withID(firing(at(2*time.Hour)), 4)})
+	if len(m.incidents) != 1 || len(m.recurs) != 0 {
+		t.Fatalf("linked without a closed predecessor: %+v %v", m.incidents, m.recurs)
+	}
+	m.incidents[0].TriageState = TriageClosed
+	m.run(t, []Event{withID(firing(at(3*time.Hour)), 5), withID(firing(at(4*time.Hour)), 6)})
+	if len(m.incidents) != 2 || !reflect.DeepEqual(m.recurs, map[int64]int64{2: 1}) {
+		t.Fatalf("refire after closed: %+v %v", m.incidents, m.recurs)
+	}
+	m.run(t, []Event{withID(firing(at(3*time.Hour)), 7)})
+	if !reflect.DeepEqual(m.recurs, map[int64]int64{2: 1}) {
+		t.Fatalf("replay linked again: %v", m.recurs)
 	}
 }
 
@@ -515,6 +563,12 @@ func TestProcessGroupStopsOnStoreError(t *testing.T) {
 	if _, _, err := processGroup(context.Background(), m, []Event{withID(resolvedEv(t0, nil), 2)}, now); err == nil {
 		t.Fatal("update error swallowed")
 	}
+	m.incidents[0].TriageState = TriageClosed
+	m.failOn = "link"
+	if _, _, err := processGroup(context.Background(), m, []Event{withID(firing(at(time.Hour)), 3)}, now); err == nil {
+		t.Fatal("link error swallowed")
+	}
+	m.incidents[0].TriageState = TriageNew
 	m.failOn = "heal"
 	if _, _, err := processGroup(context.Background(), m, []Event{withID(resolvedEv(t0, nil), 2)}, now); err == nil {
 		t.Fatal("heal error swallowed")

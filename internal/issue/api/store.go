@@ -77,9 +77,10 @@ const byKeySQL = `SELECT r.request_hash, i.ref, i.state, i.provider, i.target, i
 FROM issue_requests r JOIN issues i ON i.id = r.issue_id
 WHERE r.idempotency_key = $1`
 
-// incidentGateSQL key-share locks the incident so a concurrent triage, which takes the row FOR UPDATE, either sees this
-// issue when it releases or cancels held ones, or has already committed the state this reads.
-const incidentGateSQL = `SELECT id, triage_state = 'will_fix' FROM incidents WHERE ref = $1 FOR KEY SHARE`
+// incidentGateSQL share-locks the incident so a concurrent triage, which takes the row FOR NO KEY UPDATE, either sees this
+// issue when it releases or cancels held ones, or has already committed the state this reads; FOR KEY SHARE would not
+// conflict with that lock.
+const incidentGateSQL = `SELECT id, triage_state = 'will_fix' FROM incidents WHERE ref = $1 FOR SHARE`
 
 const insertIssueSQL = `INSERT INTO issues (ref, provider, target, incident_id, state) VALUES ($1, $2, $3, $4, $5) RETURNING id`
 

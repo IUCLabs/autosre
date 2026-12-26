@@ -44,7 +44,7 @@ FROM incidents
 WHERE fingerprint = $1
 ORDER BY triage_state = 'closed', id DESC
 LIMIT 1
-FOR UPDATE`
+FOR NO KEY UPDATE`
 
 // insertSQL gives every incident an opaque public ref that issue API callers link to. admitted_at is the processor's
 // now, the clock storm windows are counted on and holds run on.
@@ -55,6 +55,11 @@ RETURNING id`
 // createdEventSQL records the incident's first triage state, so its audit trail starts at creation.
 const createdEventSQL = `INSERT INTO incident_events (incident_id, from_state, to_state, actor, actor_class)
 VALUES ($1, NULL, 'new', $2, $3)`
+
+// recurrenceSQL links a new incident to the closed one it follows for the same alert, citing its creation event.
+const recurrenceSQL = `INSERT INTO incident_links (from_incident_id, to_incident_id, kind, actor, actor_class, event_id)
+SELECT $1, $2, 'recurrence_of', $3, $4,
+       (SELECT e.id FROM incident_events e WHERE e.incident_id = $1 AND e.from_state IS NULL ORDER BY e.id LIMIT 1)`
 
 // healCreatedSQL gives an incident inserted by a pre-triage replica during a rolling deploy its missing creation event.
 const healCreatedSQL = `INSERT INTO incident_events (incident_id, from_state, to_state, actor, actor_class, created_at)
@@ -99,6 +104,7 @@ type stateTx interface {
 	insert(ctx context.Context, inc *Incident, now time.Time) (int64, error)
 	update(ctx context.Context, inc *Incident) error
 	healCreated(ctx context.Context, id int64) error
+	linkRecurrence(ctx context.Context, id, prev int64) error
 	closeDuplicate(ctx context.Context, id int64, reason string) error
 	markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error
 	admit(ctx context.Context, rule string, now time.Time) (admission, error)
@@ -192,6 +198,11 @@ func (s pgState) update(ctx context.Context, inc *Incident) error {
 
 func (s pgState) healCreated(ctx context.Context, id int64) error {
 	_, err := s.tx.Exec(ctx, healCreatedSQL, id, auth.System.Name, string(auth.System.Class))
+	return err
+}
+
+func (s pgState) linkRecurrence(ctx context.Context, id, prev int64) error {
+	_, err := s.tx.Exec(ctx, recurrenceSQL, id, prev, auth.System.Name, string(auth.System.Class))
 	return err
 }
 
@@ -297,6 +308,12 @@ func processGroup(ctx context.Context, st stateTx, events []Event, now time.Time
 					return nil, 0, err
 				}
 				next.ID = id
+				// Apply only opens an incident after a closed one, so cur is the previous incident this one recurs.
+				if cur != nil {
+					if err := st.linkRecurrence(ctx, id, cur.ID); err != nil {
+						return nil, 0, err
+					}
+				}
 			} else {
 				if err := st.update(ctx, next); err != nil {
 					return nil, 0, err

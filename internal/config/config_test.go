@@ -153,6 +153,13 @@ func TestLoadErrors(t *testing.T) {
 		"huge max attempts":       {env: map[string]string{"AUTOSRE_ISSUE_MAX_ATTEMPTS": "1001"}, want: "issue_max_attempts"},
 		"bad max attempts env":    {env: map[string]string{"AUTOSRE_ISSUE_MAX_ATTEMPTS": "ten"}, want: "AUTOSRE_ISSUE_MAX_ATTEMPTS"},
 		"removed opened_resolved": {file: "issue_opened_resolved: true\n", want: "issue_opened_resolved"},
+		"bad leader mode":         {file: "leader_election: on\n", want: "leader_election"},
+		"bad leader mode env":     {env: map[string]string{"AUTOSRE_LEADER_ELECTION": "yes"}, want: "leader_election"},
+		"bad lease name":          {file: "leader_election_lease: Auto_SRE\n", want: "leader_election_lease"},
+		"empty lease name":        {file: "leader_election_lease: \"\"\n", want: "leader_election_lease"},
+		"bad lease namespace":     {file: "leader_election_namespace: a.b\n", want: "leader_election_namespace"},
+		"bad pod name":            {env: map[string]string{"AUTOSRE_POD_NAME": "Pod A"}, want: "AUTOSRE_POD_NAME"},
+		"pod name in yaml":        {file: "pod_name: a\n", want: "pod_name"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -423,6 +430,24 @@ func TestAPIActorsInvalid(t *testing.T) {
 				t.Fatalf("error quotes a token: %v", err)
 			}
 		})
+	}
+}
+
+func TestLeaderSettings(t *testing.T) {
+	p := writeFile(t, "leader_election: enabled\nleader_election_lease: autosre-test\nleader_election_namespace: sre\n")
+	cfg, err := Load(p, env(map[string]string{
+		"AUTOSRE_LEADER_ELECTION": "disabled",
+		"AUTOSRE_POD_NAME":        " autosre-7d9f-abcde\n",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LeaderElection != "disabled" || cfg.LeaderElectionLease != "autosre-test" || cfg.LeaderElectionNamespace != "sre" || cfg.PodName != "autosre-7d9f-abcde" {
+		t.Fatalf("leader values not applied: %+v", cfg)
+	}
+	d := Default()
+	if d.LeaderElection != "auto" || d.LeaderElectionLease != "autosre" || d.LeaderElectionNamespace != "" {
+		t.Fatalf("leader defaults = %q %q %q", d.LeaderElection, d.LeaderElectionLease, d.LeaderElectionNamespace)
 	}
 }
 

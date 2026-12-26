@@ -121,7 +121,7 @@ func TestPGStoreSubmitStandaloneQueued(t *testing.T) {
 }
 
 func TestIncidentGateLocksTheIncident(t *testing.T) {
-	if !strings.Contains(incidentGateSQL, "FOR KEY SHARE") || !strings.Contains(incidentGateSQL, "triage_state = 'will_fix'") {
+	if !strings.HasSuffix(incidentGateSQL, "FOR SHARE") || !strings.Contains(incidentGateSQL, "triage_state = 'will_fix'") {
 		t.Fatalf("gate must read will_fix under a lock that waits for triage: %s", incidentGateSQL)
 	}
 }

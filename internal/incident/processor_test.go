@@ -211,7 +211,7 @@ func TestClaimSkipsLockedUnprocessedRows(t *testing.T) {
 			t.Errorf("claimSQL lacks %q", want)
 		}
 	}
-	if !strings.Contains(latestSQL, "FOR UPDATE") || !strings.Contains(latestSQL, "ORDER BY triage_state = 'closed', id DESC") {
+	if !strings.Contains(latestSQL, "FOR NO KEY UPDATE") || !strings.Contains(latestSQL, "ORDER BY triage_state = 'closed', id DESC") {
 		t.Error("latestSQL must lock the open incident row, else the newest")
 	}
 }
