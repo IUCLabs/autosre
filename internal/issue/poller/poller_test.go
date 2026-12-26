@@ -442,3 +442,31 @@ func TestRunStopsOnCancel(t *testing.T) {
 		t.Fatal("Run did not return after cancel")
 	}
 }
+
+func TestRecordContextOutlivesCancelOnlyForGrace(t *testing.T) {
+	old := recordGrace
+	recordGrace = 50 * time.Millisecond
+	t.Cleanup(func() { recordGrace = old })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	dctx, dcancel := recordContext(ctx)
+	defer dcancel()
+	if _, ok := dctx.Deadline(); !ok {
+		t.Fatal("record context has no deadline")
+	}
+	cancel()
+	if dctx.Err() != nil {
+		t.Fatal("record context cancelled with its parent, before the grace")
+	}
+	select {
+	case <-dctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("record context outlived the grace after cancellation")
+	}
+
+	live, lcancel := recordContext(context.Background())
+	lcancel()
+	if live.Err() == nil {
+		t.Fatal("cancel func did not end the record context")
+	}
+}
