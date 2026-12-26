@@ -38,14 +38,19 @@ type Options struct {
 	Interval    time.Duration
 	BatchSize   int
 	MaxAttempts int
-	Metrics     *Metrics
-	Log         *slog.Logger
+	// BreakerFailures provider failures in a row open its circuit for BreakerCooldown.
+	BreakerFailures int
+	BreakerCooldown time.Duration
+	Metrics         *Metrics
+	Log             *slog.Logger
+	Now             func() time.Time
 }
 
 // Writer turns pending issue rows into provider issues; any number of replicas may run one.
 type Writer struct {
 	o           Options
 	workTimeout time.Duration
+	circuits    *breakers
 }
 
 // NewWriter builds a Writer; it does nothing until Run.
@@ -62,10 +67,20 @@ func NewWriter(o Options) (*Writer, error) {
 	if o.MaxAttempts <= 0 {
 		o.MaxAttempts = DefaultMaxAttempts
 	}
+	if o.BreakerFailures <= 0 {
+		o.BreakerFailures = DefaultBreakerFailures
+	}
+	if o.BreakerCooldown <= 0 {
+		o.BreakerCooldown = DefaultBreakerCooldown
+	}
 	if o.Log == nil {
 		o.Log = slog.Default()
 	}
-	return &Writer{o: o, workTimeout: workTimeout}, nil
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	circuits := newBreakers(o.BreakerFailures, o.BreakerCooldown, o.Providers.Names(), o.Metrics)
+	return &Writer{o: o, workTimeout: workTimeout, circuits: circuits}, nil
 }
 
 // Run writes immediately and then every interval until ctx is cancelled.
@@ -123,11 +138,12 @@ func (w *Writer) RunOnce(ctx context.Context) int {
 	return done
 }
 
-// blocked lists registered providers that are rate limited now or were during this pass.
+// blocked lists registered providers that are rate limited now or were during this pass, or whose circuit is open.
 func (w *Writer) blocked(limited map[string]bool) []string {
 	var out []string
+	now := w.o.Now()
 	for _, n := range w.o.Providers.Names() {
-		if p, _ := w.o.Providers.Get(n); limited[n] || p.BlockedFor() > 0 {
+		if p, _ := w.o.Providers.Get(n); limited[n] || p.BlockedFor() > 0 || !w.circuits.allow(n, now) {
 			out = append(out, n)
 		}
 	}
@@ -162,6 +178,7 @@ func (w *Writer) handle(parent context.Context, j Job, token string) bool {
 	if j.Attempts > 1 {
 		id, found, err := p.FindByMarker(ctx, j.Target.Path, j.Ref, j.FirstAttemptAt.Add(-searchSkew))
 		if err != nil {
+			w.observe(parent, p.Name(), err)
 			// A search cut short by shutdown or the work timeout never ran, so it must not cost the row its last chance.
 			if w.exhausted(j) && retryAfter(err) == 0 && parent.Err() == nil && ctx.Err() == nil {
 				w.o.Metrics.errors.WithLabelValues(provider.StageSearch).Inc()
@@ -172,11 +189,16 @@ func (w *Writer) handle(parent context.Context, j Job, token string) bool {
 			return w.fail(parent, log, j, token, provider.StageSearch, err)
 		}
 		if found {
+			w.observe(parent, p.Name(), nil)
 			if w.record(parent, log, j, token, id) {
 				w.o.Metrics.recovered.WithLabelValues(p.Name()).Inc()
 				log.Info("issue recovered by marker", "external_id", id)
 			}
 			return false
+		}
+		if w.exhausted(j) {
+			// The search answered, so the provider's health counts even though no create follows.
+			w.observe(parent, p.Name(), nil)
 		}
 	}
 
@@ -190,6 +212,7 @@ func (w *Writer) handle(parent context.Context, j Job, token string) bool {
 		in.Labels = append([]string{w.o.Label}, slices.DeleteFunc(slices.Clone(j.Labels), func(l string) bool { return l == w.o.Label })...)
 	}
 	id, err := p.Create(ctx, j.Target.Path, in)
+	w.observe(parent, p.Name(), err)
 	if err != nil {
 		return w.fail(parent, log, j, token, provider.StageCreate, err)
 	}
