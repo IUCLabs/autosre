@@ -30,6 +30,7 @@ import (
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/issue/provider/github"
 	"github.com/IUCLabs/autosre/internal/leader"
+	"github.com/IUCLabs/autosre/internal/oidc"
 	"github.com/IUCLabs/autosre/internal/server"
 	"github.com/IUCLabs/autosre/migrations"
 )
@@ -166,7 +167,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	tokens, err := auth.NewTokens(cfg.APITokens())
+	tokens, err := newTokens(cfg)
 	if err != nil {
 		return err
 	}
@@ -210,6 +211,31 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	defer wg.Wait()
 	defer stopBg()
 	return srv.Serve(ctx, ln)
+}
+
+// newTokens builds the API actors and, when oidc is configured, the verifier delegates' user tokens go through.
+func newTokens(cfg config.Config) (*auth.Tokens, error) {
+	tokens, err := auth.NewTokens(cfg.APITokens())
+	if err != nil || !cfg.OIDCEnabled() {
+		return tokens, err
+	}
+	v, err := oidc.New(oidc.Config{
+		IssuerURL:     cfg.OIDCIssuerURL,
+		Audience:      cfg.OIDCAudience,
+		GroupsClaim:   cfg.OIDCGroupsClaim,
+		UserGroup:     cfg.OIDCUserGroup,
+		ApproverGroup: cfg.OIDCApproverGroup,
+		CAFile:        cfg.OIDCCAFile,
+	})
+	if err != nil {
+		return nil, err
+	}
+	reserved := []string{config.LegacyAPIActor}
+	for _, a := range cfg.APIActors {
+		reserved = append(reserved, a.Name)
+	}
+	tokens.SetUserVerifier(v, reserved...)
+	return tokens, nil
 }
 
 // newElector builds the Lease elector, or a pass-through one when election is off or auto mode runs outside a cluster.

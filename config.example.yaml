@@ -33,12 +33,24 @@ issue_api_labels:
   - bug
   - enhancement
 # API callers; each needs AUTOSRE_API_TOKEN_<NAME>. Only a human approver may set will_fix or wont_fix.
+# A delegate (e.g. the wiki) reads alone and writes only as the person in its X-Autosre-User-Token; it needs oidc_issuer_url.
 api_actors: []
 #  - name: ben
 #    class: human
 #    approver: true
 #  - name: investigator
 #    class: llm
+#  - name: wiki
+#    class: delegate
+# OIDC issuer for delegates' user tokens; unset disables them.
+oidc_issuer_url: ""
+#oidc_issuer_url: https://identity.unkin.net/application/o/autosre/
+#oidc_audience: autosre
+oidc_groups_claim: ak_groups
+#oidc_user_group: akP-autosre-user
+#oidc_approver_group: akP-autosre-approver
+# Extra PEM CA for the issuer's TLS.
+#oidc_ca_file: /etc/autosre/ca.pem
 # auto: a coordination.k8s.io Lease in-cluster, off outside one; enabled; disabled (single instance).
 # Only the leader polls Alertmanager, writes issues and polls issue states; the identity is AUTOSRE_POD_NAME, else the hostname.
 leader_election: auto

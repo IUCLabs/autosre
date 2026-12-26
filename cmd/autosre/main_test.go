@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -24,6 +25,7 @@ import (
 	"github.com/IUCLabs/autosre/internal/config"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/leader"
+	"github.com/IUCLabs/autosre/internal/oidc/oidctest"
 	"github.com/IUCLabs/autosre/internal/pgfake"
 	"github.com/IUCLabs/autosre/internal/server"
 )
@@ -179,6 +181,37 @@ func TestNewIssues(t *testing.T) {
 	cfg.GitHubPrivateKeyFile = p
 	if _, _, err := newIssues(cfg, tokensFor(t, cfg), &pgfake.DB{}, newSrv(), log); err == nil || strings.Contains(err.Error(), "MIIsecret") {
 		t.Fatalf("bad key: %v", err)
+	}
+}
+
+func TestNewTokensWiresUserVerifier(t *testing.T) {
+	is := oidctest.New(t)
+	cfg := config.Default()
+	cfg.APIActors = []config.APIActor{{Name: "wiki", Class: "delegate"}, {Name: "ben", Class: "human", Approver: true}}
+	cfg.APIActorTokens = map[string]string{"wiki": "0123456789abcdef-wiki"}
+	cfg.OIDCIssuerURL, cfg.OIDCAudience, cfg.OIDCUserGroup, cfg.OIDCApproverGroup = is.URL, oidctest.Audience, oidctest.UserGroup, oidctest.ApproverGroup
+	tok, err := newTokens(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	r.Header.Set("Authorization", "Bearer 0123456789abcdef-wiki")
+	r.Header.Set(auth.UserTokenHeader, is.Token(t, "alice", oidctest.UserGroup, oidctest.ApproverGroup))
+	if a, err := tok.ForWrite(r); err != nil || a != (auth.Actor{Name: "alice", Class: auth.ClassHuman, Approver: true, Via: "wiki", Subject: "sub-alice"}) {
+		t.Fatalf("got %+v %v", a, err)
+	}
+	for _, name := range []string{"ben", config.LegacyAPIActor} {
+		r.Header.Set(auth.UserTokenHeader, is.Token(t, name, oidctest.UserGroup, oidctest.ApproverGroup))
+		if a, err := tok.ForWrite(r); !errors.Is(err, auth.ErrForbidden) {
+			t.Fatalf("user named %s: got %+v %v, want forbidden", name, a, err)
+		}
+	}
+	cfg.OIDCCAFile = filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(cfg.OIDCCAFile, []byte("not pem"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newTokens(cfg); err == nil {
+		t.Fatal("accepted a CA file with no certificate")
 	}
 }
 
