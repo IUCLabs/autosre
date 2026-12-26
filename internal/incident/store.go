@@ -78,6 +78,20 @@ const closeDuplicateSQL = `WITH closed AS (
 INSERT INTO incident_events (incident_id, from_state, to_state, actor, actor_class, reason, created_at)
 SELECT id, 'duplicate', 'closed', $3, $4, $2, triage_at FROM closed`
 
+// reopenFixedSQL moves a fixed incident back to investigating and records the event in one statement.
+const reopenFixedSQL = `WITH moved AS (
+    UPDATE incidents
+    SET triage_state = 'investigating', triage_reason = $2, triage_actor = $3, triage_actor_class = $4, triage_via = NULL, triage_subject = NULL,
+        triage_at = now(), updated_at = now()
+    WHERE id = $1 AND triage_state = 'fixed'
+    RETURNING id, triage_at
+)
+INSERT INTO incident_events (incident_id, from_state, to_state, actor, actor_class, reason, created_at)
+SELECT id, 'fixed', 'investigating', $3, $4, $2, triage_at FROM moved`
+
+// FixedRefireReason is recorded when a new episode reopens a fixed incident.
+const FixedRefireReason = "alert refired after fixed"
+
 // DuplicateRefireReason is recorded when a new episode closes a duplicate incident.
 const DuplicateRefireReason = "new alert episode after duplicate"
 
@@ -107,6 +121,7 @@ type stateTx interface {
 	healCreated(ctx context.Context, id int64) error
 	linkRecurrence(ctx context.Context, id, prev int64) error
 	closeDuplicate(ctx context.Context, id int64, reason string) error
+	reopenFixed(ctx context.Context, id int64, reason string) error
 	markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error
 	admit(ctx context.Context, rule string, now time.Time) (admission, error)
 	deferEvent(ctx context.Context, inboxID int64, a admission) error
@@ -218,6 +233,17 @@ func (s pgState) closeDuplicate(ctx context.Context, id int64, reason string) er
 	return nil
 }
 
+func (s pgState) reopenFixed(ctx context.Context, id int64, reason string) error {
+	tag, err := s.tx.Exec(ctx, reopenFixedSQL, id, reason, auth.System.Name, string(auth.System.Class))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("fixed incident changed during reopen")
+	}
+	return nil
+}
+
 func (s pgState) markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error {
 	var id any
 	if incidentID != nil {
@@ -277,6 +303,16 @@ func processGroup(ctx context.Context, st stateTx, events []Event, now time.Time
 			}
 			cur = cur.clone()
 			cur.TriageState = TriageClosed
+		}
+		if cur != nil && cur.RefiresFixed(ev) {
+			if err := CheckTransition(cur.TriageState, TriageInvestigating, auth.System, FixedRefireReason); err != nil {
+				return nil, 0, err
+			}
+			if err := st.reopenFixed(ctx, cur.ID, FixedRefireReason); err != nil {
+				return nil, 0, err
+			}
+			cur = cur.clone()
+			cur.TriageState = TriageInvestigating
 		}
 		if cur != nil && cur.Unresolved(ev) {
 			next := cur.resolvedAt(ev.StartsAt)

@@ -29,6 +29,7 @@ const (
 	StageCreate   = "create"
 	StageRecord   = "record"
 	StageProvider = "provider"
+	StagePoll     = "poll"
 )
 
 // Error is a failed provider call; it never carries a response body, which could echo request data.
@@ -116,6 +117,26 @@ type Provider interface {
 	FindByMarker(ctx context.Context, path, ref string, since time.Time) (string, bool, error)
 	// BlockedFor is how long the provider refuses calls after a rate limit; the writer claims none of its rows meanwhile.
 	BlockedFor() time.Duration
+}
+
+// Status is what a provider reports about one issue.
+type Status struct {
+	Closed   bool
+	ClosedAt time.Time
+	// Reason is the provider's close reason, such as completed or not_planned, or ReasonDeleted.
+	Reason string
+	// BySelf means autosre's own credentials made the close, which the poller ignores: only someone else closing it counts.
+	BySelf bool
+}
+
+// ReasonDeleted is the close reason of an issue the provider no longer has; it can never be closed, so it counts as closed.
+const ReasonDeleted = "deleted"
+
+// StatusReader is implemented by providers whose issues the poller can follow. Like Provider, implementations return
+// *Error and report rate limits through BlockedFor.
+type StatusReader interface {
+	// IssueStatus reports the issue with the provider's id, as Create returned it.
+	IssueStatus(ctx context.Context, path, id string) (Status, error)
 }
 
 // Registry maps provider names to configured providers.

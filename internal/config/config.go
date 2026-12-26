@@ -47,7 +47,7 @@ type Config struct {
 	PollTimeout         time.Duration `yaml:"poll_timeout"`
 	PollReceiver        string        `yaml:"poll_receiver"`
 
-	// IncidentCooldown is unused; it is still accepted so configs written for earlier releases load.
+	// IncidentCooldown is how long a fixed incident's alert must stay resolved before autosre closes it; 0 closes it at the next poll.
 	IncidentCooldown time.Duration `yaml:"incident_cooldown"`
 	IncidentInterval time.Duration `yaml:"incident_interval"`
 	// StormWindow, StormRuleLimit and StormGlobalLimit cap new incidents per alertname and overall within the window.
@@ -65,6 +65,8 @@ type Config struct {
 	GitHubTimeout    time.Duration `yaml:"github_timeout"`
 	IssueLabel       string        `yaml:"issue_label"`
 	IssueInterval    time.Duration `yaml:"issue_interval"`
+	// IssuePollInterval is how often the issue poller reads issue states and moves incidents to fixed or closed.
+	IssuePollInterval time.Duration `yaml:"issue_poll_interval"`
 	// IssueMaxAttempts caps how often the writer tries a row before failing it; rate-limit waits do not count.
 	IssueMaxAttempts int `yaml:"issue_max_attempts"`
 	// IssueBreakerFailures provider failures in a row open its circuit for IssueBreakerCooldown.
@@ -138,6 +140,10 @@ const minWebhookTokenLen = 16
 // minDuration catches unit typos such as 30ns or 30ms meant as seconds.
 const minDuration = time.Second
 
+// minIssuePollInterval keeps each replica's issue reads, up to 50 a pass, at most 1500 an hour, so two replicas stay
+// within GitHub's 5000 until leader election gates the poller to one.
+const minIssuePollInterval = 2 * time.Minute
+
 // Default returns the configuration used when neither file nor environment
 // sets a field.
 func Default() Config {
@@ -153,6 +159,7 @@ func Default() Config {
 		PollTimeout:         10 * time.Second,
 
 		IncidentInterval: 10 * time.Second,
+		IncidentCooldown: time.Hour,
 		StormWindow:      10 * time.Minute,
 		StormRuleLimit:   5,
 		StormGlobalLimit: 20,
@@ -162,6 +169,7 @@ func Default() Config {
 		IssueAllowedRepos: map[string][]string{"github": {"IUCLabs/argocd-apps"}},
 		IssueLabel:        "sre-incident",
 		IssueInterval:     30 * time.Second,
+		IssuePollInterval: 5 * time.Minute,
 		IssueMaxAttempts:  20,
 
 		IssueBreakerFailures: 5,
@@ -278,15 +286,17 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		}
 	}
 	for name, dst := range map[string]*time.Duration{
-		"SHUTDOWN_DELAY":         &cfg.ShutdownDelay,
-		"SHUTDOWN_TIMEOUT":       &cfg.ShutdownTimeout,
+		"GITHUB_TIMEOUT":         &cfg.GitHubTimeout,
+		"INCIDENT_COOLDOWN":      &cfg.IncidentCooldown,
+		"INCIDENT_INTERVAL":      &cfg.IncidentInterval,
+		"ISSUE_BREAKER_COOLDOWN": &cfg.IssueBreakerCooldown,
+		"ISSUE_INTERVAL":         &cfg.IssueInterval,
+		"ISSUE_POLL_INTERVAL":    &cfg.IssuePollInterval,
 		"POLL_INTERVAL":          &cfg.PollInterval,
 		"POLL_TIMEOUT":           &cfg.PollTimeout,
-		"INCIDENT_INTERVAL":      &cfg.IncidentInterval,
-		"GITHUB_TIMEOUT":         &cfg.GitHubTimeout,
-		"ISSUE_INTERVAL":         &cfg.IssueInterval,
+		"SHUTDOWN_DELAY":         &cfg.ShutdownDelay,
+		"SHUTDOWN_TIMEOUT":       &cfg.ShutdownTimeout,
 		"STORM_WINDOW":           &cfg.StormWindow,
-		"ISSUE_BREAKER_COOLDOWN": &cfg.IssueBreakerCooldown,
 	} {
 		if err := envDuration(lookup, name, dst); err != nil {
 			return err
@@ -585,6 +595,9 @@ func (c Config) validateIssues() error {
 	if c.IssueInterval < minDuration {
 		return fmt.Errorf("issue_interval must be at least %s, got %s", minDuration, c.IssueInterval)
 	}
+	if c.IssuePollInterval < minIssuePollInterval {
+		return fmt.Errorf("issue_poll_interval must be at least %s, got %s", minIssuePollInterval, c.IssuePollInterval)
+	}
 	if c.IssueMaxAttempts < 1 || c.IssueMaxAttempts > maxIssueAttempts {
 		return fmt.Errorf("issue_max_attempts must be 1 to %d, got %d", maxIssueAttempts, c.IssueMaxAttempts)
 	}
@@ -635,9 +648,15 @@ func (c Config) validateActors() error {
 	return nil
 }
 
+// maxIncidentCooldown catches unit slips such as 30h meant as 30m, which would hold fixed incidents open for days.
+const maxIncidentCooldown = 7 * 24 * time.Hour
+
 func (c Config) validateIncidents() error {
 	if c.IncidentInterval < minDuration {
 		return fmt.Errorf("incident_interval must be at least %s, got %s", minDuration, c.IncidentInterval)
+	}
+	if c.IncidentCooldown != 0 && (c.IncidentCooldown < minDuration || c.IncidentCooldown > maxIncidentCooldown) {
+		return fmt.Errorf("incident_cooldown must be 0 or between %s and %s, got %s", minDuration, maxIncidentCooldown, c.IncidentCooldown)
 	}
 	if c.StormWindow < minStormWindow || c.StormWindow > maxStormWindow {
 		return fmt.Errorf("storm_window must be between %s and %s, got %s", minStormWindow, maxStormWindow, c.StormWindow)

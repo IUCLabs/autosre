@@ -102,6 +102,10 @@ type Client struct {
 	token    string
 	tokenExp time.Time
 
+	// botMu guards bot only; it is never held across a request.
+	botMu sync.Mutex
+	bot   string
+
 	gate         sync.Mutex
 	blockedUntil time.Time
 	nextCreate   time.Time
@@ -354,7 +358,7 @@ func (c *Client) do(ctx context.Context, stage, method, path string, q url.Value
 			return nil
 		}
 		if status == http.StatusUnauthorized && stage != StageToken {
-			c.dropToken()
+			c.dropToken(bearer)
 		}
 		last := attempt >= c.maxRetries || ctx.Err() != nil
 		switch {
@@ -383,23 +387,35 @@ func (c *Client) do(ctx context.Context, stage, method, path string, q url.Value
 }
 
 func transportErr(status int, err error) error {
-	if errors.Is(err, errStatus) {
+	if errors.Is(err, errStatus) && !errors.Is(err, errIssueDeleted) {
 		return nil
 	}
 	return err
 }
 
-// dropToken forgets a token GitHub rejected, so the next call mints a fresh one.
-func (c *Client) dropToken() {
+// dropToken forgets the cached installation token when GitHub rejected it, so the next call mints a fresh one; a
+// rejected App JWT, or a token already replaced, leaves the cache alone.
+func (c *Client) dropToken(rejected string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.token = ""
+	if c.token == rejected {
+		c.token = ""
+	}
 }
 
 var (
 	errStatus     = errors.New("unexpected status")
 	errValidation = fmt.Errorf("%w: validation failed", errStatus)
+	// errIssueDeleted is a 410 whose message says the issue was deleted; GitHub also answers 410 when a repo has issues disabled.
+	errIssueDeleted = fmt.Errorf("%w: issue was deleted", errStatus)
 )
+
+func issueDeleted(body []byte) bool {
+	var v struct {
+		Message string `json:"message"`
+	}
+	return json.Unmarshal(body, &v) == nil && strings.Contains(strings.ToLower(v.Message), "issue was deleted")
+}
 
 var fieldCodes = map[string]bool{"missing": true, "missing_field": true, "invalid": true, "already_exists": true, "unprocessable": true}
 
@@ -456,6 +472,9 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		if resp.StatusCode == http.StatusUnprocessableEntity && validationFailed(snippet) {
 			return resp.StatusCode, 0, errValidation
+		}
+		if resp.StatusCode == http.StatusGone && issueDeleted(snippet) {
+			return resp.StatusCode, 0, errIssueDeleted
 		}
 		return resp.StatusCode, c.rateLimitWait(resp, snippet), errStatus
 	}

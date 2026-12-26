@@ -26,6 +26,7 @@ import (
 	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
 	"github.com/IUCLabs/autosre/internal/issue"
 	"github.com/IUCLabs/autosre/internal/issue/api"
+	issuepoller "github.com/IUCLabs/autosre/internal/issue/poller"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/issue/provider/github"
 	"github.com/IUCLabs/autosre/internal/leader"
@@ -174,12 +175,24 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	if err := newIncidentAPI(tokens, pool, srv, log); err != nil {
 		return err
 	}
-	writer, err := newIssues(cfg, tokens, pool, srv, log)
+	writer, reg, err := newIssues(cfg, tokens, pool, srv, log)
 	if err != nil {
 		return err
 	}
 	if writer == nil {
 		log.Warn("issue writer and api disabled: no issue provider is configured (github_app_id is not set)")
+	}
+	issuePoller, err := issuepoller.New(issuepoller.Options{
+		Store:     issue.NewPGStore(pool),
+		Incidents: incident.NewTriageStore(pool),
+		Providers: reg,
+		Interval:  cfg.IssuePollInterval,
+		Cooldown:  cfg.IncidentCooldown,
+		Metrics:   issuepoller.NewMetrics(srv.Registry()),
+		Log:       log,
+	})
+	if err != nil {
+		return err
 	}
 
 	elector, err := newElector(cfg, srv.Registry(), log, rest.InClusterConfig)
@@ -188,6 +201,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 	// Only the leader polls and writes; intake, the processor and the APIs run on every replica.
 	elector.Add("alertmanager-poller", poller.Run)
+	elector.Add("issue-poller", issuePoller.Run)
 	if writer != nil {
 		elector.Add("issue-writer", writer.Run)
 	}
@@ -267,11 +281,11 @@ func newIncidentAPI(tokens *auth.Tokens, db incident.Beginner, srv *server.Serve
 	return nil
 }
 
-// newIssues builds the providers, the writer and, when a token is set, the issue API; it returns nil when no provider is configured.
-func newIssues(cfg config.Config, tokens *auth.Tokens, db issue.Beginner, srv *server.Server, log *slog.Logger) (*issue.Writer, error) {
+// newIssues builds the providers, the writer and, when a token is set, the issue API; it returns nils when no provider is configured.
+func newIssues(cfg config.Config, tokens *auth.Tokens, db issue.Beginner, srv *server.Server, log *slog.Logger) (*issue.Writer, *provider.Registry, error) {
 	reg, err := newProviders(cfg)
 	if err != nil || reg == nil {
-		return nil, err
+		return nil, nil, err
 	}
 	writer, err := issue.NewWriter(issue.Options{
 		Store:           issue.NewPGStore(db),
@@ -285,15 +299,15 @@ func newIssues(cfg config.Config, tokens *auth.Tokens, db issue.Beginner, srv *s
 		Log:             log,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if tokens.Len() == 0 {
 		log.Warn("issue api disabled: no api tokens are set")
-		return writer, nil
+		return writer, reg, nil
 	}
 	targets, err := issue.NewTargets(reg, cfg.AllowedTargets(), cfg.PrivateTargets())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	h, err := api.NewHandler(api.Options{
 		Tokens:  tokens,
@@ -304,10 +318,10 @@ func newIssues(cfg config.Config, tokens *auth.Tokens, db issue.Beginner, srv *s
 		Log:     log,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	h.Register(srv.Handle)
-	return writer, nil
+	return writer, reg, nil
 }
 
 // newProviders registers every configured issue provider; key errors never quote the key.
