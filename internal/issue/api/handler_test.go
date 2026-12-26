@@ -28,13 +28,14 @@ import (
 
 const (
 	testToken         = "0123456789abcdef-api"
+	wikiToken         = "0123456789abcdef-wiki"
 	acceptedIncident  = "inc-00000000000000aa"
 	undecidedIncident = "inc-00000000000000cc"
 )
 
 func testTokens(t *testing.T) *auth.Tokens {
 	t.Helper()
-	tok, err := auth.NewTokens(map[string]auth.Actor{testToken: {Name: "investigator", Class: auth.ClassLLM}})
+	tok, err := auth.NewTokens(map[string]auth.Actor{testToken: {Name: "investigator", Class: auth.ClassLLM}, wikiToken: {Name: "wiki", Class: auth.ClassDelegate}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,10 +174,21 @@ type fixture struct {
 	reg     *provider.Registry
 	metrics *Metrics
 	refs    int
+	// userTok is sent as the user token header on every request when set.
+	userTok string
 }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
+	return newFixtureWith(t, nil)
+}
+
+func newFixtureWith(t *testing.T, users auth.UserVerifier) *fixture {
+	t.Helper()
+	tokens := testTokens(t)
+	if users != nil {
+		tokens.SetUserVerifier(users)
+	}
 	now := func() time.Time { return time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC) }
 	f := &fixture{t: t, db: newMemDB(now), gh: providertest.New("github", now), wiki: providertest.New("wiki", now)}
 	f.gh.Caps.Labels = true
@@ -195,7 +207,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f.metrics = NewMetrics(prometheus.NewRegistry())
 	h, err := NewHandler(Options{
-		Tokens: testTokens(t), Targets: targets, Labels: []string{"bug", "Enhancement", "priority/high"}, Store: f.db, Metrics: f.metrics,
+		Tokens: tokens, Targets: targets, Labels: []string{"bug", "Enhancement", "priority/high"}, Store: f.db, Metrics: f.metrics,
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		NewRef: func() (string, error) {
 			f.refs++
@@ -235,6 +247,9 @@ func (f *fixture) do(method, path, token, ctype string, body []byte) reply {
 	}
 	if ctype != "" {
 		req.Header.Set("Content-Type", ctype)
+	}
+	if f.userTok != "" {
+		req.Header.Set(auth.UserTokenHeader, f.userTok)
 	}
 	resp, err := f.srv.Client().Do(req)
 	if err != nil {

@@ -82,6 +82,13 @@ type Config struct {
 	// APIActorTokens maps actor name to token; env only.
 	APIActorTokens map[string]string `yaml:"-"`
 
+	// OIDCIssuerURL enables verifying the user tokens delegates forward; a delegate actor needs it.
+	OIDCIssuerURL     string `yaml:"oidc_issuer_url"`
+	OIDCAudience      string `yaml:"oidc_audience"`
+	OIDCGroupsClaim   string `yaml:"oidc_groups_claim"`
+	OIDCUserGroup     string `yaml:"oidc_user_group"`
+	OIDCApproverGroup string `yaml:"oidc_approver_group"`
+	OIDCCAFile        string `yaml:"oidc_ca_file"`
 	// LeaderElection is auto (a Lease when in-cluster), enabled or disabled.
 	LeaderElection          string `yaml:"leader_election"`
 	LeaderElectionLease     string `yaml:"leader_election_lease"`
@@ -118,6 +125,9 @@ func (c Config) APITokens() map[string]auth.Actor {
 	}
 	return m
 }
+
+// OIDCEnabled reports whether delegates may act for people.
+func (c Config) OIDCEnabled() bool { return c.OIDCIssuerURL != "" }
 
 // IssuesEnabled reports whether the GitHub issue writer runs.
 func (c Config) IssuesEnabled() bool { return c.GitHubAppID != "" }
@@ -157,6 +167,7 @@ func Default() Config {
 		IssueBreakerFailures: 5,
 		IssueBreakerCooldown: 5 * time.Minute,
 
+		OIDCGroupsClaim:     "ak_groups",
 		LeaderElection:      leader.ModeAuto,
 		LeaderElectionLease: "autosre",
 	}
@@ -252,6 +263,18 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	} {
 		if err := envInt(lookup, name, dst); err != nil {
 			return err
+		}
+	}
+	for name, dst := range map[string]*string{
+		"OIDC_ISSUER_URL":     &cfg.OIDCIssuerURL,
+		"OIDC_AUDIENCE":       &cfg.OIDCAudience,
+		"OIDC_GROUPS_CLAIM":   &cfg.OIDCGroupsClaim,
+		"OIDC_USER_GROUP":     &cfg.OIDCUserGroup,
+		"OIDC_APPROVER_GROUP": &cfg.OIDCApproverGroup,
+		"OIDC_CA_FILE":        &cfg.OIDCCAFile,
+	} {
+		if v, ok := lookup(EnvPrefix + name); ok && v != "" {
+			*dst = strings.TrimSpace(v)
 		}
 	}
 	for name, dst := range map[string]*time.Duration{
@@ -445,7 +468,39 @@ func (c Config) Validate() error {
 	if err := c.validateLeader(); err != nil {
 		return err
 	}
-	return c.validateIssues()
+	if err := c.validateIssues(); err != nil {
+		return err
+	}
+	return c.validateOIDC()
+}
+
+func (c Config) validateOIDC() error {
+	if !c.OIDCEnabled() {
+		if c.OIDCAudience != "" || c.OIDCUserGroup != "" || c.OIDCApproverGroup != "" || c.OIDCCAFile != "" {
+			return errors.New("oidc_issuer_url must be set when any other oidc setting is")
+		}
+		for _, a := range c.APIActors {
+			if a.Class == string(auth.ClassDelegate) {
+				return fmt.Errorf("api actor %s is a delegate, which needs oidc_issuer_url", a.Name)
+			}
+		}
+		return nil
+	}
+	u, err := url.Parse(c.OIDCIssuerURL)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return errors.New("oidc_issuer_url must be an https URL without query, fragment or credentials")
+	}
+	for key, v := range map[string]string{"oidc_audience": c.OIDCAudience, "oidc_groups_claim": c.OIDCGroupsClaim, "oidc_user_group": c.OIDCUserGroup} {
+		if strings.TrimSpace(v) == "" {
+			return fmt.Errorf("%s must be set when oidc_issuer_url is", key)
+		}
+	}
+	if c.OIDCCAFile != "" {
+		if _, err := os.Stat(c.OIDCCAFile); err != nil {
+			return fmt.Errorf("oidc_ca_file: %w", err)
+		}
+	}
+	return nil
 }
 
 var (

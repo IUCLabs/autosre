@@ -81,7 +81,7 @@ func (s *pgServer) db(t *testing.T, migs ...string) *pgxpool.Pool {
 	return pool
 }
 
-var allMigrations = []string{"0001_meta.sql", "0002_inbox.sql", "0003_incidents.sql", "0004_issues.sql", "0005_issue_requests.sql", "0006_triage.sql", "0007_will_fix_gate.sql", "0008_incident_links.sql", "0010_storm_limits.sql"}
+var allMigrations = []string{"0001_meta.sql", "0002_inbox.sql", "0003_incidents.sql", "0004_issues.sql", "0005_issue_requests.sql", "0006_triage.sql", "0007_will_fix_gate.sql", "0008_incident_links.sql", "0010_storm_limits.sql", "0012_oidc.sql"}
 
 func applyMigrations(t *testing.T, db *pgxpool.Pool, names ...string) {
 	t.Helper()
@@ -246,6 +246,40 @@ func TestIntegrationTriage(t *testing.T) {
 		if got := scalar[string](t, db, `SELECT string_agg(coalesce(from_state, '-') || '>' || to_state, ',' ORDER BY id) FROM incident_events WHERE incident_id = $1`, id); got != "->new,new>investigating" {
 			t.Fatalf("events = %s", got)
 		}
+	})
+
+	t.Run("0012 stores a delegated person's via and subject, and clears them on a direct move", func(t *testing.T) {
+		db := srv.db(t, allMigrations...)
+		id := seed(t, db, "fp-oidc", StateOpen, time.Now().UTC(), nil, "inc-0000000000000051")
+		s := NewTriageStore(db)
+		alice := auth.Actor{Name: "alice", Class: auth.ClassHuman, Approver: true, Via: "wiki", Subject: "sub-alice"}
+		v, _, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000051", To: TriageWillFix, Actor: alice})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v.TriageVia != "wiki" || v.TriageSubject != "sub-alice" {
+			t.Fatalf("returned view = %+v", v)
+		}
+		if got := scalar[string](t, db, `SELECT format('%s:%s:%s', triage_actor, triage_via, triage_subject) FROM incidents WHERE id = $1`, id); got != "alice:wiki:sub-alice" {
+			t.Fatalf("incident = %s", got)
+		}
+		listed, err := s.List(ctx, Filter{Limit: 10, Now: time.Now()})
+		if err != nil || len(listed) != 1 || listed[0].TriageVia != "wiki" || listed[0].TriageSubject != "sub-alice" {
+			t.Fatalf("listed = %+v %v", listed, err)
+		}
+		if _, _, err := s.Triage(ctx, Transition{Ref: "inc-0000000000000051", To: TriageFixed, Actor: auth.Actor{Name: "ben", Class: auth.ClassHuman, Approver: true}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := scalar[string](t, db, `SELECT string_agg(format('%s:%s:%s:%s', to_state, actor, coalesce(via, '-'), coalesce(subject, '-')), ',' ORDER BY id) FROM incident_events WHERE incident_id = $1 AND from_state IS NOT NULL`, id); got != "will_fix:alice:wiki:sub-alice,fixed:ben:-:-" {
+			t.Fatalf("events = %s", got)
+		}
+		if got := scalar[string](t, db, `SELECT format('%s:%s:%s', triage_actor, coalesce(triage_via, '-'), coalesce(triage_subject, '-')) FROM incidents WHERE id = $1`, id); got != "ben:-:-" {
+			t.Fatalf("incident after direct move = %s", got)
+		}
+		if _, err := db.Exec(ctx, `INSERT INTO incident_events (incident_id, to_state, actor, actor_class, via) VALUES ($1, 'fixed', 'x', 'human', 'wiki')`, id); err == nil {
+			t.Fatal("via without subject accepted")
+		}
+		applyMigrations(t, db, "0012_oidc.sql")
 	})
 
 	t.Run("refire on a firing duplicate resolves and closes it and opens a new incident", func(t *testing.T) {
