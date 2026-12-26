@@ -163,6 +163,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 		Interval: cfg.IncidentInterval,
 		Metrics:  incident.NewMetrics(srv.Registry()),
 		Log:      log,
+		Storm:    &incident.StormLimits{Window: cfg.StormWindow, RuleLimit: cfg.StormRuleLimit, GlobalLimit: cfg.StormGlobalLimit},
 	})
 	if err != nil {
 		return err
@@ -287,13 +288,15 @@ func newIssues(cfg config.Config, tokens *auth.Tokens, db issue.Beginner, srv *s
 		return nil, nil, err
 	}
 	writer, err := issue.NewWriter(issue.Options{
-		Store:       issue.NewPGStore(db),
-		Providers:   reg,
-		Label:       cfg.IssueLabel,
-		Interval:    cfg.IssueInterval,
-		MaxAttempts: cfg.IssueMaxAttempts,
-		Metrics:     issue.NewMetrics(srv.Registry()),
-		Log:         log,
+		Store:           issue.NewPGStore(db),
+		Providers:       reg,
+		Label:           cfg.IssueLabel,
+		Interval:        cfg.IssueInterval,
+		MaxAttempts:     cfg.IssueMaxAttempts,
+		BreakerFailures: cfg.IssueBreakerFailures,
+		BreakerCooldown: cfg.IssueBreakerCooldown,
+		Metrics:         issue.NewMetrics(srv.Registry()),
+		Log:             log,
 	})
 	if err != nil {
 		return nil, nil, err
