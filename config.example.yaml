@@ -1,0 +1,62 @@
+listen_addr: ":8080"
+log_level: info
+log_format: json
+shutdown_delay: 5s
+shutdown_timeout: 30s
+webhook_max_body_bytes: 4194304
+alertmanager_urls:
+  - http://vmalertmanager-main-0.vmalertmanager-main.observability.svc:9093
+  - http://vmalertmanager-main-1.vmalertmanager-main.observability.svc:9093
+poll_interval: 1m
+poll_timeout: 10s
+poll_receiver: ""
+incident_interval: 10s
+# How long a fixed incident's alert must stay resolved before the issue poller closes it.
+incident_cooldown: 1h
+# Issue writer and API: the GitHub provider is off until github_app_id is set; the key comes from a file or AUTOSRE_GITHUB_PRIVATE_KEY.
+# The issue and triage APIs need at least one api_actors entry (token in AUTOSRE_API_TOKEN_<NAME>).
+github_app_id: ""
+github_api_url: https://api.github.com
+github_timeout: 10s
+issue_label: sre-incident
+issue_interval: 30s
+issue_max_attempts: 20
+issue_poll_interval: 5m
+# Targets API callers may file to, keyed by provider.
+issue_allowed_repos:
+  github:
+    - IUCLabs/argocd-apps
+# Targets whose issues may carry evidence and skip the public scrub, keyed by provider.
+issue_private_repos: {}
+# Labels API callers may ask for, besides issue_label which every issue gets.
+issue_api_labels:
+  - bug
+  - enhancement
+# API callers; each needs AUTOSRE_API_TOKEN_<NAME>. Only a human approver may set will_fix or wont_fix.
+# A delegate (e.g. the wiki) reads and writes only as the person in its X-Autosre-User-Token; it needs oidc_issuer_url.
+api_actors: []
+#  - name: ben
+#    class: human
+#    approver: true
+#  - name: investigator
+#    class: llm
+#  - name: wiki
+#    class: delegate
+# OIDC issuer for delegates' user tokens; unset disables them.
+oidc_issuer_url: ""
+#oidc_issuer_url: https://identity.unkin.net/application/o/autosre/
+#oidc_audience: autosre
+oidc_groups_claim: ak_groups
+#oidc_user_group: akP-autosre-user
+#oidc_approver_group: akP-autosre-approver
+# Extra PEM CA for the issuer's TLS.
+#oidc_ca_file: /etc/autosre/ca.pem
+# `autosre wiki` only: the API it reads and the file holding its delegate token.
+#wiki_api_url: http://autosre.autosre.svc:8080
+#wiki_api_token_file: /var/run/secrets/autosre/wiki-token
+wiki_api_timeout: 10s
+# auto: a coordination.k8s.io Lease in-cluster, off outside one; enabled; disabled (single instance).
+# Only the leader polls Alertmanager, writes issues and polls issue states; the identity is AUTOSRE_POD_NAME, else the hostname.
+leader_election: auto
+leader_election_lease: autosre
+leader_election_namespace: ""
