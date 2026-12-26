@@ -249,7 +249,7 @@ Reads are bounded so they never starve the processor, triage or the issue writer
 ```
 
 - `incident` is the same object the list returns. Its `links` hold every outbound link and the newest 1000 inbound ones; past that `links_truncated` is `true`.
-- `events` is the `incident_events` timeline oldest first; the creation event has no `from_state`. Past 1000 events only the newest 1000 are returned and `events_truncated` is `true`.
+- `events` is the `incident_events` timeline oldest first; the creation event has no `from_state`. An event made by a person through a [delegate](#delegates) also carries `via` and `subject`. Past 1000 events only the newest 1000 are returned and `events_truncated` is `true`.
 - `issues` are the incident's issues newest first, as in the [issue list](#issue-list), at most 100; past that `issues_truncated` is `true` and `GET /api/v1/issues?incident=<ref>` pages the rest.
 - `suggested` comes from the firing rule's annotations: `target` is `sre_issue_repo` in `provider:path` form (a bare `owner/repo` means `github`), spelt as in `issue_allowed_repos` when listed there; `target_allowed` says whether the issue API would accept it (`false` when no provider is configured, the target is not allowlisted, or the annotation does not parse, in which case `target` is absent). `summary` is `sre_public_summary`, trimmed. Both only pre-fill: a submitted issue is checked and scrubbed like any other.
 

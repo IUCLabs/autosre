@@ -19,12 +19,15 @@ const MaxInboundLinks = 1000
 
 // TimelineEvent is one incident_events row: a triage transition, or the creation when From is empty.
 type TimelineEvent struct {
-	From       string    `json:"from_state,omitempty"`
-	To         string    `json:"to_state"`
-	Actor      string    `json:"actor"`
-	ActorClass string    `json:"actor_class"`
-	Reason     string    `json:"reason,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
+	From       string `json:"from_state,omitempty"`
+	To         string `json:"to_state"`
+	Actor      string `json:"actor"`
+	ActorClass string `json:"actor_class"`
+	Reason     string `json:"reason,omitempty"`
+	// Via and Subject name the delegate and OIDC sub of a person who acted through one.
+	Via       string    `json:"via,omitempty"`
+	Subject   string    `json:"subject,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // Detail is an incident with its timeline, oldest event first.
@@ -41,7 +44,7 @@ const getSQL = `SELECT ` + viewCols + `
 FROM incidents
 WHERE ref = $1`
 
-const eventsSQL = `SELECT from_state, to_state, actor, actor_class, reason, created_at
+const eventsSQL = `SELECT from_state, to_state, actor, actor_class, reason, via, subject, created_at
 FROM incident_events
 WHERE incident_id = $1
 ORDER BY id DESC
@@ -87,8 +90,8 @@ func (s *TriageStore) Get(ctx context.Context, ref string, also func(context.Con
 		defer rows.Close()
 		for rows.Next() {
 			var e TimelineEvent
-			var from, reason *string
-			if err := rows.Scan(&from, &e.To, &e.Actor, &e.ActorClass, &reason, &e.CreatedAt); err != nil {
+			var from, reason, via, subject *string
+			if err := rows.Scan(&from, &e.To, &e.Actor, &e.ActorClass, &reason, &via, &subject, &e.CreatedAt); err != nil {
 				return err
 			}
 			if from != nil {
@@ -96,6 +99,9 @@ func (s *TriageStore) Get(ctx context.Context, ref string, also func(context.Con
 			}
 			if reason != nil {
 				e.Reason = *reason
+			}
+			if via != nil && subject != nil {
+				e.Via, e.Subject = *via, *subject
 			}
 			e.CreatedAt = e.CreatedAt.UTC()
 			d.Events = append(d.Events, e)
