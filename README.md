@@ -16,7 +16,7 @@ AUTOSRE_DATABASE_URL=postgres://autosre:...@localhost:5432/autosre?sslmode=disab
 | --- | --- |
 | `GET /healthz` | Liveness; does not check dependencies. |
 | `GET /readyz` | Readiness; pings Postgres, fails while shutting down. |
-| `GET /metrics` | Prometheus metrics, including `autosre_build_info`. |
+| `GET /metrics` | Prometheus metrics, including `autosre_build_info` and [`autosre_leader`](#leader-election). |
 | `POST /api/v1/alertmanager` | Alertmanager webhook intake (payload version 4); only mounted when `AUTOSRE_WEBHOOK_TOKEN` is set. |
 | `POST /api/v1/issues` | Queue an issue ([Issue API](#issue-api)); only mounted when a provider is configured and an [API token](#api-actors) is set. |
 | `GET /api/v1/issues/{ref}` | Read an issue's state back. |
@@ -67,6 +67,10 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `oidc_user_group` | `AUTOSRE_OIDC_USER_GROUP` | required with an issuer; group a user must be in to act through a delegate, e.g. `akP-autosre-user` |
 | `oidc_approver_group` | `AUTOSRE_OIDC_APPROVER_GROUP` | unset; group that makes the user an approver, e.g. `akP-autosre-approver`. Unset: no delegated user approves. |
 | `oidc_ca_file` | `AUTOSRE_OIDC_CA_FILE` | unset; PEM CA added to the system pool for the issuer's TLS; must exist at startup |
+| `leader_election` | `AUTOSRE_LEADER_ELECTION` | `auto` (`auto`: a Lease when running in a cluster, off otherwise; `enabled`: a Lease, startup fails outside a cluster; `disabled`: this process is always leader, for local single-instance runs) |
+| `leader_election_lease` | `AUTOSRE_LEADER_ELECTION_LEASE` | `autosre`; the `coordination.k8s.io` Lease name (DNS subdomain) |
+| `leader_election_namespace` | `AUTOSRE_LEADER_ELECTION_NAMESPACE` | empty (the pod's service account namespace) |
+| - | `AUTOSRE_POD_NAME` | unset (the hostname, which Kubernetes sets to the pod name); the Lease holder identity, env only, set from the downward API `metadata.name` |
 
 Durations need a unit (`30s`); bare numbers and sub-second values are rejected.
 
@@ -123,7 +127,7 @@ The database comes from the environment only, via [golib `pg.DSNFromEnv`](https:
 Alerts reach the `inbox` table two ways:
 
 - **Webhook.** Point an Alertmanager `webhook_configs` entry at `/api/v1/alertmanager` with `http_config.authorization.credentials` set to the same token as `AUTOSRE_WEBHOOK_TOKEN`. The handler validates the payload, stores every alert in one transaction and only then returns 200. An alert containing a NUL character (`\u0000`), which Postgres cannot store, is skipped and counted while the rest of the batch is stored. A bad token is 401, an oversized body 413, an invalid payload 400 (Alertmanager does not retry 4xx), a database failure 503 (Alertmanager retries 5xx).
-- **Poll.** Every `poll_interval`, `GET <url>/api/v2/alerts/groups?silenced=false&inhibited=false&muted=false` on each of `alertmanager_urls` repairs gaps from missed webhooks. The groups endpoint is used because `/api/v2/alerts` ignores `mute_time_intervals`/`active_time_intervals`; an alert in several groups is stored once, and malformed or unstorable alerts are skipped and counted. A store failure, including a write that exceeds `poll_timeout`, counts in `store_errors_total`, not `poll_errors_total`. List every Alertmanager replica: they gossip, but a replica can lag. A failing URL is logged and counted; the others still run. Every replica polls until leader election lands.
+- **Poll.** Every `poll_interval`, `GET <url>/api/v2/alerts/groups?silenced=false&inhibited=false&muted=false` on each of `alertmanager_urls` repairs gaps from missed webhooks. The groups endpoint is used because `/api/v2/alerts` ignores `mute_time_intervals`/`active_time_intervals`; an alert in several groups is stored once, and malformed or unstorable alerts are skipped and counted. A store failure, including a write that exceeds `poll_timeout`, counts in `store_errors_total`, not `poll_errors_total`. List every Alertmanager replica: they gossip, but a replica can lag. A failing URL is logged and counted; the others still run. Only the [leader](#leader-election) polls.
 
 Each row is keyed on `(fingerprint, status, starts_at)`, with `starts_at` truncated to milliseconds because the v2 API renders times in milliseconds while the webhook sends nanoseconds. A repeat notification, the other Alertmanager replica, or a poll of the same firing episode updates `last_seen` and `seen_count`; the resolve of that episode is its own row; a refire after resolve has a new `starts_at` and so a new row. `source` records which path stored the row first, so `source = 'poll'` rows are alerts first seen by poll: ones the webhook missed, or ones still in `group_wait` when polled. `ends_at` is only set on resolved rows; a firing alert's `endsAt` is a provisional expiry. Batches are written in key order so concurrent webhook and poll transactions cannot deadlock.
 
@@ -146,9 +150,9 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 - An incident is open until its triage state is `closed`, whatever its alert status (`firing`/`resolved`, stored in `state`). A partial unique index allows at most one open incident per fingerprint. Each fingerprint is handled under a transaction-scoped advisory lock, so two replicas cannot both open one, and under a savepoint, so one failing fingerprint is retried next pass without holding back the rest.
 - Rows are replayed per fingerprint in alert time (`starts_at`, firing before resolved), not arrival order. An incident remembers the newest episode (`episode_starts_at`) it has seen, so a late firing for an already resolved episode, or a late resolve of an older episode, changes nothing.
 - Firing with no incident opens one; firing while firing attaches. A resolve sets the alert status to `resolved` with the alert's `endsAt` as `resolved_at`; it never changes the triage state.
-- A refire on an incident that is not `closed` attaches to it however long ago it resolved, and bumps `reopen_count`. Once the incident is `closed`, a new episode opens a new incident.
+- A refire on an incident that is not `closed` attaches to it however long ago it resolved, and bumps `reopen_count`. Once the incident is `closed`, a new episode opens a new incident linked `recurrence_of` the closed one (see [Incident links](#incident-links)).
 - A new episode on a `wont_fix` incident (a refire, or a newer episode seen only while it was still firing or only by its resolve) bumps `wont_fix_refires` instead of `reopen_count` and raises nothing; it is recorded as outcome `refired_wont_fix` (or `refired_wont_fix_resolved`), not as a reopen.
-- A `duplicate` incident keeps its own episode's events but takes no new episode: the next one makes `autosre` close it (with an `incident_events` row, reason `new alert episode after duplicate`) and opens a new incident.
+- A `duplicate` incident keeps its own episode's events but takes no new episode: the next one makes `autosre` close it (with an `incident_events` row, reason `new alert episode after duplicate`) and opens a new incident, linked `recurrence_of` it like any incident opened after a closed one.
 - An incident `closed` while its alert is still `firing` (closed through the API, or a duplicate closed as above) is set `resolved` with the new episode's start as `resolved_at` when the alert's next episode arrives, in the same transaction that opens the new incident and with no extra `incident_events` row; once the new incident exists the old episode's late resolve is ignored, so nothing else would resolve it.
 - A resolve with no incident (its firing was missed or has not been processed yet) records an incident that is already resolved.
 - An event older than the latest incident's first alert, ignored because it belongs to an earlier incident, is marked processed with no `incident_id`.
@@ -176,7 +180,7 @@ Both endpoints take any API token (`Authorization: Bearer <token>`); the token's
 | `needs_info` | Blocked on a question | `investigating` | `llm`, `human` |
 | `will_fix` | Accepted; its held issues are released to the writer | `new`, `investigating`, `needs_info` | `human` approver only |
 | `wont_fix` | Declined; its held issues are cancelled | `new`, `investigating`, `needs_info` | `human` approver only |
-| `duplicate` | Same cause as another incident; its held issues are cancelled | `new`, `investigating`, `needs_info` | `llm`, `human` |
+| `duplicate` | Same cause as another incident, named by `duplicate_of`; its held issues are cancelled | `new`, `investigating`, `needs_info` | `llm`, `human` |
 | `fixed` | Every issue raised from it is closed | `will_fix` | `human` approver only; autosre |
 | `closed` | Done; the next refire opens a new incident | `fixed`, `duplicate` | `human`; autosre closes a `duplicate` when its alert starts a new episode |
 
@@ -186,18 +190,19 @@ Only the newest incident for an alert can be reopened from `closed`; reopening a
 
 ```json
 {"state": "wont_fix", "reason": "known flake in the exporter", "expected_state": "investigating"}
+{"state": "duplicate", "reason": "same disk as the other alert", "duplicate_of": "inc-4f1c09a2b7d3e816"}
 ```
 
-`expected_state` is optional; when set and the incident is in another state the call is refused, so a caller acting on an old read cannot overwrite a newer decision. A call that names the current state changes nothing and returns `"changed": false`, provided the actor may set that state at all.
+`duplicate_of` is required with `state` `duplicate` and refused with any other state; it must name another existing incident that is not, through its own `duplicate_of` links, already a duplicate of this one. `expected_state` is optional; when set and the incident is in another state the call is refused, so a caller acting on an old read cannot overwrite a newer decision. A call that names the current state changes nothing and returns `"changed": false`, provided the actor may set that state at all; repeating `duplicate` with a different `duplicate_of` is refused with `409` (reopen it first). A `duplicate` recorded before links existed has no `duplicate_of` link; repeating `duplicate` on it checks the named target like a move would and writes the link, citing the event that made it a duplicate, and returns `"changed": true`.
 
 | Response | When |
 | --- | --- |
 | `200` `{"incident": {...}, "changed": true\|false, "issues_released": n, "issues_cancelled": n}` | moved, or already there; the counts appear only when the move released or cancelled held issues |
-| `400` `{"error", "field"}` | body not one JSON object of `state`, `reason`, `expected_state`; unknown state; missing or invalid `reason` (at most 2000 characters, no control characters) |
+| `400` `{"error", "field"}` | body not one JSON object of `state`, `reason`, `expected_state`, `duplicate_of`; unknown state; missing or invalid `reason` (at most 2000 characters, no control characters); `duplicate_of` missing for `duplicate`, given for another state, not an `inc-` ref, the incident itself, or naming no incident |
 | `401` | missing or unknown token, or a delegate's user token failed verification |
 | `403` | the actor's class (or missing approver right) may not set that state, or a delegate sent no user token or one for a user outside `oidc_user_group` |
 | `404` | no such incident |
-| `409` | the move is not allowed from the current state, `expected_state` did not match, or reopening would give the alert a second open incident or the incident is not the alert's newest |
+| `409` | the move is not allowed from the current state, `expected_state` did not match, reopening would give the alert a second open incident or the incident is not the alert's newest, `duplicate_of` would make a cycle, or the incident is already a duplicate of another incident |
 | `503` | the store failed, or a delegate's user token could not be checked because the issuer is unreachable |
 
 Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_actor_class`, `triage_via`, `triage_subject` and `triage_at` on the incident and inserts an `incident_events` row with the old and new state, actor, class, reason, time and, for a [delegated](#delegates) user, `via` and `subject`, in one transaction, together with releasing or cancelling the incident's held issues (see [will_fix gate](#will_fix-gate)). The move takes the alert's fingerprint lock before the incident's row lock, the same order as the incident processor, so a triage call and a processing pass on the same alert run one after the other.
@@ -213,7 +218,30 @@ Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_acto
 | `limit` | 1 to 500, default 100 |
 | `before` | the `next` value of the previous page (an `inc-` ref; one that names no incident is a 400) |
 
-The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields and `created_at`. A missing or unknown token, or a delegate's missing or failed user token, is `401`; a delegated user outside `oidc_user_group` `403`; an unreachable issuer `503`. Reads are not counted in `autosre_triage_requests_total`.
+The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields, `created_at` and `links`. A missing or unknown token, or a delegate's missing or failed user token, is `401`; a delegated user outside `oidc_user_group` `403`; an unreachable issuer `503`. Reads are not counted in `autosre_triage_requests_total`.
+
+### Incident links
+
+`incident_links` holds directed links between incidents: the `from` incident is `kind` the `to` incident.
+
+| Kind | Written by | When |
+| --- | --- | --- |
+| `recurrence_of` | autosre | A new episode after `closed` (including a `duplicate` autosre closed on that episode) opens a new incident; it is linked to the closed incident it follows, in the transaction that creates it, citing its creation event. |
+| `duplicate_of` | the triage caller | A move to `duplicate` with `duplicate_of`, in the transition's transaction, citing its `incident_events` row. Reopening the incident to `investigating`, from `duplicate` or from a `closed` duplicate, retires the link (`retired_at`, `retired_event_id` citing the reopen); closing a duplicate keeps it. |
+| `related` | nobody yet | Reserved for manual links (phase 3). |
+
+Each link records its actor and actor class. An incident has at most one active `duplicate_of` and one `recurrence_of`. Moves to `duplicate` are serialised by an advisory lock, taken after the fingerprint lock and before the row lock, so two opposite moves cannot both pass the cycle check. Triage and the processor lock incident rows `FOR NO KEY UPDATE`, which a link's foreign key share lock on its target never waits on, so a move to `duplicate` cannot deadlock with a processor pass holding the target's row while it waits for the duplicate's fingerprint.
+
+Every incident the API returns carries `links`, its active links in both directions, oldest first:
+
+```json
+"links": [
+  {"kind": "recurrence_of", "direction": "outbound", "ref": "inc-0a1b...", "actor": "autosre", "actor_class": "system", "created_at": "..."},
+  {"kind": "duplicate_of", "direction": "inbound", "ref": "inc-9c8d...", "actor": "investigator", "actor_class": "llm", "created_at": "..."}
+]
+```
+
+`outbound` means this incident is `kind` of `ref`; `inbound` means `ref` is `kind` of this incident.
 
 | Metric | Labels |
 | --- | --- |
@@ -286,7 +314,7 @@ No issue reaches a git host until a person accepts its incident.
 - A `bug` must name its incident in `incident_ref`; a `feat` may name one or stand alone. A feat with no incident is queued at once. An incident may have any number of issues, across targets and providers.
 - An issue for an incident whose triage state is `will_fix` is stored `pending` and queued. For an incident in any other state, including `wont_fix`, `duplicate`, `fixed` and `closed`, it is stored `held` and the writer never sees it.
 - Setting the incident to `will_fix` (a `human` approver only) moves all its `held` issues to `pending`. `wont_fix` or `duplicate` moves them to `cancelled`, which is final: a later `will_fix` after a reopen does not revive them, so resubmit with a new `idempotency_key`. Moves to other states leave held issues held.
-- The release or cancel runs in the triage call's transaction, under the same fingerprint and row locks, after its `incident_events` row is written; each released or cancelled issue records that event's id in `issues.triage_event_id`. A submission reads the incident's state under a `FOR KEY SHARE` lock, so a submit racing a `will_fix` is either released by it or sees `will_fix` and queues.
+- The release or cancel runs in the triage call's transaction, under the same fingerprint and row locks, after its `incident_events` row is written; each released or cancelled issue records that event's id in `issues.triage_event_id`. A submission reads the incident's state under a `FOR SHARE` lock, which conflicts with triage's `FOR NO KEY UPDATE` row lock, so a submit racing a `will_fix` is either released by it or sees `will_fix` and queues.
 - Leaving `will_fix` (today only to `fixed`) does not pull back issues already released: a person accepted them, and one may be in flight to the provider. Issues submitted afterwards are held again until the next `will_fix`.
 - The writer claims and updates only `pending` rows, so `held` and `cancelled` issues are never sent.
 
@@ -296,13 +324,13 @@ No issue reaches a git host until a person accepts its incident.
 
 ## Issues
 
-With at least one provider configured (today: `github_app_id`), every replica runs an issue writer that, each `issue_interval`, turns up to 20 pending `issues` rows into provider issues. The GitHub provider mints an installation token from an RS256 JWT (`iat` 60s back, 9 minute life), narrowed to `issues: write`, and caches it until 5 minutes before it expires. Neither the key nor tokens are logged.
+With at least one provider configured (today: `github_app_id`), the [leader](#leader-election) runs an issue writer that, each `issue_interval`, turns up to 20 pending `issues` rows into provider issues. The GitHub provider mints an installation token from an RS256 JWT (`iat` 60s back, 9 minute life), narrowed to `issues: write`, and caches it until 5 minutes before it expires. Neither the key nor tokens are logged.
 
 - **One writer path.** A writer claims one row at a time with `FOR UPDATE SKIP LOCKED` and a 5 minute lease (its provider calls are bounded to 2 minutes), and every later write is fenced by the lease token, so two replicas never work on one row. Each row carries its `provider`, `target` and, once written, `external_id`.
 - **Crash recovery.** Every attempt after the first asks the provider for an issue created since the first attempt whose body holds the row's hidden marker `<!-- sre-incident:<ref> -->`, and adopts it instead of creating another. This covers a process dying between the create and the database write, and a create answered with a 5xx or a timeout, which is never retried blindly. GitHub lists the repo's issues newest first (all states, at most 10 pages, failing closed past that) because the search index lags new issues.
 - **Retries.** A failed row backs off from 30s, doubling up to 1h. An error the provider marks permanent ends the row in `failed`. For GitHub that is an invalid repo, or a create answered 400, or 422 with a field validation body (`Validation Failed` with an `errors` list, including a `custom` "is too long" error on a field); a create 422 that may be its spam refusal, and every token or list 4xx, back off and retry. After `issue_max_attempts` tries the row ends in `failed` with stage `attempts`; that last claim still searches for the marker first, so an issue an earlier try created is adopted rather than orphaned. A row whose provider is no longer configured is retried without spending an attempt, so restoring the provider recovers it. A rate limit (GitHub: 429, or 403 with `Retry-After`, `x-ratelimit-remaining: 0` or a secondary-limit message) waits as the provider asks: inline up to 30s, otherwise as the row's next attempt. Until it lifts the provider sends nothing, and the writer claims none of that provider's rows while other providers carry on. GitHub creates go out at least 1s apart; token and list calls retry 5xx inline. Response bodies are never logged.
 - **Labels.** Providers with labels get `issue_label` plus the request's labels.
-- Storm limits (2.5) and leader election (2.6) are not here yet; every replica runs the writer, which the lease makes safe.
+- Only the leader runs the writer; the row lease above still keeps a brief overlap during a leader handover safe.
 
 | Metric | Labels |
 | --- | --- |
@@ -321,11 +349,46 @@ Migration `0005` converted the `issues` table from one row per incident to this 
 3. Add its config and register it in `newProviders` in `cmd/autosre/main.go`; list its targets under its name in `issue_allowed_repos` (and `issue_private_repos`).
 4. Test it against an `httptest` server like `provider/github`; `providertest.Fake` stands in for providers in writer and API tests.
 
+## Leader election
+
+Webhook intake, the incident processor, the triage and issue APIs, probes and metrics run on every replica. The Alertmanager poller and the issue writer run only on the replica holding a `coordination.k8s.io` Lease (client-go `leaderelection`: 15s lease, 10s renew deadline, 2s retry). The leader cancels its leader-only tasks 10s (the renew deadline) after its last successful renew was sent, even if the API server hangs rather than failing, then waits for them, releases the Lease and campaigns again. It keeps renewing while the tasks stop and only releases once they have returned, so if the API server recovers a standby cannot start alongside them; a task that ignores its context therefore keeps the Lease. If renewals keep failing, a standby can take the Lease 15s after the last renew, so tasks have 5s to return once cancelled. On shutdown the leader cancels the tasks and releases the Lease at the same time so a standby takes over within a retry period; the old and new leader can overlap while a task is still stopping, and both tasks are idempotent (inbox upserts, fenced writer claims), so this only costs a duplicate poll.
+
+Leader-only work is registered in `cmd/autosre/main.go` with `elector.Add(name, run)`, where `run` loops until its context is cancelled; it is started on every acquisition and cancelled and awaited on every loss, and must return within 5s of cancellation. The issue writer is the exception: it may spend up to 10s recording the outcome of a provider call already in flight. That is safe because each row is claimed under its own Postgres lease token and every write is fenced on it, so a new leader's writer cannot take the same row.
+
+The Deployment's service account needs, in its own namespace:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: autosre-leader-election
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["autosre"]
+    verbs: ["get", "update"]
+```
+
+(`resourceNames` must match `leader_election_lease`; `create` cannot be scoped by name) bound with a RoleBinding, plus `AUTOSRE_POD_NAME` from `fieldRef: metadata.name`. The service account token must be mounted (the default), which also supplies the namespace.
+
+| Metric | Labels |
+| --- | --- |
+| `autosre_leader` | - (gauge: 1 while this replica runs the leader-only tasks; always 1 with election off) |
+| `autosre_leader_acquired_total` | - (times this replica became leader) |
+| `autosre_leader_lost_total` | - (times it stopped leading while still running, such as a failed renewal) |
+
+Exactly one replica should report `autosre_leader 1`; alert on `sum(autosre_leader) != 1`. `autosre_incidents_active{triage_state}` (not-closed incidents by triage state) and `autosre_incidents_firing` are read from the database by every replica's processor, so aggregate them with `max`, not `sum`. `autosre_issues_pending` is only refreshed by the writer, so read it from the leader: `autosre_issues_pending and on(pod) (autosre_leader == 1)`.
+
 ## Schema
 
 `migrations/NNNN_*.sql` are embedded and applied at startup under a Postgres advisory lock, so replicas can start together. Every `CREATE` must be `IF NOT EXISTS`-guarded.
 
 Migration `0012` adds nullable `via` and `subject` to `incident_events` and `triage_via` and `triage_subject` to `incidents`, each pair set together or not at all; existing rows keep both empty.
+
+Migration `0008` adds `incident_links` and links every existing incident whose previous incident for the same alert is `closed` as `recurrence_of` it, citing its creation event where it has one; a re-run adds nothing. Existing `duplicate` incidents get no `duplicate_of` link, since none was recorded; repeating `duplicate` with `duplicate_of` adds it.
 
 Migration `0007` adds the `held` and `cancelled` issue states and `issues.triage_event_id`, and sets `issues.incident_id` on API issues from their request's `incident_ref`. Those still `pending` for an incident not in `will_fix` become `held` (their lease is dropped; an in-flight create is adopted by marker after release). It only touches issues with no `incident_id` yet, so a re-run is a no-op. Issues linked to an `iss-` ref, which the API no longer accepts, are left as they are.
 

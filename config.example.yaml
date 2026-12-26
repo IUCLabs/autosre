@@ -48,3 +48,8 @@ oidc_groups_claim: ak_groups
 #oidc_approver_group: akP-autosre-approver
 # Extra PEM CA for the issuer's TLS.
 #oidc_ca_file: /etc/autosre/ca.pem
+# auto: a coordination.k8s.io Lease in-cluster, off outside one; enabled; disabled (single instance).
+# Only the leader polls Alertmanager and writes issues; the identity is AUTOSRE_POD_NAME, else the hostname.
+leader_election: auto
+leader_election_lease: autosre
+leader_election_namespace: ""
