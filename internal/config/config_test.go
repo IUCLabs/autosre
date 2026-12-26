@@ -524,3 +524,62 @@ func TestLeaderSettings(t *testing.T) {
 		t.Fatalf("leader defaults = %q %q %q", d.LeaderElection, d.LeaderElectionLease, d.LeaderElectionNamespace)
 	}
 }
+
+func TestStormAndBreakerSettings(t *testing.T) {
+	cfg, err := Load("", env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StormWindow != 10*time.Minute || cfg.StormRuleLimit != 5 || cfg.StormGlobalLimit != 20 || cfg.IssueBreakerFailures != 5 || cfg.IssueBreakerCooldown != 5*time.Minute {
+		t.Fatalf("defaults = %s %d %d %d %s", cfg.StormWindow, cfg.StormRuleLimit, cfg.StormGlobalLimit, cfg.IssueBreakerFailures, cfg.IssueBreakerCooldown)
+	}
+	file := "storm_window: 30m\nstorm_rule_limit: 3\nstorm_global_limit: 50\nissue_breaker_failures: 8\nissue_breaker_cooldown: 2m\n"
+	cfg, err = Load(writeFile(t, file), env(map[string]string{
+		"AUTOSRE_STORM_WINDOW":           "15m",
+		"AUTOSRE_STORM_RULE_LIMIT":       "4",
+		"AUTOSRE_STORM_GLOBAL_LIMIT":     "40",
+		"AUTOSRE_ISSUE_BREAKER_FAILURES": " 9 ",
+		"AUTOSRE_ISSUE_BREAKER_COOLDOWN": "90s",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StormWindow != 15*time.Minute || cfg.StormRuleLimit != 4 || cfg.StormGlobalLimit != 40 || cfg.IssueBreakerFailures != 9 || cfg.IssueBreakerCooldown != 90*time.Second {
+		t.Fatalf("env not applied: %+v", cfg)
+	}
+}
+
+func TestStormAndBreakerInvalid(t *testing.T) {
+	cases := map[string]struct {
+		file string
+		env  map[string]string
+		want string
+	}{
+		"short window":     {file: "storm_window: 30s\n", want: "storm_window"},
+		"long window":      {file: "storm_window: 48h\n", want: "storm_window"},
+		"zero rule limit":  {file: "storm_rule_limit: 0\n", want: "storm_rule_limit"},
+		"rule over global": {file: "storm_rule_limit: 30\nstorm_global_limit: 20\n", want: "storm_rule_limit"},
+		"zero global":      {file: "storm_global_limit: 0\n", want: "storm_global_limit"},
+		"huge global":      {file: "storm_global_limit: 100000\n", want: "storm_global_limit"},
+		"bad limit env":    {env: map[string]string{"AUTOSRE_STORM_RULE_LIMIT": "many"}, want: "AUTOSRE_STORM_RULE_LIMIT"},
+		"bad window env":   {env: map[string]string{"AUTOSRE_STORM_WINDOW": "soon"}, want: "AUTOSRE_STORM_WINDOW"},
+		"zero failures":    {file: "issue_breaker_failures: 0\n", want: "issue_breaker_failures"},
+		"many failures":    {file: "issue_breaker_failures: 1000\n", want: "issue_breaker_failures"},
+		"bad failures env": {env: map[string]string{"AUTOSRE_ISSUE_BREAKER_FAILURES": "x"}, want: "AUTOSRE_ISSUE_BREAKER_FAILURES"},
+		"ms cooldown":      {file: "issue_breaker_cooldown: 500ms\n", want: "issue_breaker_cooldown"},
+		"long cooldown":    {file: "issue_breaker_cooldown: 2h\n", want: "issue_breaker_cooldown"},
+		"bad cooldown env": {env: map[string]string{"AUTOSRE_ISSUE_BREAKER_COOLDOWN": "soon"}, want: "AUTOSRE_ISSUE_BREAKER_COOLDOWN"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := ""
+			if c.file != "" {
+				path = writeFile(t, c.file)
+			}
+			_, err := Load(path, env(c.env))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want it to mention %q", err, c.want)
+			}
+		})
+	}
+}

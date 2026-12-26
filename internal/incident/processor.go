@@ -23,6 +23,8 @@ type Options struct {
 	Metrics   *Metrics
 	Log       *slog.Logger
 	Now       func() time.Time
+	// Storm caps new incidents; nil admits every one.
+	Storm *StormLimits
 }
 
 // Processor folds unprocessed inbox rows into incidents; any number of replicas may run one.
@@ -33,6 +35,7 @@ type Processor struct {
 	metrics  *Metrics
 	log      *slog.Logger
 	now      func() time.Time
+	storm    *StormLimits
 }
 
 // Stats describes one committed batch.
@@ -42,6 +45,10 @@ type Stats struct {
 	Outcomes     map[Outcome]int
 	// ClosedResolved counts closed incidents still firing that a new episode resolved.
 	ClosedResolved int
+	// Deferred counts inbox rows a storm held back; Contended counts fingerprints left pending because another replica held the storm lock.
+	Deferred  int
+	Contended int
+	storms    []stormEvent
 }
 
 // NewProcessor builds a Processor; it does nothing until Run.
@@ -52,6 +59,11 @@ func NewProcessor(opts Options) (*Processor, error) {
 	if opts.Interval <= 0 {
 		return nil, errors.New("incident interval must be positive")
 	}
+	if opts.Storm != nil {
+		if err := opts.Storm.Validate(); err != nil {
+			return nil, err
+		}
+	}
 	p := &Processor{
 		db:       opts.DB,
 		interval: opts.Interval,
@@ -59,6 +71,7 @@ func NewProcessor(opts Options) (*Processor, error) {
 		metrics:  opts.Metrics,
 		log:      opts.Log,
 		now:      opts.Now,
+		storm:    opts.Storm,
 	}
 	if p.batch <= 0 {
 		p.batch = DefaultBatchSize
@@ -81,10 +94,11 @@ func (p *Processor) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err == nil && st.Claimed == p.batch && st.FailedGroups == 0 {
+		if err == nil && st.Claimed == p.batch && st.FailedGroups == 0 && st.Contended == 0 {
 			continue
 		}
 		p.RefreshCounts(ctx)
+		p.refreshStorms(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -101,7 +115,7 @@ func (p *Processor) ProcessOnce(ctx context.Context) (Stats, error) {
 	var st Stats
 	err := pgx.BeginFunc(tctx, p.db, func(tx pgx.Tx) error {
 		st = Stats{Outcomes: map[Outcome]int{}}
-		events, err := claim(tctx, tx, p.batch)
+		events, err := claim(tctx, tx, p.batch, now)
 		if err != nil {
 			return err
 		}
@@ -122,6 +136,7 @@ func (p *Processor) ProcessOnce(ctx context.Context) (Stats, error) {
 		return Stats{}, err
 	}
 	p.metrics.record(st.Outcomes, st.ClosedResolved)
+	p.reportStorms(st)
 	p.metrics.errors.WithLabelValues(stageFingerprint).Add(float64(st.FailedGroups))
 	if st.Claimed > 0 {
 		p.log.Debug("incident batch committed", "claimed", st.Claimed, "failed_fingerprints", st.FailedGroups)
@@ -169,10 +184,16 @@ func (p *Processor) processSavepoint(ctx context.Context, tx pgx.Tx, events []Ev
 	if err != nil {
 		return err
 	}
-	counts, closedResolved, err := processGroup(ctx, pgState{tx: sp}, events, now)
+	tally := &stormTally{}
+	counts, closedResolved, err := processGroup(ctx, pgState{tx: sp, storm: p.storm, tally: tally}, events, now)
 	if err != nil {
 		if rbErr := sp.Rollback(ctx); rbErr != nil {
 			return errors.Join(err, rbErr)
+		}
+		if errors.Is(err, errStormBusy) {
+			st.Contended++
+			p.log.Debug("storm lock busy; fingerprint left for the next pass", "rows", len(events))
+			return nil
 		}
 		st.FailedGroups++
 		p.log.Warn("incident processing failed for one fingerprint; its rows stay pending", "rows", len(events))
@@ -186,5 +207,7 @@ func (p *Processor) processSavepoint(ctx context.Context, tx pgx.Tx, events []Ev
 		st.Outcomes[o] += n
 	}
 	st.ClosedResolved += closedResolved
+	st.Deferred += tally.deferred
+	st.storms = append(st.storms, tally.events...)
 	return nil
 }

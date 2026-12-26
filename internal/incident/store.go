@@ -15,12 +15,25 @@ import (
 )
 
 // claimSQL skips rows another replica holds, so two processors split the backlog instead of queueing on it.
-const claimSQL = `SELECT id, fingerprint, status, starts_at, ends_at, labels, annotations
-FROM inbox
-WHERE processed_at IS NULL
-ORDER BY id
-LIMIT $1
-FOR UPDATE SKIP LOCKED`
+// A row a storm holds is skipped until its deferred_until. Rows whose hold has lapsed come first, read from
+// inbox_deferred_idx, and the rest of the batch from inbox_ready_idx, so rows still held are never scanned.
+const claimSQL = `WITH lapsed AS (
+    SELECT id, fingerprint, status, starts_at, ends_at, labels, annotations
+    FROM inbox
+    WHERE processed_at IS NULL AND deferred_until IS NOT NULL AND deferred_until <= $2
+    ORDER BY deferred_until, id
+    LIMIT $1
+    FOR UPDATE SKIP LOCKED
+), ready AS (
+    SELECT id, fingerprint, status, starts_at, ends_at, labels, annotations
+    FROM inbox
+    WHERE processed_at IS NULL AND deferred_until IS NULL
+    ORDER BY id
+    LIMIT $1 - (SELECT count(*) FROM lapsed)
+    FOR UPDATE SKIP LOCKED
+)
+SELECT * FROM lapsed UNION ALL SELECT * FROM ready
+ORDER BY id`
 
 // lockSQL serialises one fingerprint across replicas even before it has an incident row to lock.
 const lockSQL = `SELECT pg_advisory_xact_lock($1::int4, $2::int4)`
@@ -33,9 +46,10 @@ ORDER BY triage_state = 'closed', id DESC
 LIMIT 1
 FOR NO KEY UPDATE`
 
-// insertSQL gives every incident an opaque public ref that issue API callers link to.
-const insertSQL = `INSERT INTO incidents (fingerprint, state, labels, annotations, first_starts_at, episode_starts_at, resolved_at, reopen_count, ref, triage_state)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'new')
+// insertSQL gives every incident an opaque public ref that issue API callers link to. admitted_at is the processor's
+// now, the clock storm windows are counted on and holds run on.
+const insertSQL = `INSERT INTO incidents (fingerprint, state, labels, annotations, first_starts_at, episode_starts_at, resolved_at, reopen_count, ref, triage_state, admitted_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'new', $10)
 RETURNING id`
 
 // createdEventSQL records the incident's first triage state, so its audit trail starts at creation.
@@ -88,20 +102,25 @@ type Beginner interface {
 type stateTx interface {
 	lock(ctx context.Context, fingerprint string) error
 	latest(ctx context.Context, fingerprint string) (*Incident, error)
-	insert(ctx context.Context, inc *Incident) (int64, error)
+	insert(ctx context.Context, inc *Incident, now time.Time) (int64, error)
 	update(ctx context.Context, inc *Incident) error
 	healCreated(ctx context.Context, id int64) error
 	linkRecurrence(ctx context.Context, id, prev int64) error
 	closeDuplicate(ctx context.Context, id int64, reason string) error
 	markProcessed(ctx context.Context, inboxID int64, incidentID *int64) error
+	admit(ctx context.Context, rule string, now time.Time) (admission, error)
+	deferEvent(ctx context.Context, inboxID int64, a admission) error
 }
 
+// pgState is one fingerprint's savepoint; a nil storm admits every new incident.
 type pgState struct {
-	tx pgx.Tx
+	tx    pgx.Tx
+	storm *StormLimits
+	tally *stormTally
 }
 
-func claim(ctx context.Context, tx pgx.Tx, limit int) ([]Event, error) {
-	rows, err := tx.Query(ctx, claimSQL, limit)
+func claim(ctx context.Context, tx pgx.Tx, limit int, now time.Time) ([]Event, error) {
+	rows, err := tx.Query(ctx, claimSQL, limit, now.UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -148,14 +167,14 @@ func (s pgState) latest(ctx context.Context, fingerprint string) (*Incident, err
 	return &inc, nil
 }
 
-func (s pgState) insert(ctx context.Context, inc *Incident) (int64, error) {
+func (s pgState) insert(ctx context.Context, inc *Incident, now time.Time) (int64, error) {
 	ref, err := NewRef()
 	if err != nil {
 		return 0, err
 	}
 	var id int64
 	err = s.tx.QueryRow(ctx, insertSQL,
-		inc.Fingerprint, inc.State, inc.Labels, inc.Annotations, inc.FirstStartsAt, inc.EpisodeStartsAt, nullTime(inc.ResolvedAt), inc.ReopenCount, ref,
+		inc.Fingerprint, inc.State, inc.Labels, inc.Annotations, inc.FirstStartsAt, inc.EpisodeStartsAt, nullTime(inc.ResolvedAt), inc.ReopenCount, ref, now.UTC(),
 	).Scan(&id)
 	if err != nil {
 		return 0, err
@@ -248,7 +267,7 @@ func processGroup(ctx context.Context, st stateTx, events []Event, now time.Time
 	}
 	counts := map[Outcome]int{}
 	closedResolved := 0
-	for _, ev := range events {
+	for i, ev := range events {
 		if cur != nil && cur.SupersededBy(ev) {
 			if err := CheckTransition(cur.TriageState, TriageClosed, auth.System, DuplicateRefireReason); err != nil {
 				return nil, 0, err
@@ -268,9 +287,24 @@ func processGroup(ctx context.Context, st stateTx, events []Event, now time.Time
 			closedResolved++
 		}
 		next, out := Apply(cur, ev, now)
+		if next != cur && next.ID == 0 {
+			adm, err := st.admit(ctx, next.Labels[ruleLabel], now)
+			if err != nil {
+				return nil, 0, err
+			}
+			if adm.held {
+				// Later events of this fingerprint wait with it, so it is replayed in alert-time order.
+				for _, rest := range events[i:] {
+					if err := st.deferEvent(ctx, rest.InboxID, adm); err != nil {
+						return nil, 0, err
+					}
+				}
+				return counts, closedResolved, nil
+			}
+		}
 		if next != cur {
 			if next.ID == 0 {
-				id, err := st.insert(ctx, next)
+				id, err := st.insert(ctx, next, now)
 				if err != nil {
 					return nil, 0, err
 				}

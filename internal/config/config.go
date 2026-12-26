@@ -50,6 +50,10 @@ type Config struct {
 	// IncidentCooldown is unused; it is still accepted so configs written for earlier releases load.
 	IncidentCooldown time.Duration `yaml:"incident_cooldown"`
 	IncidentInterval time.Duration `yaml:"incident_interval"`
+	// StormWindow, StormRuleLimit and StormGlobalLimit cap new incidents per alertname and overall within the window.
+	StormWindow      time.Duration `yaml:"storm_window"`
+	StormRuleLimit   int           `yaml:"storm_rule_limit"`
+	StormGlobalLimit int           `yaml:"storm_global_limit"`
 
 	// GitHubAppID (app or client ID) enables the issue writer; the installation and a private key must then be set too.
 	GitHubAppID          string `yaml:"github_app_id"`
@@ -63,6 +67,9 @@ type Config struct {
 	IssueInterval    time.Duration `yaml:"issue_interval"`
 	// IssueMaxAttempts caps how often the writer tries a row before failing it; rate-limit waits do not count.
 	IssueMaxAttempts int `yaml:"issue_max_attempts"`
+	// IssueBreakerFailures provider failures in a row open its circuit for IssueBreakerCooldown.
+	IssueBreakerFailures int           `yaml:"issue_breaker_failures"`
+	IssueBreakerCooldown time.Duration `yaml:"issue_breaker_cooldown"`
 	// IssueAllowedRepos and IssuePrivateRepos are keyed by provider name; private targets take evidence and skip the public scrub.
 	IssueAllowedRepos map[string][]string `yaml:"issue_allowed_repos"`
 	IssuePrivateRepos map[string][]string `yaml:"issue_private_repos"`
@@ -146,6 +153,9 @@ func Default() Config {
 		PollTimeout:         10 * time.Second,
 
 		IncidentInterval: 10 * time.Second,
+		StormWindow:      10 * time.Minute,
+		StormRuleLimit:   5,
+		StormGlobalLimit: 20,
 
 		GitHubAPIURL:      "https://api.github.com",
 		GitHubTimeout:     10 * time.Second,
@@ -153,6 +163,9 @@ func Default() Config {
 		IssueLabel:        "sre-incident",
 		IssueInterval:     30 * time.Second,
 		IssueMaxAttempts:  20,
+
+		IssueBreakerFailures: 5,
+		IssueBreakerCooldown: 5 * time.Minute,
 
 		OIDCGroupsClaim:     "ak_groups",
 		LeaderElection:      leader.ModeAuto,
@@ -243,6 +256,15 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	if err := applyIssueEnv(cfg, lookup); err != nil {
 		return err
 	}
+	for name, dst := range map[string]*int{
+		"STORM_RULE_LIMIT":       &cfg.StormRuleLimit,
+		"STORM_GLOBAL_LIMIT":     &cfg.StormGlobalLimit,
+		"ISSUE_BREAKER_FAILURES": &cfg.IssueBreakerFailures,
+	} {
+		if err := envInt(lookup, name, dst); err != nil {
+			return err
+		}
+	}
 	for name, dst := range map[string]*string{
 		"OIDC_ISSUER_URL":     &cfg.OIDCIssuerURL,
 		"OIDC_AUDIENCE":       &cfg.OIDCAudience,
@@ -256,13 +278,15 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		}
 	}
 	for name, dst := range map[string]*time.Duration{
-		"SHUTDOWN_DELAY":    &cfg.ShutdownDelay,
-		"SHUTDOWN_TIMEOUT":  &cfg.ShutdownTimeout,
-		"POLL_INTERVAL":     &cfg.PollInterval,
-		"POLL_TIMEOUT":      &cfg.PollTimeout,
-		"INCIDENT_INTERVAL": &cfg.IncidentInterval,
-		"GITHUB_TIMEOUT":    &cfg.GitHubTimeout,
-		"ISSUE_INTERVAL":    &cfg.IssueInterval,
+		"SHUTDOWN_DELAY":         &cfg.ShutdownDelay,
+		"SHUTDOWN_TIMEOUT":       &cfg.ShutdownTimeout,
+		"POLL_INTERVAL":          &cfg.PollInterval,
+		"POLL_TIMEOUT":           &cfg.PollTimeout,
+		"INCIDENT_INTERVAL":      &cfg.IncidentInterval,
+		"GITHUB_TIMEOUT":         &cfg.GitHubTimeout,
+		"ISSUE_INTERVAL":         &cfg.IssueInterval,
+		"STORM_WINDOW":           &cfg.StormWindow,
+		"ISSUE_BREAKER_COOLDOWN": &cfg.IssueBreakerCooldown,
 	} {
 		if err := envDuration(lookup, name, dst); err != nil {
 			return err
@@ -388,6 +412,19 @@ func (c Config) AllowedTargets() []provider.Target {
 func (c Config) PrivateTargets() []provider.Target {
 	t, _ := targets(c.IssuePrivateRepos)
 	return t
+}
+
+func envInt(lookup func(string) (string, bool), name string, dst *int) error {
+	v, ok := lookup(EnvPrefix + name)
+	if !ok || v == "" {
+		return nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return fmt.Errorf("invalid %s%s: %w", EnvPrefix, name, err)
+	}
+	*dst = n
+	return nil
 }
 
 func envDuration(lookup func(string) (string, bool), name string, dst *time.Duration) error {
@@ -551,8 +588,23 @@ func (c Config) validateIssues() error {
 	if c.IssueMaxAttempts < 1 || c.IssueMaxAttempts > maxIssueAttempts {
 		return fmt.Errorf("issue_max_attempts must be 1 to %d, got %d", maxIssueAttempts, c.IssueMaxAttempts)
 	}
+	if c.IssueBreakerFailures < 1 || c.IssueBreakerFailures > maxBreakerFailures {
+		return fmt.Errorf("issue_breaker_failures must be 1 to %d, got %d", maxBreakerFailures, c.IssueBreakerFailures)
+	}
+	if c.IssueBreakerCooldown < minDuration || c.IssueBreakerCooldown > maxBreakerCooldown {
+		return fmt.Errorf("issue_breaker_cooldown must be between %s and %s, got %s", minDuration, maxBreakerCooldown, c.IssueBreakerCooldown)
+	}
 	return nil
 }
+
+const (
+	maxBreakerFailures = 100
+	maxBreakerCooldown = time.Hour
+	// minStormWindow keeps a window longer than a processing pass; maxStormWindow bounds how long a storm holds alerts back.
+	minStormWindow = time.Minute
+	maxStormWindow = 24 * time.Hour
+	maxStormLimit  = 10000
+)
 
 const maxIssueAttempts = 1000
 
@@ -586,6 +638,15 @@ func (c Config) validateActors() error {
 func (c Config) validateIncidents() error {
 	if c.IncidentInterval < minDuration {
 		return fmt.Errorf("incident_interval must be at least %s, got %s", minDuration, c.IncidentInterval)
+	}
+	if c.StormWindow < minStormWindow || c.StormWindow > maxStormWindow {
+		return fmt.Errorf("storm_window must be between %s and %s, got %s", minStormWindow, maxStormWindow, c.StormWindow)
+	}
+	if c.StormGlobalLimit < 1 || c.StormGlobalLimit > maxStormLimit {
+		return fmt.Errorf("storm_global_limit must be 1 to %d, got %d", maxStormLimit, c.StormGlobalLimit)
+	}
+	if c.StormRuleLimit < 1 || c.StormRuleLimit > c.StormGlobalLimit {
+		return fmt.Errorf("storm_rule_limit must be 1 to storm_global_limit (%d), got %d", c.StormGlobalLimit, c.StormRuleLimit)
 	}
 	return nil
 }
