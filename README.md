@@ -61,6 +61,12 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `api_actors` | `AUTOSRE_API_ACTORS` (`name:class[:approver],...`) | empty; API callers, see [API actors](#api-actors) |
 | - | `AUTOSRE_API_TOKEN_<NAME>` | each `api_actors` entry's token (name upper-cased, `-` as `_`); env only, required, at least 16 characters, unique |
 | - | `AUTOSRE_API_TOKEN` | unset; legacy token held by the `llm` actor `api`; env only, surrounding whitespace trimmed, at least 16 characters; separate from the webhook token |
+| `oidc_issuer_url` | `AUTOSRE_OIDC_ISSUER_URL` | unset; https OIDC issuer whose ID tokens [delegates](#delegates) forward, e.g. `https://identity.unkin.net/application/o/autosre/`. Unset disables user tokens; a `delegate` actor then fails startup, as does any other `oidc_*` key. |
+| `oidc_audience` | `AUTOSRE_OIDC_AUDIENCE` | required with an issuer; the `aud` the token must carry (the client ID, e.g. `autosre`) |
+| `oidc_groups_claim` | `AUTOSRE_OIDC_GROUPS_CLAIM` | `ak_groups`; claim holding the user's groups as a list of strings |
+| `oidc_user_group` | `AUTOSRE_OIDC_USER_GROUP` | required with an issuer; group a user must be in to act through a delegate, e.g. `akP-autosre-user` |
+| `oidc_approver_group` | `AUTOSRE_OIDC_APPROVER_GROUP` | unset; group that makes the user an approver, e.g. `akP-autosre-approver`. Unset: no delegated user approves. |
+| `oidc_ca_file` | `AUTOSRE_OIDC_CA_FILE` | unset; PEM CA added to the system pool for the issuer's TLS; must exist at startup |
 | `leader_election` | `AUTOSRE_LEADER_ELECTION` | `auto` (`auto`: a Lease when running in a cluster, off otherwise; `enabled`: a Lease, startup fails outside a cluster; `disabled`: this process is always leader, for local single-instance runs) |
 | `leader_election_lease` | `AUTOSRE_LEADER_ELECTION_LEASE` | `autosre`; the `coordination.k8s.io` Lease name (DNS subdomain) |
 | `leader_election_namespace` | `AUTOSRE_LEADER_ELECTION_NAMESPACE` | empty (the pod's service account namespace) |
@@ -93,7 +99,27 @@ api_actors:
     class: llm
 ```
 
-with `AUTOSRE_API_TOKEN_BEN` and `AUTOSRE_API_TOKEN_INVESTIGATOR` in the environment. Classes are `human` and `llm`; `approver` is only valid on a `human`. Names are 1 to 32 of `a-z 0-9 -`; `api` and `autosre` are reserved. With no token at all, neither API is mounted.
+with `AUTOSRE_API_TOKEN_BEN` and `AUTOSRE_API_TOKEN_INVESTIGATOR` in the environment. Classes are `human`, `llm` and `delegate`; `approver` is only valid on a `human`. Names are 1 to 32 of `a-z 0-9 -`; `api` and `autosre` are reserved. With no token at all, neither API is mounted.
+
+### Delegates
+
+A `delegate` is a service acting for people, such as the wiki: it calls with its own token in `Authorization: Bearer <token>` and, to write, the person's OIDC ID token (forwarded by oauth2-proxy) in `X-Autosre-User-Token`.
+
+```yaml
+api_actors:
+  - name: wiki
+    class: delegate
+oidc_issuer_url: https://identity.unkin.net/application/o/autosre/
+oidc_audience: autosre
+oidc_user_group: akP-autosre-user
+oidc_approver_group: akP-autosre-approver
+```
+
+- A delegate token alone may read (`GET` endpoints) and acts as itself; the user token is not consulted.
+- A write (`POST` triage or issue) from a delegate without a user token is refused `403`. autosre verifies the user token itself: an asymmetric signature (RS, PS, ES or EdDSA; `none` and HMAC are refused whatever the issuer advertises) against the issuer's JWKS, `iss` equal to `oidc_issuer_url`, `aud` containing `oidc_audience`, a non-empty `sub`, and `exp` and `nbf` each with 30s leeway. Discovery happens on first use and a failed one is retried after 10s; the JWKS is cached and refetched when a token names a key it does not hold, at most once every 10s, so a key rotated in less than 10s after the last fetch is accepted once that window passes. A bad token is `401`; a user outside `oidc_user_group` is `403`; an issuer whose discovery or JWKS cannot be fetched is `503`.
+- The verified user becomes the actor: class `human`, name from `preferred_username` (else `email`, only when `email_verified` is `true`), `approver` only when the groups claim holds `oidc_approver_group`. A user whose name matches, ignoring case, any `api_actors` name, `api` or `autosre` is refused `403`, so a delegated write cannot be recorded as a static actor's. Nothing else in the request names the actor.
+- Triage by a delegated user records that name and class `human`, plus the delegate in `via` and the token's `sub` in `subject`, on both the `incident_events` row and the incident (`triage_via`, `triage_subject`, shown in the API when set); logs add `via=<delegate>`. Direct callers leave both empty.
+- Any other token's `X-Autosre-User-Token` header is ignored: static `human` and `llm` actors keep their configured identity.
 
 The database comes from the environment only, via [golib `pg.DSNFromEnv`](https://github.com/IUCLabs/golib#pg) with prefix `AUTOSRE_`: `AUTOSRE_DATABASE_URL`, else `AUTOSRE_DBHOST`, `AUTOSRE_DBPORT`, `AUTOSRE_DBUSER`, `AUTOSRE_DBPASS`, `AUTOSRE_DBNAME`, `AUTOSRE_DBSSL`, falling back to the libpq `PG*` variables.
 
@@ -146,7 +172,7 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 
 ## Triage API
 
-Both endpoints take any API token (`Authorization: Bearer <token>`); the token's actor decides which transitions it may make.
+Both endpoints take any API token (`Authorization: Bearer <token>`); the token's actor decides which transitions it may make. A [delegate](#delegates) may list alone, but triages only as the verified person in `X-Autosre-User-Token`.
 
 | State | Meaning | Reached from | Who may set it |
 | --- | --- | --- | --- |
@@ -174,13 +200,13 @@ Only the newest incident for an alert can be reopened from `closed`; reopening a
 | --- | --- |
 | `200` `{"incident": {...}, "changed": true\|false, "issues_released": n, "issues_cancelled": n}` | moved, or already there; the counts appear only when the move released or cancelled held issues |
 | `400` `{"error", "field"}` | body not one JSON object of `state`, `reason`, `expected_state`, `duplicate_of`; unknown state; missing or invalid `reason` (at most 2000 characters, no control characters); `duplicate_of` missing for `duplicate`, given for another state, not an `inc-` ref, the incident itself, or naming no incident |
-| `401` | missing or unknown token |
-| `403` | the actor's class (or missing approver right) may not set that state |
+| `401` | missing or unknown token, or a delegate's user token failed verification |
+| `403` | the actor's class (or missing approver right) may not set that state, or a delegate sent no user token or one for a user outside `oidc_user_group` |
 | `404` | no such incident |
 | `409` | the move is not allowed from the current state, `expected_state` did not match, reopening would give the alert a second open incident or the incident is not the alert's newest, `duplicate_of` would make a cycle, or the incident is already a duplicate of another incident |
-| `503` | the store failed |
+| `503` | the store failed, or a delegate's user token could not be checked because the issuer is unreachable |
 
-Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_actor_class` and `triage_at` on the incident and inserts an `incident_events` row with the old and new state, actor, class, reason and time, in one transaction, together with releasing or cancelling the incident's held issues (see [will_fix gate](#will_fix-gate)). The move takes the alert's fingerprint lock before the incident's row lock, the same order as the incident processor, so a triage call and a processing pass on the same alert run one after the other.
+Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_actor_class`, `triage_via`, `triage_subject` and `triage_at` on the incident and inserts an `incident_events` row with the old and new state, actor, class, reason, time and, for a [delegated](#delegates) user, `via` and `subject`, in one transaction, together with releasing or cancelling the incident's held issues (see [will_fix gate](#will_fix-gate)). The move takes the alert's fingerprint lock before the incident's row lock, the same order as the incident processor, so a triage call and a processing pass on the same alert run one after the other.
 
 `GET /api/v1/incidents` lists incidents newest first. Query parameters, all optional; unknown or repeated ones are refused:
 
@@ -225,7 +251,7 @@ Every incident the API returns carries `links`, its active links in both directi
 
 ## Issue API
 
-`POST /api/v1/issues` with any [API token](#api-actors) as `Authorization: Bearer <token>` and `Content-Type: application/json` queues an issue. autosre checks every field, scrubs text bound for a public target, renders the body from a fixed layout and creates the issue itself; callers never write to the provider. The body is at most 256 KiB, unknown fields are rejected, and every string is trimmed.
+`POST /api/v1/issues` with any [API token](#api-actors) (a [delegate](#delegates) also needs a verified `X-Autosre-User-Token`, else `401`/`403`/`503` as for triage) as `Authorization: Bearer <token>` and `Content-Type: application/json` queues an issue. autosre checks every field, scrubs text bound for a public target, renders the body from a fixed layout and creates the issue itself; callers never write to the provider. The body is at most 256 KiB, unknown fields are rejected, and every string is trimmed.
 
 | Field | | Rules |
 | --- | --- | --- |
@@ -252,11 +278,12 @@ No field may hold control or invisible format characters, an HTML comment (`<!--
 | `202` `{"ref", "state": "pending"\|"held", "target", "provider", "repo"}` | stored: `pending` when queued for the writer, `held` when its incident is not `will_fix` |
 | `200` the existing issue's status | same `idempotency_key` and the same request (after trimming, and with the target in canonical form) |
 | `400` `{"error", "fields": [{"field", "message"}]}` | any field invalid, including an unknown `incident_ref`, a target that is unknown, unconfigured or not allowlisted, and `evidence` for a public target; every invalid field is listed |
-| `401` | missing or wrong token |
+| `401` | missing or wrong token, or a delegate's user token failed verification |
+| `403` | a delegate sent no user token, or one for a user outside `oidc_user_group` |
 | `409` | same `idempotency_key`, different request |
 | `413`, `415` | body over 256 KiB; not `application/json` |
 | `422` `{"error", "fields"}` | public target and a field failed the scrub; each field names the rule it broke, never the value |
-| `503` | database unavailable |
+| `503` | database unavailable, or the OIDC issuer is unreachable for a delegate's user token |
 
 `GET /api/v1/issues/{ref}` returns `{"ref", "state", "target", "provider", "repo", "external_id", "number"}`: `state` is `held`, `pending`, `created`, `failed` or `cancelled`, and `external_id` is the provider's id (for GitHub the issue number, also in `number`). The body is never returned.
 
@@ -294,7 +321,7 @@ No issue reaches a git host until a person accepts its incident.
 
 | Metric | Labels |
 | --- | --- |
-| `autosre_issue_api_requests_total` | `outcome` (`accepted`, `duplicate`, `conflict`, `invalid`, `rejected_sanitiser`, `unauthorized`, `error`) |
+| `autosre_issue_api_requests_total` | `outcome` (`accepted`, `duplicate`, `conflict`, `invalid`, `rejected_sanitiser`, `unauthorized`, `forbidden`, `error`) |
 
 ## Issues
 
@@ -359,6 +386,8 @@ Exactly one replica should report `autosre_leader 1`; alert on `sum(autosre_lead
 ## Schema
 
 `migrations/NNNN_*.sql` are embedded and applied at startup under a Postgres advisory lock, so replicas can start together. Every `CREATE` must be `IF NOT EXISTS`-guarded.
+
+Migration `0012` adds nullable `via` and `subject` to `incident_events` and `triage_via` and `triage_subject` to `incidents`, each pair set together or not at all; existing rows keep both empty.
 
 Migration `0008` adds `incident_links` and links every existing incident whose previous incident for the same alert is `closed` as `recurrence_of` it, citing its creation event where it has one; a re-run adds nothing. Existing `duplicate` incidents get no `duplicate_of` link, since none was recorded; repeating `duplicate` with `duplicate_of` adds it.
 
