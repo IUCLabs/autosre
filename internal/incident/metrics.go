@@ -16,6 +16,7 @@ type Metrics struct {
 	resolved  prometheus.Counter
 	errors    *prometheus.CounterVec
 	processed *prometheus.CounterVec
+	storm     *stormMetrics
 }
 
 // NewMetrics registers the incident collectors on reg.
@@ -51,6 +52,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}, []string{"outcome"}),
 	}
 	reg.MustRegister(m.firing, m.active, m.opened, m.reopened, m.resolved, m.errors, m.processed)
+	m.storm = newStormMetrics(reg)
 	for _, s := range []string{stageBatch, stageFingerprint} {
 		m.errors.WithLabelValues(s)
 	}

@@ -13,6 +13,11 @@ poll_receiver: ""
 incident_interval: 10s
 # How long a fixed incident's alert must stay resolved before the issue poller closes it.
 incident_cooldown: 1h
+# Storm limits: at most storm_rule_limit new incidents per alertname and storm_global_limit overall in any storm_window.
+# Past a limit, new incidents are held (their inbox rows wait) for one window and one storm notice is logged.
+storm_window: 10m
+storm_rule_limit: 5
+storm_global_limit: 20
 # Issue writer and API: the GitHub provider is off until github_app_id is set; the key comes from a file or AUTOSRE_GITHUB_PRIVATE_KEY.
 # The issue and triage APIs need at least one api_actors entry (token in AUTOSRE_API_TOKEN_<NAME>).
 github_app_id: ""
@@ -22,6 +27,9 @@ issue_label: sre-incident
 issue_interval: 30s
 issue_max_attempts: 20
 issue_poll_interval: 5m
+# Circuit breaker: this many provider failures in a row stop calls to that provider for the cooldown, then one probe.
+issue_breaker_failures: 5
+issue_breaker_cooldown: 5m
 # Targets API callers may file to, keyed by provider.
 issue_allowed_repos:
   github:
