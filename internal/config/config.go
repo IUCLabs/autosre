@@ -22,6 +22,7 @@ import (
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/issue/provider/github"
+	"github.com/IUCLabs/autosre/internal/leader"
 )
 
 // EnvPrefix namespaces every autosre environment variable, including the
@@ -75,6 +76,13 @@ type Config struct {
 	APIActors []APIActor `yaml:"api_actors"`
 	// APIActorTokens maps actor name to token; env only.
 	APIActorTokens map[string]string `yaml:"-"`
+
+	// LeaderElection is auto (a Lease when in-cluster), enabled or disabled.
+	LeaderElection          string `yaml:"leader_election"`
+	LeaderElectionLease     string `yaml:"leader_election_lease"`
+	LeaderElectionNamespace string `yaml:"leader_election_namespace"`
+	// PodName is the Lease holder identity, from the downward API; env only, empty uses the hostname.
+	PodName string `yaml:"-"`
 }
 
 // APIActor is one API caller.
@@ -143,6 +151,9 @@ func Default() Config {
 		IssueInterval:     30 * time.Second,
 		IssuePollInterval: 5 * time.Minute,
 		IssueMaxAttempts:  20,
+
+		LeaderElection:      leader.ModeAuto,
+		LeaderElectionLease: "autosre",
 	}
 }
 
@@ -215,6 +226,16 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	}
 	if v, ok := lookup(EnvPrefix + "POLL_RECEIVER"); ok && v != "" {
 		cfg.PollReceiver = v
+	}
+	for name, dst := range map[string]*string{
+		"LEADER_ELECTION":           &cfg.LeaderElection,
+		"LEADER_ELECTION_LEASE":     &cfg.LeaderElectionLease,
+		"LEADER_ELECTION_NAMESPACE": &cfg.LeaderElectionNamespace,
+		"POD_NAME":                  &cfg.PodName,
+	} {
+		if v, ok := lookup(EnvPrefix + name); ok && v != "" {
+			*dst = strings.TrimSpace(v)
+		}
 	}
 	if err := applyIssueEnv(cfg, lookup); err != nil {
 		return err
@@ -394,7 +415,31 @@ func (c Config) Validate() error {
 	if err := c.validateIncidents(); err != nil {
 		return err
 	}
+	if err := c.validateLeader(); err != nil {
+		return err
+	}
 	return c.validateIssues()
+}
+
+var (
+	dnsSubdomainRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$`)
+	dnsLabelRE     = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+)
+
+func (c Config) validateLeader() error {
+	if !slices.Contains(leader.Modes, c.LeaderElection) {
+		return fmt.Errorf("leader_election must be one of %s, got %q", strings.Join(leader.Modes, ", "), c.LeaderElection)
+	}
+	if !dnsSubdomainRE.MatchString(c.LeaderElectionLease) {
+		return fmt.Errorf("leader_election_lease must be a DNS subdomain name, got %q", c.LeaderElectionLease)
+	}
+	if c.LeaderElectionNamespace != "" && !dnsLabelRE.MatchString(c.LeaderElectionNamespace) {
+		return fmt.Errorf("leader_election_namespace must be a DNS label, got %q", c.LeaderElectionNamespace)
+	}
+	if c.PodName != "" && !dnsSubdomainRE.MatchString(c.PodName) {
+		return fmt.Errorf("%sPOD_NAME must be a DNS subdomain name", EnvPrefix)
+	}
+	return nil
 }
 
 var appIDRE = regexp.MustCompile(`^[A-Za-z0-9.]{1,64}$`)
