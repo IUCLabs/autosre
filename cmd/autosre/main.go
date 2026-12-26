@@ -43,7 +43,7 @@ const usage = `usage: autosre <command> [flags]
 
 commands:
   serve     run the HTTP server (probes, metrics, alert intake, incident and issue apis) after migrating the database
-  wiki      run the read-only web UI, an autosre API client behind oauth2-proxy
+  wiki      run the web UI, an autosre API client behind oauth2-proxy
   version   print the version
 `
 
@@ -412,7 +412,11 @@ func wikiCmd(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	srv, err := newWiki(cfg, token, log)
+	key, err := cfg.WikiCSRFKey()
+	if err != nil {
+		return err
+	}
+	srv, err := newWiki(cfg, token, key, log)
 	if err != nil {
 		return err
 	}
@@ -425,8 +429,12 @@ func wikiCmd(ctx context.Context, args []string, stderr io.Writer) error {
 }
 
 // newWiki builds the wiki server; readiness does not depend on the API, so a busy autosre shows the busy page instead of no endpoints.
-func newWiki(cfg config.Config, token string, log *slog.Logger) (*server.Server, error) {
+func newWiki(cfg config.Config, token string, csrfKey []byte, log *slog.Logger) (*server.Server, error) {
 	client, err := wiki.NewClient(cfg.WikiAPIURL, token, cfg.WikiAPITimeout)
+	if err != nil {
+		return nil, err
+	}
+	csrf, err := wiki.NewCSRF(csrfKey, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -436,7 +444,7 @@ func newWiki(cfg config.Config, token string, log *slog.Logger) (*server.Server,
 		ShutdownDelay:   cfg.ShutdownDelay,
 		ShutdownTimeout: cfg.ShutdownTimeout,
 	})
-	h, err := wiki.NewHandler(wiki.Options{Client: client, Metrics: wiki.NewMetrics(srv.Registry()), Log: log})
+	h, err := wiki.NewHandler(wiki.Options{Client: client, CSRF: csrf, Metrics: wiki.NewMetrics(srv.Registry()), Log: log})
 	if err != nil {
 		return nil, err
 	}

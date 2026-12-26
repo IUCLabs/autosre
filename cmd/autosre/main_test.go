@@ -256,8 +256,25 @@ func TestWikiRequiresItsSettings(t *testing.T) {
 	}
 	t.Setenv("AUTOSRE_WIKI_API_URL", "http://127.0.0.1:1")
 	t.Setenv("AUTOSRE_WIKI_API_TOKEN_FILE", p)
+	t.Setenv("AUTOSRE_WIKI_CSRF_KEY_FILE", "")
+	code, _, stderr = runArgs(t, "wiki")
+	if code != 1 || !strings.Contains(stderr, "wiki_csrf_key_file") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	key := filepath.Join(t.TempDir(), "csrf")
+	if err := os.WriteFile(key, []byte("short-csrf-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AUTOSRE_WIKI_CSRF_KEY_FILE", key)
 	code, _, stderr = runArgs(t, "wiki")
 	if code != 1 || !strings.Contains(stderr, "wiki_api_token_file") || strings.Contains(stderr, "short-secret") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	if err := os.WriteFile(p, []byte("0123456789abcdef-wiki"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = runArgs(t, "wiki")
+	if code != 1 || !strings.Contains(stderr, "wiki_csrf_key_file") || strings.Contains(stderr, "short-csrf-secret") {
 		t.Fatalf("code=%d stderr=%q", code, stderr)
 	}
 	if code, _, stderr := runArgs(t, "wiki", "-h"); code != 0 || !strings.Contains(stderr, "-config") {
@@ -274,7 +291,7 @@ func TestNewWikiServesProbesAndPages(t *testing.T) {
 	defer api.Close()
 	cfg := config.Default()
 	cfg.WikiAPIURL = api.URL
-	srv, err := newWiki(cfg, "0123456789abcdef-wiki", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv, err := newWiki(cfg, "0123456789abcdef-wiki", []byte("0123456789abcdef0123456789abcdef"), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

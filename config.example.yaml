@@ -59,9 +59,11 @@ oidc_groups_claim: ak_groups
 #oidc_approver_group: akP-autosre-approver
 # Extra PEM CA for the issuer's TLS.
 #oidc_ca_file: /etc/autosre/ca.pem
-# `autosre wiki` only: the API it reads and the file holding its delegate token.
+# `autosre wiki` only: the API it calls, the file holding its delegate token and the
+# file holding the key it signs form tokens with (the same on every wiki replica).
 #wiki_api_url: http://autosre.autosre.svc:8080
 #wiki_api_token_file: /var/run/secrets/autosre/wiki-token
+#wiki_csrf_key_file: /var/run/secrets/autosre/wiki-csrf-key
 wiki_api_timeout: 10s
 # auto: a coordination.k8s.io Lease in-cluster, off outside one; enabled; disabled (single instance).
 # Only the leader polls Alertmanager, writes issues and polls issue states; the identity is AUTOSRE_POD_NAME, else the hostname.

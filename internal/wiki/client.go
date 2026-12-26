@@ -1,6 +1,7 @@
 package wiki
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -91,7 +93,26 @@ func (c *Client) ListIssues(ctx context.Context, userToken string, q url.Values)
 	return out, c.get(ctx, userToken, issueapi.CreatePath, q, &out)
 }
 
+// Triage is POST /api/v1/incidents/{ref}/triage.
+func (c *Client) Triage(ctx context.Context, userToken, ref string, req incidentapi.TriageRequest) (incidentapi.TriageResponse, error) {
+	var out incidentapi.TriageResponse
+	_, err := c.do(ctx, http.MethodPost, userToken, incidentapi.ListPath+"/"+url.PathEscape(ref)+"/triage", nil, req, &out, http.StatusOK)
+	return out, err
+}
+
+// SubmitIssue is POST /api/v1/issues; created is false when the API matched an earlier request with the same key.
+func (c *Client) SubmitIssue(ctx context.Context, userToken string, req issueapi.Request) (issueapi.Status, bool, error) {
+	var out issueapi.Status
+	code, err := c.do(ctx, http.MethodPost, userToken, issueapi.CreatePath, nil, req, &out, http.StatusAccepted, http.StatusOK)
+	return out, code == http.StatusAccepted, err
+}
+
 func (c *Client) get(ctx context.Context, userToken, path string, q url.Values, out any) error {
+	_, err := c.do(ctx, http.MethodGet, userToken, path, q, nil, out, http.StatusOK)
+	return err
+}
+
+func (c *Client) do(ctx context.Context, method, userToken, path string, q url.Values, in, out any, ok ...int) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	u := *c.base
@@ -100,38 +121,49 @@ func (c *Client) get(ctx context.Context, userToken, path string, q url.Values, 
 	if len(q) > 0 {
 		u.RawQuery = q.Encode()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	var body io.Reader
+	if in != nil {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return 0, err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set(auth.UserTokenHeader, userToken)
 	req.Header.Set("Accept", "application/json")
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return ErrTimeout
+			return 0, ErrTimeout
 		}
-		return err
+		return 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return ErrTimeout
+			return 0, ErrTimeout
 		}
-		return err
+		return 0, err
 	}
-	if len(body) > maxResponse {
-		return errors.New("autosre api answer too large")
+	if len(b) > maxResponse {
+		return 0, errors.New("autosre api answer too large")
 	}
-	if resp.StatusCode != http.StatusOK {
-		return &APIError{Status: resp.StatusCode, RetryAfter: retryAfter(resp.Header.Get("Retry-After")), Message: errorMessage(body)}
+	if !slices.Contains(ok, resp.StatusCode) {
+		return resp.StatusCode, &APIError{Status: resp.StatusCode, RetryAfter: retryAfter(resp.Header.Get("Retry-After")), Message: errorMessage(b)}
 	}
-	if err := json.Unmarshal(body, out); err != nil {
-		return fmt.Errorf("decode autosre api answer: %w", err)
+	if err := json.Unmarshal(b, out); err != nil {
+		return resp.StatusCode, fmt.Errorf("decode autosre api answer: %w", err)
 	}
-	return nil
+	return resp.StatusCode, nil
 }
 
 // retryAfter reads delta-seconds only; an HTTP date or junk counts as absent.

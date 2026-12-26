@@ -548,14 +548,19 @@ func TestWikiSettings(t *testing.T) {
 	if err := os.WriteFile(tokFile, []byte("  0123456789abcdef-wiki\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := Load(writeFile(t, "wiki_api_url: http://autosre.autosre.svc:8080\nwiki_api_token_file: /nope\n"), env(map[string]string{
+	keyFile := filepath.Join(t.TempDir(), "csrf")
+	if err := os.WriteFile(keyFile, []byte("0123456789abcdef0123456789abcdef-csrf\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(writeFile(t, "wiki_api_url: http://autosre.autosre.svc:8080\nwiki_api_token_file: /nope\nwiki_csrf_key_file: /nope\n"), env(map[string]string{
 		"AUTOSRE_WIKI_API_TOKEN_FILE": tokFile,
 		"AUTOSRE_WIKI_API_TIMEOUT":    "20s",
+		"AUTOSRE_WIKI_CSRF_KEY_FILE":  keyFile,
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.WikiAPIURL != "http://autosre.autosre.svc:8080" || cfg.WikiAPITokenFile != tokFile || cfg.WikiAPITimeout != 20*time.Second {
+	if cfg.WikiAPIURL != "http://autosre.autosre.svc:8080" || cfg.WikiAPITokenFile != tokFile || cfg.WikiAPITimeout != 20*time.Second || cfg.WikiCSRFKeyFile != keyFile {
 		t.Fatalf("cfg = %+v", cfg)
 	}
 	if err := cfg.ValidateWiki(); err != nil {
@@ -563,6 +568,9 @@ func TestWikiSettings(t *testing.T) {
 	}
 	if tok, err := cfg.WikiAPIToken(); err != nil || tok != "0123456789abcdef-wiki" {
 		t.Fatalf("token = %q, %v", tok, err)
+	}
+	if key, err := cfg.WikiCSRFKey(); err != nil || string(key) != "0123456789abcdef0123456789abcdef-csrf" {
+		t.Fatalf("csrf key = %q, %v", key, err)
 	}
 	if def := Default(); def.WikiAPITimeout != 10*time.Second || def.ValidateWiki() == nil {
 		t.Fatalf("defaults: %+v", def)
@@ -590,6 +598,29 @@ func TestWikiInvalid(t *testing.T) {
 	cfg.WikiAPIURL = "http://autosre"
 	if err := cfg.ValidateWiki(); err == nil || !strings.Contains(err.Error(), "wiki_api_token_file") {
 		t.Fatalf("missing token file: %v", err)
+	}
+	cfg.WikiAPITokenFile = "/token"
+	if err := cfg.ValidateWiki(); err == nil || !strings.Contains(err.Error(), "wiki_csrf_key_file") {
+		t.Fatalf("missing csrf key file: %v", err)
+	}
+}
+
+func TestWikiCSRFKeyNeverInErrors(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Default()
+	for name, body := range map[string]string{"short": "secret-short-key", "two": "0123456789abcdef0123456789abcdef secret-other"} {
+		cfg.WikiCSRFKeyFile = filepath.Join(dir, name)
+		if err := os.WriteFile(cfg.WikiCSRFKeyFile, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := cfg.WikiCSRFKey()
+		if err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("%s: err = %v", name, err)
+		}
+	}
+	cfg.WikiCSRFKeyFile = filepath.Join(dir, "missing")
+	if _, err := cfg.WikiCSRFKey(); err == nil {
+		t.Fatal("read a missing file")
 	}
 }
 
