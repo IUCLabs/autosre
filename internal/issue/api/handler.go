@@ -135,30 +135,31 @@ type errorBody struct {
 	Fields []FieldError `json:"fields,omitempty"`
 }
 
+// authorized authenticates a status read; a delegate reads only as the verified person in its user token.
 func (h *Handler) authorized(w http.ResponseWriter, r *http.Request) bool {
-	if _, ok := h.o.Tokens.FromRequest(r); ok {
-		return true
-	}
-	h.o.Metrics.requests.WithLabelValues(OutcomeUnauthorized).Inc()
-	w.Header().Set("WWW-Authenticate", `Bearer realm="autosre"`)
-	writeJSON(w, http.StatusUnauthorized, errorBody{Error: "unauthorized"})
-	return false
+	_, err := h.o.Tokens.ForRead(r)
+	return h.authenticated(w, err, "issue read")
 }
 
 // writer authenticates a submission; a delegate needs a verified user token.
 func (h *Handler) writer(w http.ResponseWriter, r *http.Request) bool {
 	a, err := h.o.Tokens.ForWrite(r)
+	if err == nil && a.Via != "" {
+		h.o.Log.Info("issue submitted via delegate", "actor", a.Name, "via", a.Via)
+	}
+	return h.authenticated(w, err, "issue request")
+}
+
+// authenticated maps an auth error to 401, 403 or 503.
+func (h *Handler) authenticated(w http.ResponseWriter, err error, op string) bool {
 	switch {
 	case err == nil:
-		if a.Via != "" {
-			h.o.Log.Info("issue submitted via delegate", "actor", a.Name, "via", a.Via)
-		}
 		return true
 	case errors.Is(err, auth.ErrForbidden):
-		h.o.Log.Info("issue request refused: user token", "err", err)
+		h.o.Log.Info(op+" refused: user token", "err", err)
 		h.reject(w, http.StatusForbidden, OutcomeForbidden, "a verified user token in "+auth.UserTokenHeader+" from a permitted user is required", nil)
 	case errors.Is(err, auth.ErrUnavailable):
-		h.o.Log.Warn("issue request refused: identity provider unavailable", "err", err)
+		h.o.Log.Warn(op+" refused: identity provider unavailable", "err", err)
 		h.reject(w, http.StatusServiceUnavailable, OutcomeError, "identity provider unavailable", nil)
 	default:
 		h.o.Metrics.requests.WithLabelValues(OutcomeUnauthorized).Inc()
