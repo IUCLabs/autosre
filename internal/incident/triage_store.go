@@ -24,7 +24,44 @@ var (
 	ErrNotReady = errors.New("incident is no longer ready for this move")
 	// ErrUnknownCursor means the list's before ref names no incident.
 	ErrUnknownCursor = errors.New("before names no incident")
+	// ErrTargetRequired means a move to duplicate named no incident it duplicates.
+	ErrTargetRequired = errors.New("duplicate requires a duplicate_of target")
+	// ErrTargetUnexpected means a duplicate_of target came with a move to another state.
+	ErrTargetUnexpected = errors.New("duplicate_of is only for a move to duplicate")
+	// ErrTargetSelf means the incident was named as its own duplicate.
+	ErrTargetSelf = errors.New("an incident cannot duplicate itself")
+	// ErrTargetNotFound means duplicate_of names no incident.
+	ErrTargetNotFound = errors.New("duplicate_of names no incident")
+	// ErrTargetCycle means the target is, through its own duplicate_of links, a duplicate of this incident.
+	ErrTargetCycle = errors.New("duplicate_of would make a cycle")
+	// ErrTargetChanged means the incident is already a duplicate of a different incident.
+	ErrTargetChanged = errors.New("incident is already a duplicate of another incident")
 )
+
+// Link kinds; a link reads from_incident is <kind> to_incident.
+const (
+	LinkDuplicateOf  = "duplicate_of"
+	LinkRecurrenceOf = "recurrence_of"
+	LinkRelated      = "related"
+)
+
+// Link directions as seen from the incident a view shows.
+const (
+	// LinkOutbound means this incident is <kind> the linked one.
+	LinkOutbound = "outbound"
+	// LinkInbound means the linked incident is <kind> this one.
+	LinkInbound = "inbound"
+)
+
+// Link is one active link of an incident.
+type Link struct {
+	Kind       string    `json:"kind"`
+	Direction  string    `json:"direction"`
+	Ref        string    `json:"ref"`
+	Actor      string    `json:"actor"`
+	ActorClass string    `json:"actor_class"`
+	CreatedAt  time.Time `json:"created_at"`
+}
 
 // View is what the API shows of an incident.
 type View struct {
@@ -44,6 +81,7 @@ type View struct {
 	TriageActorClass string            `json:"triage_actor_class"`
 	TriageAt         time.Time         `json:"triage_at"`
 	CreatedAt        time.Time         `json:"created_at"`
+	Links            []Link            `json:"links"`
 	// IssuesReleased and IssuesCancelled count the held issues the transition that returned this view moved.
 	IssuesReleased  int64 `json:"-"`
 	IssuesCancelled int64 `json:"-"`
@@ -79,7 +117,9 @@ type Transition struct {
 	Reason string
 	// Expect, when set, must equal the current state.
 	Expect string
-	Actor  auth.Actor
+	// DuplicateOf is the ref of the incident a move to duplicate names; it is required for that move and refused for any other.
+	DuplicateOf string
+	Actor       auth.Actor
 	// ready, when set, is a query on the locked incident's id (then readyArgs) that must return true, else ErrNotReady.
 	ready     string
 	readyArgs []any
@@ -99,7 +139,48 @@ WHERE ($1::text[] IS NULL OR triage_state = ANY ($1))
 ORDER BY id DESC
 LIMIT $8`
 
-const cursorSQL = `SELECT id FROM incidents WHERE ref = $1`
+const idByRefSQL = `SELECT id FROM incidents WHERE ref = $1`
+
+// linksSQL returns the active links touching any of the incidents, oldest first.
+const linksSQL = `SELECT l.from_incident_id, l.to_incident_id, l.kind, f.ref, t.ref, l.actor, l.actor_class, l.created_at
+FROM incident_links l
+JOIN incidents f ON f.id = l.from_incident_id
+JOIN incidents t ON t.id = l.to_incident_id
+WHERE l.retired_at IS NULL AND (l.from_incident_id = ANY ($1) OR l.to_incident_id = ANY ($1))
+ORDER BY l.id`
+
+// linkLockClass and linkLockKey serialise moves to duplicate, so two concurrent moves cannot each pass the cycle check.
+// The lock is taken after the fingerprint lock and before the incident row lock, so a move never holds a row while
+// waiting for it. A link's foreign key takes FOR KEY SHARE on its target's row, which the FOR NO KEY UPDATE row locks
+// of triage and the processor never block, so writing a link never waits on another fingerprint's holder.
+const (
+	linkLockClass int32 = 0x61736c6b
+	linkLockKey   int32 = 0
+)
+
+// cycleSQL tells whether following active duplicate_of links from the target ($1) reaches the incident ($2).
+const cycleSQL = `WITH RECURSIVE chain (id) AS (
+    SELECT $1::bigint
+    UNION
+    SELECT l.to_incident_id FROM incident_links l JOIN chain c ON l.from_incident_id = c.id
+    WHERE l.kind = 'duplicate_of' AND l.retired_at IS NULL
+)
+SELECT EXISTS (SELECT 1 FROM chain WHERE id = $2)`
+
+// duplicateLinkSQL records what a duplicate incident duplicates, citing the transition's event.
+const duplicateLinkSQL = `INSERT INTO incident_links (from_incident_id, to_incident_id, kind, actor, actor_class, event_id, created_at)
+VALUES ($1, $2, 'duplicate_of', $3, $4, $5, $6)`
+
+// missingDuplicateLinkSQL gives a duplicate recorded before links existed the duplicate_of link its caller now names,
+// citing the newest event that moved it to duplicate.
+const missingDuplicateLinkSQL = `INSERT INTO incident_links (from_incident_id, to_incident_id, kind, actor, actor_class, event_id)
+SELECT $1, $2, 'duplicate_of', $3, $4,
+       (SELECT e.id FROM incident_events e WHERE e.incident_id = $1 AND e.to_state = 'duplicate' ORDER BY e.id DESC LIMIT 1)`
+
+// retireDuplicateSQL retires an incident's duplicate_of link when it is reopened, citing the reopen event.
+const retireDuplicateSQL = `UPDATE incident_links
+SET retired_at = $3, retired_event_id = $2
+WHERE from_incident_id = $1 AND kind = 'duplicate_of' AND retired_at IS NULL`
 
 // fingerprintSQL finds the alert to lock; a ref's fingerprint never changes, so it needs no row lock.
 const fingerprintSQL = `SELECT fingerprint FROM incidents WHERE ref = $1`
@@ -110,7 +191,7 @@ const newerSQL = `SELECT EXISTS (SELECT 1 FROM incidents WHERE fingerprint = $1 
 const byRefSQL = `SELECT ` + viewCols + `
 FROM incidents
 WHERE ref = $1
-FOR UPDATE`
+FOR NO KEY UPDATE`
 
 const triageSQL = `UPDATE incidents
 SET triage_state = $2, triage_reason = $3, triage_actor = $4, triage_actor_class = $5, triage_at = now(), updated_at = now()
@@ -197,7 +278,7 @@ func (s *TriageStore) List(ctx context.Context, f Filter) ([]View, error) {
 		var before any
 		if f.Before != "" {
 			var id int64
-			err := tx.QueryRow(ctx, cursorSQL, f.Before).Scan(&id)
+			err := tx.QueryRow(ctx, idByRefSQL, f.Before).Scan(&id)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrUnknownCursor
 			}
@@ -219,15 +300,109 @@ func (s *TriageStore) List(ctx context.Context, f Filter) ([]View, error) {
 			}
 			out = append(out, v)
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		rows.Close()
+		return loadLinks(ctx, tx, out)
 	})
 	return out, err
 }
 
+// loadLinks fills each view's active links in both directions with one query.
+func loadLinks(ctx context.Context, tx pgx.Tx, views []View) error {
+	if len(views) == 0 {
+		return nil
+	}
+	ids := make([]int64, len(views))
+	byID := make(map[int64]*View, len(views))
+	for i := range views {
+		views[i].Links = []Link{}
+		ids[i] = views[i].ID
+		byID[views[i].ID] = &views[i]
+	}
+	rows, err := tx.Query(ctx, linksSQL, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var from, to int64
+		var l Link
+		var fromRef, toRef string
+		if err := rows.Scan(&from, &to, &l.Kind, &fromRef, &toRef, &l.Actor, &l.ActorClass, &l.CreatedAt); err != nil {
+			return err
+		}
+		l.CreatedAt = l.CreatedAt.UTC()
+		if v := byID[from]; v != nil {
+			o := l
+			o.Direction, o.Ref = LinkOutbound, toRef
+			v.Links = append(v.Links, o)
+		}
+		if v := byID[to]; v != nil {
+			in := l
+			in.Direction, in.Ref = LinkInbound, fromRef
+			v.Links = append(v.Links, in)
+		}
+	}
+	return rows.Err()
+}
+
+// duplicateTarget returns the ref v is an active duplicate of, or "".
+func duplicateTarget(v View) string {
+	for _, l := range v.Links {
+		if l.Kind == LinkDuplicateOf && l.Direction == LinkOutbound {
+			return l.Ref
+		}
+	}
+	return ""
+}
+
+// checkTarget validates a move's duplicate_of shape before any read: required for duplicate, refused otherwise, never the incident itself.
+func checkTarget(t Transition) error {
+	switch {
+	case t.To == TriageDuplicate && t.DuplicateOf == "":
+		return ErrTargetRequired
+	case t.To != TriageDuplicate && t.DuplicateOf != "":
+		return ErrTargetUnexpected
+	case t.DuplicateOf != "" && t.DuplicateOf == t.Ref:
+		return ErrTargetSelf
+	}
+	return nil
+}
+
+// resolveTarget finds the duplicate_of incident and refuses one that already duplicates cur; the caller holds the link lock.
+func resolveTarget(ctx context.Context, tx pgx.Tx, ref string, cur int64) (int64, error) {
+	var id int64
+	err := tx.QueryRow(ctx, idByRefSQL, ref).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrTargetNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if id == cur {
+		return 0, ErrTargetSelf
+	}
+	var cycle bool
+	if err := tx.QueryRow(ctx, cycleSQL, id, cur).Scan(&cycle); err != nil {
+		return 0, err
+	}
+	if cycle {
+		return 0, ErrTargetCycle
+	}
+	return id, nil
+}
+
 // Triage applies t under the alert's fingerprint lock and the incident's row lock, taken in the processor's order so its
 // latest-incident pick never waits on a row this changes; it records the event and, in the same transaction, releases the
-// incident's held issues on will_fix or cancels them on wont_fix or duplicate. A move to the current state changes nothing and returns false.
+// incident's held issues on will_fix or cancels them on wont_fix or duplicate. A move to duplicate writes its duplicate_of
+// link and a reopen retires it, both citing the transition's event. A move to the current state changes nothing and returns false,
+// except that repeating duplicate on an incident with no active duplicate_of link, one recorded before links existed, writes it.
 func (s *TriageStore) Triage(ctx context.Context, t Transition) (View, bool, error) {
+	if err := checkTarget(t); err != nil {
+		return View{}, false, err
+	}
 	var v View
 	changed := false
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
@@ -241,6 +416,11 @@ func (s *TriageStore) Triage(ctx context.Context, t Transition) (View, bool, err
 		}
 		if err := (pgState{tx: tx}).lock(ctx, fp); err != nil {
 			return err
+		}
+		if t.To == TriageDuplicate {
+			if _, err := tx.Exec(ctx, lockSQL, linkLockClass, linkLockKey); err != nil {
+				return err
+			}
 		}
 		cur, err := scanView(tx.QueryRow(ctx, byRefSQL, t.Ref))
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -256,7 +436,31 @@ func (s *TriageStore) Triage(ctx context.Context, t Transition) (View, bool, err
 			if !MaySet(t.Actor, t.To) {
 				return ErrForbidden
 			}
-			v = cur
+			views := []View{cur}
+			if err := loadLinks(ctx, tx, views); err != nil {
+				return err
+			}
+			v = views[0]
+			prev := duplicateTarget(v)
+			switch {
+			case t.DuplicateOf == "" || prev == t.DuplicateOf:
+				return nil
+			case prev != "":
+				return ErrTargetChanged
+			}
+			target, err := resolveTarget(ctx, tx, t.DuplicateOf, cur.ID)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, missingDuplicateLinkSQL, cur.ID, target, t.Actor.Name, string(t.Actor.Class)); err != nil {
+				return err
+			}
+			changed = true
+			views = []View{cur}
+			if err := loadLinks(ctx, tx, views); err != nil {
+				return err
+			}
+			v = views[0]
 			return nil
 		}
 		if t.ready != "" {
@@ -280,6 +484,12 @@ func (s *TriageStore) Triage(ctx context.Context, t Transition) (View, bool, err
 				return ErrConflict
 			}
 		}
+		var target int64
+		if t.To == TriageDuplicate {
+			if target, err = resolveTarget(ctx, tx, t.DuplicateOf, cur.ID); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec(ctx, healCreatedSQL, cur.ID, auth.System.Name, string(auth.System.Class)); err != nil {
 			return err
 		}
@@ -290,6 +500,16 @@ func (s *TriageStore) Triage(ctx context.Context, t Transition) (View, bool, err
 		var eventID int64
 		if err := tx.QueryRow(ctx, eventSQL, cur.ID, cur.TriageState, t.To, t.Actor.Name, string(t.Actor.Class), nullString(t.Reason), at).Scan(&eventID); err != nil {
 			return err
+		}
+		switch {
+		case t.To == TriageDuplicate:
+			if _, err := tx.Exec(ctx, duplicateLinkSQL, cur.ID, target, t.Actor.Name, string(t.Actor.Class), eventID, at); err != nil {
+				return err
+			}
+		case t.To == TriageInvestigating && (cur.TriageState == TriageDuplicate || cur.TriageState == TriageClosed):
+			if _, err := tx.Exec(ctx, retireDuplicateSQL, cur.ID, eventID, at); err != nil {
+				return err
+			}
 		}
 		v = cur
 		if sql := heldIssuesSQL(t.To); sql != "" {
@@ -305,6 +525,11 @@ func (s *TriageStore) Triage(ctx context.Context, t Transition) (View, bool, err
 		}
 		v.TriageState, v.TriageReason, v.TriageActor, v.TriageActorClass, v.TriageAt = t.To, t.Reason, t.Actor.Name, string(t.Actor.Class), at.UTC()
 		changed = true
+		views := []View{v}
+		if err := loadLinks(ctx, tx, views); err != nil {
+			return err
+		}
+		v = views[0]
 		return nil
 	})
 	var pgErr *pgconn.PgError
