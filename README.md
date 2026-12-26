@@ -108,7 +108,7 @@ with `AUTOSRE_API_TOKEN_BEN` and `AUTOSRE_API_TOKEN_INVESTIGATOR` in the environ
 
 ### Delegates
 
-A `delegate` is a service acting for people, such as the wiki: it calls with its own token in `Authorization: Bearer <token>` and, to write, the person's OIDC ID token (forwarded by oauth2-proxy) in `X-Autosre-User-Token`.
+A `delegate` is a service acting for people, such as the wiki: it calls with its own token in `Authorization: Bearer <token>` and, on every call, the person's OIDC ID token (forwarded by oauth2-proxy) in `X-Autosre-User-Token`.
 
 ```yaml
 api_actors:
@@ -120,9 +120,8 @@ oidc_user_group: akP-autosre-user
 oidc_approver_group: akP-autosre-approver
 ```
 
-- A delegate token alone may read (`GET` endpoints) and acts as itself; the user token is not consulted.
-- A write (`POST` triage or issue) from a delegate without a user token is refused `403`. autosre verifies the user token itself: an asymmetric signature (RS, PS, ES or EdDSA; `none` and HMAC are refused whatever the issuer advertises) against the issuer's JWKS, `iss` equal to `oidc_issuer_url`, `aud` containing `oidc_audience`, a non-empty `sub`, and `exp` and `nbf` each with 30s leeway. Discovery happens on first use and a failed one is retried after 10s; the JWKS is cached and refetched when a token names a key it does not hold, at most once every 10s, so a key rotated in less than 10s after the last fetch is accepted once that window passes. A bad token is `401`; a user outside `oidc_user_group` is `403`; an issuer whose discovery or JWKS cannot be fetched is `503`.
-- The verified user becomes the actor: class `human`, name from `preferred_username` (else `email`, only when `email_verified` is `true`), `approver` only when the groups claim holds `oidc_approver_group`. A user whose name matches, ignoring case, any `api_actors` name, `api` or `autosre` is refused `403`, so a delegated write cannot be recorded as a static actor's. Nothing else in the request names the actor.
+- A delegate token alone reads nothing: a read (`GET` endpoints) without a user token is refused `401`, and a write (`POST` triage or issue) without one `403`. Reads and writes verify the user token the same way and need a user in `oidc_user_group`; only a triage move to `will_fix` or `wont_fix` also needs `oidc_approver_group`. autosre verifies the user token itself: an asymmetric signature (RS, PS, ES or EdDSA; `none` and HMAC are refused whatever the issuer advertises) against the issuer's JWKS, `iss` equal to `oidc_issuer_url`, `aud` containing `oidc_audience`, a non-empty `sub`, and `exp` and `nbf` each with 30s leeway. Discovery happens on first use and a failed one is retried after 10s; the JWKS is cached and refetched when a token names a key it does not hold, at most once every 10s, so a key rotated in less than 10s after the last fetch is accepted once that window passes. A bad token is `401`; a user outside `oidc_user_group` is `403`; an issuer whose discovery or JWKS cannot be fetched is `503`.
+- The verified user becomes the actor: class `human`, name from `preferred_username` (else `email`, only when `email_verified` is `true`), `approver` only when the groups claim holds `oidc_approver_group`. A user whose name matches, ignoring case, any `api_actors` name, `api` or `autosre` is refused `403`, so a delegated call cannot be recorded as a static actor's. Nothing else in the request names the actor.
 - Triage by a delegated user records that name and class `human`, plus the delegate in `via` and the token's `sub` in `subject`, on both the `incident_events` row and the incident (`triage_via`, `triage_subject`, shown in the API when set); logs add `via=<delegate>`. Direct callers leave both empty.
 - Any other token's `X-Autosre-User-Token` header is ignored: static `human` and `llm` actors keep their configured identity.
 
@@ -196,7 +195,7 @@ A burst of alerts must not become a burst of incidents. Before the processor cre
 
 ## Triage API
 
-Both endpoints take any API token (`Authorization: Bearer <token>`); the token's actor decides which transitions it may make. A [delegate](#delegates) may list alone, but triages only as the verified person in `X-Autosre-User-Token`.
+Both endpoints take any API token (`Authorization: Bearer <token>`); the token's actor decides which transitions it may make. A [delegate](#delegates) lists and triages only as the verified person in `X-Autosre-User-Token`.
 
 | State | Meaning | Reached from | Who may set it |
 | --- | --- | --- | --- |
@@ -243,7 +242,7 @@ Every move updates `triage_state`, `triage_reason`, `triage_actor`, `triage_acto
 | `limit` | 1 to 500, default 100 |
 | `before` | the `next` value of the previous page (an `inc-` ref; one that names no incident is a 400) |
 
-The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields, `created_at` and `links`.
+The response is `{"incidents": [...], "next": "<ref>"}`; `next` is present when the page is full. Each incident shows `ref`, `alert_status`, `labels`, `annotations`, `first_starts_at`, `episode_starts_at`, `resolved_at`, `reopen_count`, `wont_fix_refires`, the triage fields, `created_at` and `links`. A missing or unknown token, or a delegate's missing or failed user token, is `401`; a delegated user outside `oidc_user_group` `403`; an unreachable issuer `503`. Reads are not counted in `autosre_triage_requests_total`.
 
 ### Incident links
 
@@ -275,7 +274,7 @@ Every incident the API returns carries `links`, its active links in both directi
 
 ## Issue API
 
-`POST /api/v1/issues` with any [API token](#api-actors) (a [delegate](#delegates) also needs a verified `X-Autosre-User-Token`, else `401`/`403`/`503` as for triage) as `Authorization: Bearer <token>` and `Content-Type: application/json` queues an issue. autosre checks every field, scrubs text bound for a public target, renders the body from a fixed layout and creates the issue itself; callers never write to the provider. The body is at most 256 KiB, unknown fields are rejected, and every string is trimmed.
+`POST /api/v1/issues` with any [API token](#api-actors) (a [delegate](#delegates) also needs a verified `X-Autosre-User-Token`, here and on `GET`, else `401`/`403`/`503` as for triage) as `Authorization: Bearer <token>` and `Content-Type: application/json` queues an issue. autosre checks every field, scrubs text bound for a public target, renders the body from a fixed layout and creates the issue itself; callers never write to the provider. The body is at most 256 KiB, unknown fields are rejected, and every string is trimmed.
 
 | Field | | Rules |
 | --- | --- | --- |

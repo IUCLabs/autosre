@@ -20,7 +20,7 @@ const (
 	ClassSystem Class = "system"
 	ClassLLM    Class = "llm"
 	ClassHuman  Class = "human"
-	// ClassDelegate is a service acting for people, such as the wiki: alone it may only read.
+	// ClassDelegate is a service acting for people, such as the wiki: it reads and writes only as a verified user.
 	ClassDelegate Class = "delegate"
 )
 
@@ -145,8 +145,8 @@ func (t *Tokens) Lookup(token string) (Actor, bool) {
 	return found, ok == 1
 }
 
-// SetUserVerifier lets delegates write on behalf of a verified user; call it before serving. A user whose name matches
-// a token's actor, autosre or any reserved name is refused, so a delegated write cannot be audited as a static actor.
+// SetUserVerifier lets delegates read and write on behalf of a verified user; call it before serving. A user whose name matches
+// a token's actor, autosre or any reserved name is refused, so a delegated call cannot be audited as a static actor.
 func (t *Tokens) SetUserVerifier(v UserVerifier, reserved ...string) {
 	t.users = v
 	t.reserved = append([]string{System.Name}, reserved...)
@@ -164,8 +164,7 @@ func (t *Tokens) isReserved(name string) bool {
 	return false
 }
 
-// FromRequest authenticates the request's bearer token for a read; a delegate reads as itself and the user token is not consulted.
-func (t *Tokens) FromRequest(r *http.Request) (Actor, bool) {
+func (t *Tokens) bearer(r *http.Request) (Actor, bool) {
 	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok {
 		return Actor{}, false
@@ -173,9 +172,20 @@ func (t *Tokens) FromRequest(r *http.Request) (Actor, bool) {
 	return t.Lookup(strings.TrimSpace(got))
 }
 
+// ForRead authenticates a read: a delegate must carry a user token from a permitted user, verified as for a write, and
+// reads as that person; without one it is refused, so the delegate's token alone reads nothing.
+func (t *Tokens) ForRead(r *http.Request) (Actor, error) {
+	return t.authenticate(r, ErrUnauthorized, "read")
+}
+
 // ForWrite authenticates a state-changing request: a delegate must carry a user token, which becomes the actor; other callers' user token headers are ignored.
 func (t *Tokens) ForWrite(r *http.Request) (Actor, error) {
-	a, ok := t.FromRequest(r)
+	return t.authenticate(r, ErrForbidden, "write")
+}
+
+// authenticate resolves the bearer and, for a delegate, the user it acts for; missing is the error for a delegate without a user token.
+func (t *Tokens) authenticate(r *http.Request, missing error, verb string) (Actor, error) {
+	a, ok := t.bearer(r)
 	if !ok {
 		return Actor{}, ErrUnauthorized
 	}
@@ -184,7 +194,7 @@ func (t *Tokens) ForWrite(r *http.Request) (Actor, error) {
 	}
 	raw := strings.TrimSpace(r.Header.Get(UserTokenHeader))
 	if raw == "" || t.users == nil {
-		return Actor{}, fmt.Errorf("%w: delegate %s needs a user token to write", ErrForbidden, a.Name)
+		return Actor{}, fmt.Errorf("%w: delegate %s needs a user token to %s", missing, a.Name, verb)
 	}
 	u, err := t.users.Verify(r.Context(), raw)
 	switch {

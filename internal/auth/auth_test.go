@@ -25,7 +25,7 @@ func tokens(t *testing.T) *Tokens {
 	return tok
 }
 
-func TestFromRequest(t *testing.T) {
+func TestBearer(t *testing.T) {
 	tok := tokens(t)
 	for name, c := range map[string]struct {
 		header string
@@ -45,7 +45,7 @@ func TestFromRequest(t *testing.T) {
 		if c.header != "" {
 			r.Header.Set("Authorization", c.header)
 		}
-		got, ok := tok.FromRequest(r)
+		got, ok := tok.bearer(r)
 		if ok != c.ok || got != c.want {
 			t.Errorf("%s: got %+v %v, want %+v %v", name, got, ok, c.want, c.ok)
 		}
@@ -161,13 +161,55 @@ func TestForWrite(t *testing.T) {
 	}
 }
 
-func TestDelegateReadsAsItself(t *testing.T) {
-	tok := delegateTokens(t, fakeUsers{"alice-jwt": {a: Actor{Name: "alice", Class: ClassHuman, Approver: true}}})
+func TestForRead(t *testing.T) {
+	users := fakeUsers{
+		"alice-jwt":    {a: Actor{Name: "alice", Class: ClassHuman, Subject: "sub-alice"}},
+		"ben-jwt":      {a: Actor{Name: "Ben", Class: ClassHuman, Subject: "sub-ben"}},
+		"nosub-jwt":    {a: Actor{Name: "carol", Class: ClassHuman}},
+		"outsider-jwt": {err: fmt.Errorf("%w: not in group", ErrForbidden)},
+		"down-jwt":     {err: fmt.Errorf("%w: discovery", ErrUnavailable)},
+		"llm-jwt":      {a: Actor{Name: "x", Class: ClassLLM}},
+	}
+	tok := delegateTokens(t, users)
+	for name, c := range map[string]struct {
+		bearer, user string
+		want         Actor
+		err          error
+	}{
+		"delegate with user, no approver": {wikiTok, "alice-jwt", Actor{Name: "alice", Class: ClassHuman, Via: "wiki", Subject: "sub-alice"}, nil},
+		"delegate alone":                  {wikiTok, "", Actor{}, ErrUnauthorized},
+		"delegate blank user":             {wikiTok, "  ", Actor{}, ErrUnauthorized},
+		"delegate forged user":            {wikiTok, "forged-jwt", Actor{}, ErrUnauthorized},
+		"user without subject":            {wikiTok, "nosub-jwt", Actor{}, ErrUnauthorized},
+		"delegate outsider":               {wikiTok, "outsider-jwt", Actor{}, ErrForbidden},
+		"user named as human":             {wikiTok, "ben-jwt", Actor{}, ErrForbidden},
+		"verifier yields non-hum":         {wikiTok, "llm-jwt", Actor{}, ErrForbidden},
+		"delegate issuer down":            {wikiTok, "down-jwt", Actor{}, ErrUnavailable},
+		"no bearer, user token":           {"", "alice-jwt", Actor{}, ErrUnauthorized},
+		"human ignores header":            {benTok, "forged-jwt", Actor{Name: "ben", Class: ClassHuman, Approver: true}, nil},
+		"llm alone":                       {llmTok, "", Actor{Name: "investigator", Class: ClassLLM}, nil},
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		if c.bearer != "" {
+			r.Header.Set("Authorization", "Bearer "+c.bearer)
+		}
+		if c.user != "" {
+			r.Header.Set(UserTokenHeader, c.user)
+		}
+		got, err := tok.ForRead(r)
+		if got != c.want || !errors.Is(err, c.err) || (c.err == nil) != (err == nil) {
+			t.Errorf("%s: got %+v %v, want %+v %v", name, got, err, c.want, c.err)
+		}
+	}
+}
+
+func TestDelegateWithoutVerifierCannotRead(t *testing.T) {
+	tok := delegateTokens(t, nil)
 	r := httptest.NewRequest("GET", "/", nil)
 	r.Header.Set("Authorization", "Bearer "+wikiTok)
-	r.Header.Set(UserTokenHeader, "alice-jwt")
-	if a, ok := tok.FromRequest(r); !ok || a != (Actor{Name: "wiki", Class: ClassDelegate}) {
-		t.Fatalf("got %+v %v", a, ok)
+	r.Header.Set(UserTokenHeader, "anything")
+	if _, err := tok.ForRead(r); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("got %v", err)
 	}
 }
 
