@@ -4,6 +4,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/issue/provider/github"
 	"github.com/IUCLabs/autosre/internal/leader"
+	"github.com/IUCLabs/autosre/internal/llm"
 )
 
 // EnvPrefix namespaces every autosre environment variable, including the
@@ -99,6 +101,12 @@ type Config struct {
 	WikiAPITimeout   time.Duration `yaml:"wiki_api_timeout"`
 	// WikiCSRFKeyFile holds the key the wiki signs its form tokens with; shared by every wiki replica.
 	WikiCSRFKeyFile string `yaml:"wiki_csrf_key_file"`
+	// LLMCommand is the headless Claude Code argv; in a pod it runs under `ccproxy key exec --` so autosre never holds the key.
+	LLMCommand      []string      `yaml:"llm_command"`
+	LLMModel        string        `yaml:"llm_model"`
+	LLMTimeout      time.Duration `yaml:"llm_timeout"`
+	LLMMaxTurns     int           `yaml:"llm_max_turns"`
+	LLMMaxBudgetUSD float64       `yaml:"llm_max_budget_usd"`
 	// LeaderElection is auto (a Lease when in-cluster), enabled or disabled.
 	LeaderElection          string `yaml:"leader_election"`
 	LeaderElectionLease     string `yaml:"leader_election_lease"`
@@ -186,6 +194,10 @@ func Default() Config {
 		OIDCGroupsClaim: "ak_groups",
 
 		WikiAPITimeout:      10 * time.Second,
+		LLMCommand:          slices.Clone(llm.DefaultCommand),
+		LLMTimeout:          5 * time.Minute,
+		LLMMaxTurns:         10,
+		LLMMaxBudgetUSD:     1,
 		LeaderElection:      leader.ModeAuto,
 		LeaderElectionLease: "autosre",
 	}
@@ -274,6 +286,9 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	if err := applyIssueEnv(cfg, lookup); err != nil {
 		return err
 	}
+	if err := applyLLMEnv(cfg, lookup); err != nil {
+		return err
+	}
 	for name, dst := range map[string]*int{
 		"STORM_RULE_LIMIT":       &cfg.StormRuleLimit,
 		"STORM_GLOBAL_LIMIT":     &cfg.StormGlobalLimit,
@@ -317,6 +332,31 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		}
 	}
 	return nil
+}
+
+// applyLLMEnv reads AUTOSRE_LLM_COMMAND as a JSON array, since arguments may hold spaces or commas.
+func applyLLMEnv(cfg *Config, lookup func(string) (string, bool)) error {
+	if v, ok := lookup(EnvPrefix + "LLM_COMMAND"); ok && strings.TrimSpace(v) != "" {
+		var argv []string
+		if err := json.Unmarshal([]byte(v), &argv); err != nil {
+			return fmt.Errorf("invalid %sLLM_COMMAND: want a JSON array of strings: %w", EnvPrefix, err)
+		}
+		cfg.LLMCommand = argv
+	}
+	if v, ok := lookup(EnvPrefix + "LLM_MODEL"); ok && v != "" {
+		cfg.LLMModel = strings.TrimSpace(v)
+	}
+	if v, ok := lookup(EnvPrefix + "LLM_MAX_BUDGET_USD"); ok && v != "" {
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return fmt.Errorf("invalid %sLLM_MAX_BUDGET_USD: %w", EnvPrefix, err)
+		}
+		cfg.LLMMaxBudgetUSD = f
+	}
+	if err := envInt(lookup, "LLM_MAX_TURNS", &cfg.LLMMaxTurns); err != nil {
+		return err
+	}
+	return envDuration(lookup, "LLM_TIMEOUT", &cfg.LLMTimeout)
 }
 
 func applyIssueEnv(cfg *Config, lookup func(string) (string, bool)) error {
@@ -498,7 +538,61 @@ func (c Config) Validate() error {
 	if err := c.validateWikiShape(); err != nil {
 		return err
 	}
+	if err := c.validateLLM(); err != nil {
+		return err
+	}
 	return c.validateOIDC()
+}
+
+const (
+	minLLMTimeout      = 10 * time.Second
+	maxLLMTimeout      = time.Hour
+	maxLLMTurns        = 100
+	maxLLMBudgetUSD    = 100
+	maxLLMCommandArgs  = 32
+	maxLLMCommandArgSz = 4096
+)
+
+// llmRunnerFlags are appended by the runner per call, so llm_command must not set them.
+var llmRunnerFlags = []string{"--model", "--max-turns", "--max-budget-usd", "--json-schema"}
+
+var llmModelRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,199}$`)
+
+func (c Config) validateLLM() error {
+	if len(c.LLMCommand) == 0 || len(c.LLMCommand) > maxLLMCommandArgs {
+		return fmt.Errorf("llm_command must hold 1 to %d arguments", maxLLMCommandArgs)
+	}
+	jsonOutput := false
+	for i, a := range c.LLMCommand {
+		if a == "" && i == 0 || len(a) > maxLLMCommandArgSz || strings.ContainsRune(a, 0) {
+			return fmt.Errorf("llm_command[%d] must be a non-empty argument of at most %d bytes", i, maxLLMCommandArgSz)
+		}
+		name, _, _ := strings.Cut(a, "=")
+		if slices.Contains(llmRunnerFlags, name) {
+			return fmt.Errorf("llm_command[%d]: %s is set per call from the llm_* keys", i, name)
+		}
+		if a == "--output-format=json" || a == "--output-format" && i+1 < len(c.LLMCommand) && c.LLMCommand[i+1] == "json" {
+			jsonOutput = true
+		} else if name == "--output-format" {
+			return fmt.Errorf("llm_command[%d]: --output-format must be json", i)
+		}
+	}
+	if !jsonOutput {
+		return errors.New("llm_command must pass --output-format json")
+	}
+	if c.LLMModel != "" && !llmModelRE.MatchString(c.LLMModel) {
+		return fmt.Errorf("llm_model must be a model alias or name, got %q", c.LLMModel)
+	}
+	if c.LLMTimeout < minLLMTimeout || c.LLMTimeout > maxLLMTimeout {
+		return fmt.Errorf("llm_timeout must be between %s and %s, got %s", minLLMTimeout, maxLLMTimeout, c.LLMTimeout)
+	}
+	if c.LLMMaxTurns < 1 || c.LLMMaxTurns > maxLLMTurns {
+		return fmt.Errorf("llm_max_turns must be 1 to %d, got %d", maxLLMTurns, c.LLMMaxTurns)
+	}
+	if !(c.LLMMaxBudgetUSD > 0 && c.LLMMaxBudgetUSD <= maxLLMBudgetUSD) {
+		return fmt.Errorf("llm_max_budget_usd must be above 0 and at most %d, got %v", maxLLMBudgetUSD, c.LLMMaxBudgetUSD)
+	}
+	return nil
 }
 
 // maxWikiAPITimeout keeps a wiki page from hanging on autosre well past the API's own 5s read deadline.

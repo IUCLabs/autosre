@@ -1,0 +1,306 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	// MaxPromptBytes stays under Claude Code's 10MB cap on piped stdin.
+	MaxPromptBytes = 8 << 20
+	// DefaultMaxOutputBytes bounds what a runaway command can make autosre buffer.
+	DefaultMaxOutputBytes = 4 << 20
+	maxStderrBytes        = 64 << 10
+	// waitDelay is how long Wait waits for the killed group to release its pipes.
+	waitDelay = 2 * time.Second
+	// childEnvDenyPrefix keeps autosre's own secrets (API tokens, GitHub key, database) out of the model's process.
+	childEnvDenyPrefix = "AUTOSRE_"
+)
+
+// DefaultCommand is the headless Claude Code invocation; in a pod it is wrapped as `ccproxy key exec -- claude ...`
+// so the proxy, not autosre, supplies the credentials.
+var DefaultCommand = []string{"claude", "-p", "--output-format", "json"}
+
+// Exec runs Command with the prompt on stdin and appends --model, --max-turns, --max-budget-usd and --json-schema.
+type Exec struct {
+	Command        []string
+	Model          string
+	Timeout        time.Duration
+	MaxTurns       int
+	MaxBudgetUSD   float64
+	MaxOutputBytes int64
+	// Env replaces the filtered process environment when non-nil.
+	Env []string
+}
+
+// envelope is the `claude -p --output-format json` result message (the Agent SDK's SDKResultMessage).
+type envelope struct {
+	Type             string          `json:"type"`
+	Subtype          string          `json:"subtype"`
+	IsError          *bool           `json:"is_error"`
+	Result           string          `json:"result"`
+	StructuredOutput json.RawMessage `json:"structured_output"`
+	TotalCostUSD     float64         `json:"total_cost_usd"`
+	NumTurns         int             `json:"num_turns"`
+	DurationMS       int64           `json:"duration_ms"`
+	SessionID        string          `json:"session_id"`
+	Errors           []string        `json:"errors"`
+}
+
+// Run executes one model call and returns the answer only if every check passes.
+func (e *Exec) Run(ctx context.Context, req Request) (json.RawMessage, Usage, error) {
+	if len(e.Command) == 0 || e.Command[0] == "" {
+		return nil, Usage{}, fmt.Errorf("%w: no command", ErrInvalidRequest)
+	}
+	if e.Timeout <= 0 || e.MaxTurns < 1 || e.MaxBudgetUSD <= 0 {
+		return nil, Usage{}, fmt.Errorf("%w: timeout, max turns and max budget must be positive", ErrInvalidRequest)
+	}
+	if strings.TrimSpace(req.Prompt) == "" || len(req.Prompt) > MaxPromptBytes {
+		return nil, Usage{}, fmt.Errorf("%w: prompt must be 1 to %d bytes", ErrInvalidRequest, MaxPromptBytes)
+	}
+	schema, err := CompileSchema(req.Schema)
+	if err != nil {
+		return nil, Usage{}, err
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, req.Schema); err != nil {
+		return nil, Usage{}, fmt.Errorf("%w: %v", ErrInvalidSchema, err)
+	}
+
+	stdout, exitErr, err := e.exec(ctx, e.args(compact.String()), req.Prompt)
+	if err != nil {
+		return nil, Usage{}, err
+	}
+	env, perr := parseEnvelope(stdout)
+	if perr != nil {
+		if exitErr != nil {
+			return nil, Usage{}, fmt.Errorf("%w: %s", ErrCommand, exitStatus(exitErr))
+		}
+		return nil, Usage{}, perr
+	}
+	usage := Usage{CostUSD: env.TotalCostUSD, Turns: env.NumTurns, DurationMS: env.DurationMS, SessionID: env.SessionID, Subtype: env.Subtype}
+	if err := e.checkEnvelope(env); err != nil {
+		return nil, usage, err
+	}
+	if exitErr != nil {
+		return nil, usage, fmt.Errorf("%w: %s after a success result", ErrCommand, exitStatus(exitErr))
+	}
+	answer, err := answerJSON(env)
+	if err != nil {
+		return nil, usage, err
+	}
+	if err := schema.Validate(answer); err != nil {
+		return nil, usage, err
+	}
+	var out bytes.Buffer
+	if err := json.Compact(&out, answer); err != nil {
+		return nil, usage, fmt.Errorf("%w: %v", ErrInvalidOutput, err)
+	}
+	return out.Bytes(), usage, nil
+}
+
+func (e *Exec) args(schema string) []string {
+	args := append([]string{}, e.Command[1:]...)
+	if e.Model != "" {
+		args = append(args, "--model", e.Model)
+	}
+	return append(args,
+		"--max-turns", strconv.Itoa(e.MaxTurns),
+		"--max-budget-usd", strconv.FormatFloat(e.MaxBudgetUSD, 'f', -1, 64),
+		"--json-schema", schema,
+	)
+}
+
+// exec returns stdout and the command's exit error separately, so a JSON error result on a non-zero exit still reads.
+func (e *Exec) exec(ctx context.Context, args []string, prompt string) ([]byte, error, error) {
+	runCtx, cancel := context.WithTimeout(ctx, e.Timeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, e.Command[0], args...)
+	cmd.Stdin = strings.NewReader(prompt)
+	limit := e.MaxOutputBytes
+	if limit <= 0 {
+		limit = DefaultMaxOutputBytes
+	}
+	stdout := &capWriter{max: limit}
+	cmd.Stdout = stdout
+	cmd.Stderr = &capWriter{max: maxStderrBytes}
+	cmd.Env = e.Env
+	if cmd.Env == nil {
+		cmd.Env = childEnv(os.Environ())
+	}
+	setProcessGroup(cmd)
+	cmd.Cancel = func() error { return killProcessGroup(cmd) }
+	cmd.WaitDelay = waitDelay
+
+	runErr := cmd.Run()
+	if cmd.Process != nil {
+		_ = killProcessGroup(cmd)
+	}
+	switch {
+	case errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil:
+		return nil, nil, fmt.Errorf("%w after %s", ErrTimeout, e.Timeout)
+	case ctx.Err() != nil:
+		return nil, nil, ctx.Err()
+	case stdout.over:
+		return nil, nil, fmt.Errorf("%w: more than %d bytes", ErrOutputTooLarge, limit)
+	}
+	var ee *exec.ExitError
+	if runErr != nil && !errors.As(runErr, &ee) {
+		return nil, nil, fmt.Errorf("%w: %v", ErrCommand, runErr)
+	}
+	if ee != nil {
+		return stdout.buf.Bytes(), ee, nil
+	}
+	return stdout.buf.Bytes(), nil, nil
+}
+
+func exitStatus(err error) string {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return fmt.Sprintf("exit status %d", ee.ExitCode())
+	}
+	return "failed"
+}
+
+func childEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		if !strings.HasPrefix(kv, childEnvDenyPrefix) {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+func (e *Exec) checkEnvelope(env envelope) error {
+	switch env.Subtype {
+	case "success":
+	case "error_max_budget_usd":
+		return fmt.Errorf("%w: command stopped at $%.4f", ErrOverBudget, env.TotalCostUSD)
+	case "error_max_turns":
+		return fmt.Errorf("%w: command stopped after %d turns", ErrMaxTurns, env.NumTurns)
+	default:
+		return fmt.Errorf("%w: result subtype %q%s", ErrModel, clip(env.Subtype), firstError(env.Errors))
+	}
+	if *env.IsError {
+		return fmt.Errorf("%w: is_error set", ErrModel)
+	}
+	// The command's own cap can overshoot, so the reported total is checked again here.
+	if env.TotalCostUSD < 0 || env.TotalCostUSD > e.MaxBudgetUSD {
+		return fmt.Errorf("%w: reported $%.4f, limit $%.4f", ErrOverBudget, env.TotalCostUSD, e.MaxBudgetUSD)
+	}
+	if env.NumTurns > e.MaxTurns {
+		return fmt.Errorf("%w: reported %d turns, limit %d", ErrMaxTurns, env.NumTurns, e.MaxTurns)
+	}
+	return nil
+}
+
+func firstError(errs []string) string {
+	if len(errs) == 0 {
+		return ""
+	}
+	s := strings.ToValidUTF8(errs[0], "")
+	if len(s) > 200 {
+		s = s[:200] + "..."
+	}
+	return ": " + strconv.Quote(s)
+}
+
+// parseEnvelope accepts stdout that is the result object alone or, tolerating stray lines, has it as one line.
+func parseEnvelope(b []byte) (envelope, error) {
+	if env, ok := decodeEnvelope(bytes.TrimSpace(b)); ok {
+		return env, nil
+	}
+	lines := bytes.Split(b, []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := bytes.TrimSpace(lines[i])
+		if len(line) > 0 && line[0] == '{' {
+			if env, ok := decodeEnvelope(line); ok {
+				return env, nil
+			}
+		}
+	}
+	return envelope{}, fmt.Errorf("%w: no result object in %d bytes of output", ErrInvalidOutput, len(b))
+}
+
+func decodeEnvelope(b []byte) (envelope, bool) {
+	var env envelope
+	if len(b) == 0 || b[0] != '{' || json.Unmarshal(b, &env) != nil {
+		return envelope{}, false
+	}
+	if env.Type != "result" || env.Subtype == "" || env.IsError == nil {
+		return envelope{}, false
+	}
+	return env, true
+}
+
+// answerJSON prefers --json-schema's structured_output and otherwise extracts the one JSON object in the result text.
+func answerJSON(env envelope) ([]byte, error) {
+	if so := bytes.TrimSpace(env.StructuredOutput); len(so) > 0 && !bytes.Equal(so, []byte("null")) {
+		return so, nil
+	}
+	return extractObject(env.Result)
+}
+
+// maxExtractAttempts bounds the quadratic brace scan over hostile text; braces inside a found object do not count.
+const maxExtractAttempts = 64
+
+// extractObject fails on zero or several candidate objects, fenced or not, rather than guessing which one the model meant.
+func extractObject(text string) ([]byte, error) {
+	t := strings.TrimSpace(text)
+	if strings.HasPrefix(t, "{") && json.Valid([]byte(t)) {
+		return []byte(t), nil
+	}
+	var found [][]byte
+	attempts := 0
+	for i := 0; i < len(t); i++ {
+		if t[i] != '{' {
+			continue
+		}
+		if attempts++; attempts > maxExtractAttempts {
+			return nil, fmt.Errorf("%w: too many braces in the answer", ErrInvalidOutput)
+		}
+		dec := json.NewDecoder(strings.NewReader(t[i:]))
+		var raw json.RawMessage
+		if dec.Decode(&raw) != nil {
+			continue
+		}
+		found = append(found, raw)
+		i += int(dec.InputOffset()) - 1
+	}
+	switch len(found) {
+	case 1:
+		return found[0], nil
+	case 0:
+		return nil, fmt.Errorf("%w: no JSON object in the answer", ErrInvalidOutput)
+	default:
+		return nil, fmt.Errorf("%w: %d JSON objects in the answer", ErrInvalidOutput, len(found))
+	}
+}
+
+// capWriter keeps the first max bytes and records that more arrived instead of failing the child's write.
+type capWriter struct {
+	buf  bytes.Buffer
+	max  int64
+	over bool
+}
+
+func (w *capWriter) Write(p []byte) (int, error) {
+	if room := w.max - int64(w.buf.Len()); room < int64(len(p)) {
+		w.over = true
+		if room > 0 {
+			w.buf.Write(p[:room])
+		}
+		return len(p), nil
+	}
+	w.buf.Write(p)
+	return len(p), nil
+}

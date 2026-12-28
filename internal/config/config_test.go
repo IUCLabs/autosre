@@ -161,6 +161,23 @@ func TestLoadErrors(t *testing.T) {
 		"bad lease namespace":     {file: "leader_election_namespace: a.b\n", want: "leader_election_namespace"},
 		"bad pod name":            {env: map[string]string{"AUTOSRE_POD_NAME": "Pod A"}, want: "AUTOSRE_POD_NAME"},
 		"pod name in yaml":        {file: "pod_name: a\n", want: "pod_name"},
+		"empty llm command":       {file: "llm_command: []\n", want: "llm_command"},
+		"llm text output":         {file: "llm_command: [claude, -p]\n", want: "--output-format json"},
+		"llm stream output":       {file: "llm_command: [claude, -p, --output-format, stream-json]\n", want: "--output-format must be json"},
+		"llm managed flag":        {file: "llm_command: [claude, -p, --output-format, json, --max-turns, \"50\"]\n", want: "--max-turns"},
+		"llm managed flag eq":     {file: "llm_command: [claude, -p, --output-format=json, \"--json-schema={}\"]\n", want: "--json-schema"},
+		"llm empty argv0":         {file: "llm_command: [\"\", -p, --output-format, json]\n", want: "llm_command[0]"},
+		"llm env not json":        {env: map[string]string{"AUTOSRE_LLM_COMMAND": "claude -p"}, want: "AUTOSRE_LLM_COMMAND"},
+		"llm bad model":           {file: "llm_model: \"sonnet; rm\"\n", want: "llm_model"},
+		"llm timeout low":         {file: "llm_timeout: 5s\n", want: "llm_timeout"},
+		"llm timeout high":        {env: map[string]string{"AUTOSRE_LLM_TIMEOUT": "2h"}, want: "llm_timeout"},
+		"llm zero turns":          {file: "llm_max_turns: 0\n", want: "llm_max_turns"},
+		"llm many turns":          {env: map[string]string{"AUTOSRE_LLM_MAX_TURNS": "101"}, want: "llm_max_turns"},
+		"llm bad turns env":       {env: map[string]string{"AUTOSRE_LLM_MAX_TURNS": "ten"}, want: "AUTOSRE_LLM_MAX_TURNS"},
+		"llm zero budget":         {file: "llm_max_budget_usd: 0\n", want: "llm_max_budget_usd"},
+		"llm huge budget":         {file: "llm_max_budget_usd: 101\n", want: "llm_max_budget_usd"},
+		"llm nan budget":          {env: map[string]string{"AUTOSRE_LLM_MAX_BUDGET_USD": "NaN"}, want: "llm_max_budget_usd"},
+		"llm bad budget env":      {env: map[string]string{"AUTOSRE_LLM_MAX_BUDGET_USD": "$1"}, want: "AUTOSRE_LLM_MAX_BUDGET_USD"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -717,5 +734,48 @@ func TestStormAndBreakerInvalid(t *testing.T) {
 				t.Fatalf("err = %v, want it to mention %q", err, c.want)
 			}
 		})
+	}
+}
+
+func TestLLMSettings(t *testing.T) {
+	cfg, err := Load("", env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(cfg.LLMCommand, " ") != "claude -p --output-format json" || cfg.LLMModel != "" || cfg.LLMTimeout != 5*time.Minute || cfg.LLMMaxTurns != 10 || cfg.LLMMaxBudgetUSD != 1 {
+		t.Fatalf("defaults: %+v", cfg)
+	}
+
+	p := writeFile(t, "llm_command: [ccproxy, key, exec, --, claude, -p, --output-format, json, --tools, \"\"]\nllm_model: claude-sonnet-5-5\nllm_timeout: 2m\nllm_max_turns: 4\nllm_max_budget_usd: 0.25\n")
+	cfg, err = Load(p, env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"ccproxy", "key", "exec", "--", "claude", "-p", "--output-format", "json", "--tools", ""}
+	if !reflect.DeepEqual(cfg.LLMCommand, want) || cfg.LLMModel != "claude-sonnet-5-5" || cfg.LLMTimeout != 2*time.Minute || cfg.LLMMaxTurns != 4 || cfg.LLMMaxBudgetUSD != 0.25 {
+		t.Fatalf("file: %+v", cfg)
+	}
+
+	cfg, err = Load(p, env(map[string]string{
+		"AUTOSRE_LLM_COMMAND":        `["claude", "-p", "--output-format=json", "--append-system-prompt", "be brief, cite evidence"]`,
+		"AUTOSRE_LLM_MODEL":          " opus ",
+		"AUTOSRE_LLM_TIMEOUT":        "30s",
+		"AUTOSRE_LLM_MAX_TURNS":      "2",
+		"AUTOSRE_LLM_MAX_BUDGET_USD": "0.1",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.LLMCommand) != 5 || cfg.LLMCommand[4] != "be brief, cite evidence" || cfg.LLMModel != "opus" || cfg.LLMTimeout != 30*time.Second || cfg.LLMMaxTurns != 2 || cfg.LLMMaxBudgetUSD != 0.1 {
+		t.Fatalf("env: %+v", cfg)
+	}
+}
+
+// Editing one config's command must not reach the shared default.
+func TestLLMDefaultCommandNotShared(t *testing.T) {
+	a := Default()
+	a.LLMCommand[0] = "changed"
+	if Default().LLMCommand[0] != "claude" {
+		t.Fatal("Default shares its llm_command slice")
 	}
 }
