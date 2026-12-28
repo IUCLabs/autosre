@@ -138,9 +138,14 @@ func (m *memStore) AddFinding(_ context.Context, f incident.NewFinding) (inciden
 			return incident.Finding{}, false, err
 		}
 	}
+	ev := f.Evidence
+	if ev == nil {
+		ev = []incident.Evidence{}
+	}
 	llm := 0
 	for i, g := range m.inv.findings {
-		if m.inv.refs[i] == f.Ref && g.RunID == f.RunID && g.Kind == f.Kind && g.Text == f.Text && g.Actor == f.Actor.Name && g.ActorClass == string(f.Actor.Class) {
+		if m.inv.refs[i] == f.Ref && g.RunID == f.RunID && g.Kind == f.Kind && g.Text == f.Text && reflect.DeepEqual(g.Evidence, ev) &&
+			g.Actor == f.Actor.Name && g.ActorClass == string(f.Actor.Class) {
 			return g, false, nil
 		}
 		if m.inv.refs[i] == f.Ref && g.ActorClass == string(auth.ClassLLM) {
@@ -150,10 +155,7 @@ func (m *memStore) AddFinding(_ context.Context, f incident.NewFinding) (inciden
 	if f.Actor.Class == auth.ClassLLM && llm >= incident.MaxFindings {
 		return incident.Finding{}, false, incident.ErrTooMany
 	}
-	out := incident.Finding{RunID: f.RunID, Kind: f.Kind, Text: f.Text, Evidence: f.Evidence, Actor: f.Actor.Name, ActorClass: string(f.Actor.Class), Via: f.Actor.Via, CreatedAt: clock}
-	if out.Evidence == nil {
-		out.Evidence = []incident.Evidence{}
-	}
+	out := incident.Finding{RunID: f.RunID, Kind: f.Kind, Text: f.Text, Evidence: ev, Actor: f.Actor.Name, ActorClass: string(f.Actor.Class), Via: f.Actor.Via, CreatedAt: clock}
 	m.inv.findings, m.inv.refs = append(m.inv.findings, out), append(m.inv.refs, f.Ref)
 	m.note(v, string(f.Actor.Class), f.Actor.Name, f.Kind+" finding")
 	return out, true, nil
@@ -486,6 +488,26 @@ func TestRepeatedFindingIsIdempotent(t *testing.T) {
 	}
 	if invCount(f, endpointFinding, OutcomeCreated) != 1 || invCount(f, endpointFinding, OutcomeUnchanged) != 1 {
 		t.Fatal("repeat not counted as unchanged")
+	}
+}
+
+func TestFindingWithOtherEvidenceIsNew(t *testing.T) {
+	f := newFixture(t, incident.TriageInvestigating)
+	if r := f.post(t, RunsPath, llmTok, "", RunRequest{RunID: "r1", Status: incident.RunRunning}); r.code != http.StatusOK {
+		t.Fatalf("run: %d %s", r.code, r.body)
+	}
+	body := FindingRequest{RunID: "r1", Kind: "cause", Text: "disk full", Evidence: []incident.Evidence{{Type: "logs", Ref: "q1"}}}
+	first := f.post(t, FindingsPath, llmTok, "", body)
+	body.Evidence = []incident.Evidence{{Type: "logs", Ref: "q2"}}
+	second := f.post(t, FindingsPath, llmTok, "", body)
+	if first.code != http.StatusCreated || second.code != http.StatusCreated {
+		t.Fatalf("first %d, other evidence %d %s", first.code, second.code, second.body)
+	}
+	if got := decodeAs[FindingResponse](t, second).Finding.Evidence; !reflect.DeepEqual(got, body.Evidence) {
+		t.Fatalf("other evidence returned %v, want %v", got, body.Evidence)
+	}
+	if len(f.store.inv.findings) != 2 || invCount(f, endpointFinding, OutcomeCreated) != 2 {
+		t.Fatalf("other evidence not stored: findings %d", len(f.store.inv.findings))
 	}
 }
 

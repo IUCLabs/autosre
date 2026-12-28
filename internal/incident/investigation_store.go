@@ -27,9 +27,10 @@ const updateRunSQL = `UPDATE investigation_runs SET status = $2, error = $3, upd
 
 const countFindingsSQL = `SELECT count(*) FROM incident_findings WHERE incident_id = $1 AND actor_class = 'llm'`
 
-// sameFindingSQL finds an earlier copy of a finding by the same actor, so a retried write returns it instead of adding another.
-const sameFindingSQL = `SELECT evidence, created_at FROM incident_findings
+// sameFindingSQL finds an identical earlier finding by the same actor, evidence included, so a retried write returns it instead of adding another.
+const sameFindingSQL = `SELECT created_at FROM incident_findings
 WHERE incident_id = $1 AND run_pk IS NOT DISTINCT FROM $2 AND kind = $3 AND text = $4 AND actor = $5 AND actor_class = $6 AND subject IS NOT DISTINCT FROM $7
+AND evidence = $8::jsonb
 ORDER BY id LIMIT 1`
 
 const insertFindingSQL = `INSERT INTO incident_findings (incident_id, run_pk, actor, actor_class, via, subject, kind, text, evidence)
@@ -208,14 +209,11 @@ func (s *TriageStore) AddFinding(ctx context.Context, f NewFinding) (Finding, bo
 				return err
 			}
 		}
-		var ev []Evidence
-		err = tx.QueryRow(ctx, sameFindingSQL, inc.id, runPK, f.Kind, f.Text, f.Actor.Name, string(f.Actor.Class), nullString(f.Actor.Subject)).Scan(&ev, &out.CreatedAt)
+		err = tx.QueryRow(ctx, sameFindingSQL, inc.id, runPK, f.Kind, f.Text, f.Actor.Name, string(f.Actor.Class), nullString(f.Actor.Subject),
+			out.Evidence).Scan(&out.CreatedAt)
 		switch {
 		case err == nil:
-			out.Evidence, out.CreatedAt = ev, out.CreatedAt.UTC()
-			if out.Evidence == nil {
-				out.Evidence = []Evidence{}
-			}
+			out.CreatedAt = out.CreatedAt.UTC()
 			return nil
 		case !errors.Is(err, pgx.ErrNoRows):
 			return err

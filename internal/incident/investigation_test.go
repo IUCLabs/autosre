@@ -62,6 +62,7 @@ type invDB struct {
 	count    int
 	counted  int
 	same     []any
+	sameArgs []any
 	conflict bool
 	targets  map[string]int64
 	notes    [][]any
@@ -85,10 +86,11 @@ func (d *invDB) handler(sql string, a []any) ([][]any, error) {
 		d.counted++
 		return [][]any{{d.count}}, nil
 	case sameFindingSQL:
-		if d.same == nil {
+		d.sameArgs = a
+		if d.same == nil || !reflect.DeepEqual(a[7], d.same[0]) {
 			return nil, nil
 		}
-		return [][]any{d.same}, nil
+		return [][]any{{d.same[1]}}, nil
 	case insertRunSQL, insertFindingSQL:
 		d.inserted[sql] = a
 		return [][]any{rowTimes(sql)}, nil
@@ -232,12 +234,30 @@ func TestAbandonedRunFailedByOthers(t *testing.T) {
 func TestAddFindingRepeatAndCaps(t *testing.T) {
 	stored := []Evidence{{Type: "logs", Ref: "q"}}
 	s, d := newInvDB(&invDB{run: runRow(RunRunning, investigator), same: []any{stored, t0}, count: MaxFindings})
-	f, created, err := s.AddFinding(context.Background(), NewFinding{Ref: testRef, RunID: "inv-1", Kind: "cause", Text: "oom", Actor: investigator})
+	f, created, err := s.AddFinding(context.Background(), NewFinding{Ref: testRef, RunID: "inv-1", Kind: "cause", Text: "oom", Evidence: stored, Actor: investigator})
 	if err != nil || created || !reflect.DeepEqual(f.Evidence, stored) || !f.CreatedAt.Equal(t0) {
 		t.Fatalf("repeat: %+v %v %v", f, created, err)
 	}
 	if len(d.notes) != 0 || d.inserted[insertFindingSQL] != nil || d.counted != 0 {
 		t.Fatalf("repeat wrote: %v %v counted=%d", d.notes, d.inserted, d.counted)
+	}
+
+	s, d = newInvDB(&invDB{run: runRow(RunRunning, investigator), same: []any{stored, t0}})
+	other := []Evidence{{Type: "logs", Ref: "q2"}}
+	f, created, err = s.AddFinding(context.Background(), NewFinding{Ref: testRef, RunID: "inv-1", Kind: "cause", Text: "oom", Evidence: other, Actor: investigator})
+	if err != nil || !created || !reflect.DeepEqual(f.Evidence, other) {
+		t.Fatalf("same text, other evidence: %+v %v %v", f, created, err)
+	}
+	if got := d.inserted[insertFindingSQL]; got == nil || !reflect.DeepEqual(got[8], other) || len(d.notes) != 1 {
+		t.Fatalf("same text, other evidence wrote: %v %v", got, d.notes)
+	}
+
+	s, d = newInvDB(&invDB{run: runRow(RunRunning, investigator), same: []any{[]Evidence{}, t0}})
+	if _, created, err := s.AddFinding(context.Background(), NewFinding{Ref: testRef, RunID: "inv-1", Kind: "cause", Text: "oom", Actor: investigator}); err != nil || created {
+		t.Fatalf("repeat without evidence: %v %v", created, err)
+	}
+	if !reflect.DeepEqual(d.sameArgs[7], []Evidence{}) {
+		t.Fatalf("match evidence = %#v, want the normalised empty list", d.sameArgs[7])
 	}
 
 	s, d = newInvDB(&invDB{count: MaxFindings})

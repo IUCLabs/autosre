@@ -38,10 +38,14 @@ func TestIntegrationInvestigation(t *testing.T) {
 		if _, _, err := s.AddFinding(ctx, NewFinding{Ref: ref, Kind: "observation", Text: "canary only", Actor: person}); err != nil {
 			t.Fatal(err)
 		}
-		for _, f := range []NewFinding{{Ref: ref, RunID: "inv-1", Kind: "cause", Text: "oom kills", Actor: llm}, {Ref: ref, Kind: "observation", Text: "canary only", Actor: person}} {
+		for _, f := range []NewFinding{{Ref: ref, RunID: "inv-1", Kind: "cause", Text: "oom kills", Evidence: ev, Actor: llm}, {Ref: ref, Kind: "observation", Text: "canary only", Actor: person}} {
 			if got, created, err := s.AddFinding(ctx, f); err != nil || created || got.CreatedAt.IsZero() {
 				t.Fatalf("repeat %s: %+v %v %v", f.Text, got, created, err)
 			}
+		}
+		ev2 := []Evidence{{Type: "logs", Ref: `{app="x"} |= "oom-killer"`}}
+		if got, created, err := s.AddFinding(ctx, NewFinding{Ref: ref, RunID: "inv-1", Kind: "cause", Text: "oom kills", Evidence: ev2, Actor: llm}); err != nil || !created || !reflect.DeepEqual(got.Evidence, ev2) {
+			t.Fatalf("same text, other evidence: %+v %v %v", got, created, err)
 		}
 		if _, _, err := s.AddFinding(ctx, NewFinding{Ref: ref, RunID: "inv-1", Kind: "impact", Text: "x", Actor: person}); !errors.Is(err, ErrRunOwner) {
 			t.Fatalf("someone else's run: %v", err)
@@ -71,7 +75,8 @@ func TestIntegrationInvestigation(t *testing.T) {
 		if len(d.Runs) != 1 || d.Runs[0].Status != RunFailed || d.Runs[0].Error != "budget" {
 			t.Fatalf("runs = %+v", d.Runs)
 		}
-		if len(d.Findings) != 2 || !reflect.DeepEqual(d.Findings[0].Evidence, ev) || d.Findings[1].RunID != "" || d.Findings[1].Via != "wiki" {
+		if len(d.Findings) != 3 || !reflect.DeepEqual(d.Findings[0].Evidence, ev) || d.Findings[1].RunID != "" || d.Findings[1].Via != "wiki" ||
+			!reflect.DeepEqual(d.Findings[2].Evidence, ev2) {
 			t.Fatalf("findings = %+v", d.Findings)
 		}
 		if len(d.Recommendations) != 1 || d.Recommendations[0].DuplicateOf != other || d.Recommendations[0].RunID != "inv-1" {
@@ -82,7 +87,7 @@ func TestIntegrationInvestigation(t *testing.T) {
 			kinds = append(kinds, e.Kind+":"+e.From+"->"+e.To)
 		}
 		want := []string{"triage:->new", "triage:new->investigating", "run:investigating->investigating", "run:investigating->investigating",
-			"finding:investigating->investigating", "finding:investigating->investigating", "recommendation:investigating->investigating", "run:investigating->investigating"}
+			"finding:investigating->investigating", "finding:investigating->investigating", "finding:investigating->investigating", "recommendation:investigating->investigating", "run:investigating->investigating"}
 		if !reflect.DeepEqual(kinds, want) {
 			t.Fatalf("events = %v", kinds)
 		}
