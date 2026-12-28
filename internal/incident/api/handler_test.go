@@ -295,6 +295,7 @@ func TestTriageResponses(t *testing.T) {
 		{name: "missing state", state: incident.TriageNew, token: approverTok, body: `{}`, want: http.StatusBadRequest, field: "state"},
 		{name: "unknown field", state: incident.TriageNew, token: approverTok, body: `{"state":"investigating","actor":"ben"}`, want: http.StatusBadRequest, field: "body"},
 		{name: "trailing data", state: incident.TriageNew, token: approverTok, body: `{"state":"investigating"} {}`, want: http.StatusBadRequest, field: "body"},
+		{name: "trailing brace", state: incident.TriageNew, token: approverTok, body: `{"state":"investigating"}}`, want: http.StatusBadRequest, field: "body"},
 		{name: "control characters in reason", state: incident.TriageNew, token: approverTok, body: TriageRequest{State: "wont_fix", Reason: "a\x1bb"}, want: http.StatusBadRequest, field: "reason"},
 		{name: "reason too long", state: incident.TriageNew, token: approverTok, body: TriageRequest{State: "wont_fix", Reason: strings.Repeat("a", MaxReason+1)}, want: http.StatusBadRequest, field: "reason"},
 		{name: "body too large", state: incident.TriageNew, token: approverTok, body: `{"state":"investigating","reason":"` + strings.Repeat("a", maxBody) + `"}`, want: http.StatusBadRequest, field: "body"},

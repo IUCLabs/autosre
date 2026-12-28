@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -72,7 +73,7 @@ func (m *memStore) note(v *incident.View, class, actor, reason string) {
 func (m *memStore) RecordRun(_ context.Context, u incident.RunUpdate) (incident.Run, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !incident.MayInvestigate(u.Actor) {
+	if !incident.MayInvestigate(u.Actor) && !incident.MayFailRun(u.Actor, u.Status) {
 		return incident.Run{}, false, incident.ErrActorClass
 	}
 	v, err := m.investigable(u.Ref)
@@ -81,8 +82,11 @@ func (m *memStore) RecordRun(_ context.Context, u incident.RunUpdate) (incident.
 	}
 	r := m.run(u.Ref, u.RunID)
 	from := ""
+	if r == nil && !incident.MayInvestigate(u.Actor) {
+		return incident.Run{}, false, incident.ErrRunNotFound
+	}
 	if r != nil {
-		if !incident.OwnsRun(r.Run, u.Actor) {
+		if !incident.OwnsRun(r.Run, u.Actor) && !incident.MayFailRun(u.Actor, u.Status) {
 			return incident.Run{}, false, incident.ErrRunOwner
 		}
 		from = r.Status
@@ -116,23 +120,35 @@ func (m *memStore) openRun(ref, id string, a auth.Actor) (*memRun, error) {
 	return r, nil
 }
 
-func (m *memStore) AddFinding(_ context.Context, f incident.NewFinding) (incident.Finding, error) {
+func (m *memStore) AddFinding(_ context.Context, f incident.NewFinding) (incident.Finding, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !incident.MayInvestigate(f.Actor) {
-		return incident.Finding{}, incident.ErrActorClass
+		return incident.Finding{}, false, incident.ErrActorClass
+	}
+	if f.RunID == "" && f.Actor.Class == auth.ClassLLM {
+		return incident.Finding{}, false, incident.ErrRunRequired
 	}
 	v, err := m.investigable(f.Ref)
 	if err != nil {
-		return incident.Finding{}, err
+		return incident.Finding{}, false, err
 	}
 	if f.RunID != "" {
 		if _, err := m.openRun(f.Ref, f.RunID, f.Actor); err != nil {
-			return incident.Finding{}, err
+			return incident.Finding{}, false, err
 		}
 	}
-	if len(m.inv.findings) >= incident.MaxFindings {
-		return incident.Finding{}, incident.ErrTooMany
+	llm := 0
+	for i, g := range m.inv.findings {
+		if m.inv.refs[i] == f.Ref && g.RunID == f.RunID && g.Kind == f.Kind && g.Text == f.Text && g.Actor == f.Actor.Name && g.ActorClass == string(f.Actor.Class) {
+			return g, false, nil
+		}
+		if m.inv.refs[i] == f.Ref && g.ActorClass == string(auth.ClassLLM) {
+			llm++
+		}
+	}
+	if f.Actor.Class == auth.ClassLLM && llm >= incident.MaxFindings {
+		return incident.Finding{}, false, incident.ErrTooMany
 	}
 	out := incident.Finding{RunID: f.RunID, Kind: f.Kind, Text: f.Text, Evidence: f.Evidence, Actor: f.Actor.Name, ActorClass: string(f.Actor.Class), Via: f.Actor.Via, CreatedAt: clock}
 	if out.Evidence == nil {
@@ -140,7 +156,7 @@ func (m *memStore) AddFinding(_ context.Context, f incident.NewFinding) (inciden
 	}
 	m.inv.findings, m.inv.refs = append(m.inv.findings, out), append(m.inv.refs, f.Ref)
 	m.note(v, string(f.Actor.Class), f.Actor.Name, f.Kind+" finding")
-	return out, nil
+	return out, true, nil
 }
 
 func (m *memStore) AddRecommendation(_ context.Context, c incident.NewRecommendation) (incident.Recommendation, error) {
@@ -292,7 +308,7 @@ func TestInvestigationRunRules(t *testing.T) {
 		t.Fatalf("repeat status: %d %s", r.code, r.body)
 	}
 	must(RunsPath, llmTok, RunRequest{RunID: "r1", Status: incident.RunQueued}, http.StatusConflict, "status")
-	must(RunsPath, humanTok, RunRequest{RunID: "r1", Status: incident.RunFailed, Error: "x"}, http.StatusForbidden, "run_id")
+	must(RunsPath, humanTok, RunRequest{RunID: "r1", Status: incident.RunSucceeded}, http.StatusForbidden, "run_id")
 	must(FindingsPath, humanTok, FindingRequest{RunID: "r1", Kind: "impact", Text: "x"}, http.StatusForbidden, "run_id")
 	must(RecommendationsPath, approverTok, RecommendationRequest{RunID: "r1", State: incident.TriageWontFix, Rationale: "x", Confidence: "low"}, http.StatusForbidden, "run_id")
 	must(FindingsPath, llmTok, FindingRequest{RunID: "nope", Kind: "impact", Text: "x"}, http.StatusBadRequest, "run_id")
@@ -348,8 +364,14 @@ func TestInvestigationValidation(t *testing.T) {
 		"rec confidence":      {RecommendationsPath, RecommendationRequest{RunID: "r1", State: incident.TriageWontFix, Rationale: "x", Confidence: "0.9"}, "confidence"},
 		"rec no rationale":    {RecommendationsPath, RecommendationRequest{RunID: "r1", State: incident.TriageWontFix, Confidence: "low"}, "rationale"},
 		"rec rationale long":  {RecommendationsPath, RecommendationRequest{RunID: "r1", State: incident.TriageWontFix, Rationale: strings.Repeat("b", MaxRationale+1), Confidence: "low"}, "rationale"},
-		"trailing data":       {FindingsPath, `{"kind":"impact","text":"x"} {}`, "body"},
+		"trailing data":       {FindingsPath, `{"run_id":"r1","kind":"impact","text":"x"} {}`, "body"},
+		"trailing brace":      {FindingsPath, `{"run_id":"r1","kind":"impact","text":"x"}}`, "body"},
+		"trailing bracket":    {FindingsPath, `{"run_id":"r1","kind":"impact","text":"x"}]`, "body"},
 	} {
+		if fr, ok := c.body.(FindingRequest); ok {
+			fr.RunID = "r1"
+			c.body = fr
+		}
 		r := f.post(t, c.path, llmTok, "", c.body)
 		if r.code != http.StatusBadRequest || decodeAs[errorBody](t, r).Field != c.field {
 			t.Errorf("%s: %d %s, want 400 field %s", name, r.code, r.body, c.field)
@@ -365,7 +387,7 @@ func TestInvestigationValidation(t *testing.T) {
 	if r := f.doAs(t, http.MethodPost, "/api/v1/incidents/inc-nope/findings", llmTok, "", FindingRequest{Kind: "impact", Text: "x"}); r.code != http.StatusNotFound {
 		t.Fatalf("bad ref: %d", r.code)
 	}
-	if r := f.doAs(t, http.MethodPost, "/api/v1/incidents/"+otherRef+"/findings", llmTok, "", FindingRequest{Kind: "impact", Text: "x"}); r.code != http.StatusNotFound {
+	if r := f.doAs(t, http.MethodPost, "/api/v1/incidents/"+otherRef+"/findings", llmTok, "", FindingRequest{RunID: "r1", Kind: "impact", Text: "x"}); r.code != http.StatusNotFound {
 		t.Fatalf("unknown incident: %d", r.code)
 	}
 	if len(f.store.inv.findings) != 0 || len(f.store.inv.recs) != 0 {
@@ -376,7 +398,7 @@ func TestInvestigationValidation(t *testing.T) {
 func TestInvestigationStoreFailure(t *testing.T) {
 	f := newFixture(t, incident.TriageInvestigating)
 	f.store.err = errors.New("db down")
-	if r := f.post(t, FindingsPath, llmTok, "", FindingRequest{Kind: "impact", Text: "x"}); r.code != http.StatusServiceUnavailable {
+	if r := f.post(t, FindingsPath, humanTok, "", FindingRequest{Kind: "impact", Text: "x"}); r.code != http.StatusServiceUnavailable {
 		t.Fatalf("store down: %d %s", r.code, r.body)
 	}
 	if invCount(f, endpointFinding, OutcomeError) != 1 {
@@ -431,5 +453,62 @@ func TestInvestigationDelegateNeedsVerifiedUser(t *testing.T) {
 	dana := is.Token(t, "dana", oidctest.UserGroup)
 	if r := f.post(t, RunsPath, wikiTok, dana, RunRequest{RunID: "r1", Status: incident.RunSucceeded}); r.code != http.StatusForbidden {
 		t.Fatalf("another person finishing carl's run: %d %s", r.code, r.body)
+	}
+}
+
+func TestLLMFindingNeedsRun(t *testing.T) {
+	f := newFixture(t, incident.TriageInvestigating)
+	r := f.post(t, FindingsPath, llmTok, "", FindingRequest{Kind: "impact", Text: "x"})
+	if r.code != http.StatusBadRequest || decodeAs[errorBody](t, r).Field != "run_id" {
+		t.Fatalf("llm finding without run: %d %s", r.code, r.body)
+	}
+	if len(f.store.inv.findings) != 0 || len(f.store.inv.notes) != 0 {
+		t.Fatal("run-less llm finding was stored")
+	}
+}
+
+func TestRepeatedFindingIsIdempotent(t *testing.T) {
+	f := newFixture(t, incident.TriageInvestigating)
+	if r := f.post(t, RunsPath, llmTok, "", RunRequest{RunID: "r1", Status: incident.RunRunning}); r.code != http.StatusOK {
+		t.Fatalf("run: %d %s", r.code, r.body)
+	}
+	body := FindingRequest{RunID: "r1", Kind: "cause", Text: "disk full"}
+	first := f.post(t, FindingsPath, llmTok, "", body)
+	again := f.post(t, FindingsPath, llmTok, "", body)
+	if first.code != http.StatusCreated || again.code != http.StatusOK {
+		t.Fatalf("first %d, repeat %d %s", first.code, again.code, again.body)
+	}
+	if !reflect.DeepEqual(decodeAs[FindingResponse](t, again).Finding, decodeAs[FindingResponse](t, first).Finding) {
+		t.Fatalf("repeat returned %s, want %s", again.body, first.body)
+	}
+	if len(f.store.inv.findings) != 1 || len(f.store.inv.notes) != 2 {
+		t.Fatalf("repeat wrote: findings %d notes %v", len(f.store.inv.findings), f.store.inv.notes)
+	}
+	if invCount(f, endpointFinding, OutcomeCreated) != 1 || invCount(f, endpointFinding, OutcomeUnchanged) != 1 {
+		t.Fatal("repeat not counted as unchanged")
+	}
+}
+
+func TestPersonFailsAbandonedRun(t *testing.T) {
+	f := newFixture(t, incident.TriageInvestigating)
+	if r := f.post(t, RunsPath, llmTok, "", RunRequest{RunID: "r1", Status: incident.RunRunning}); r.code != http.StatusOK {
+		t.Fatalf("run: %d %s", r.code, r.body)
+	}
+	if r := f.post(t, RunsPath, humanTok, "", RunRequest{RunID: "r1", Status: incident.RunFailed}); r.code != http.StatusBadRequest || decodeAs[errorBody](t, r).Field != "error" {
+		t.Fatalf("fail without error: %d %s", r.code, r.body)
+	}
+	r := f.post(t, RunsPath, humanTok, "", RunRequest{RunID: "r1", Status: incident.RunFailed, Error: "investigator pod gone"})
+	if r.code != http.StatusOK {
+		t.Fatalf("person fails llm run: %d %s", r.code, r.body)
+	}
+	got := decodeAs[RunResponse](t, r)
+	if !got.Changed || got.Run.Status != incident.RunFailed || got.Run.Actor != "investigator" || got.Run.Error != "investigator pod gone" {
+		t.Fatalf("run = %+v", got)
+	}
+	if n := f.store.inv.notes[len(f.store.inv.notes)-1]; n.class != "human" {
+		t.Fatalf("fail note = %+v", n)
+	}
+	if r := f.post(t, FindingsPath, llmTok, "", FindingRequest{RunID: "r1", Kind: "impact", Text: "late"}); r.code != http.StatusConflict {
+		t.Fatalf("finding under failed run: %d %s", r.code, r.body)
 	}
 }

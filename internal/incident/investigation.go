@@ -40,7 +40,7 @@ var RecommendableStates = []string{TriageNeedsInfo, TriageWillFix, TriageWontFix
 // Confidences grade a recommendation.
 var Confidences = []string{"low", "medium", "high"}
 
-// Per-incident caps, so a looping investigator cannot grow a detail read without bound.
+// Per-incident caps on llm writes, counted over llm rows only, so a looping investigator can neither grow a detail read without bound nor lock people out.
 const (
 	MaxRuns     = 50
 	MaxFindings = 200
@@ -60,10 +60,12 @@ var (
 	ErrRunStatus = errors.New("run status cannot move backwards or start finished")
 	// ErrRecommended means the run already made its recommendation.
 	ErrRecommended = errors.New("run already has a recommendation")
-	// ErrTooMany means the incident holds MaxRuns runs or MaxFindings findings.
-	ErrTooMany = errors.New("incident has the maximum number of runs or findings")
+	// ErrTooMany means the incident holds MaxRuns llm runs or MaxFindings llm findings.
+	ErrTooMany = errors.New("incident has the maximum number of llm runs or findings")
 	// ErrActorClass means the actor's class may not write investigation results.
 	ErrActorClass = errors.New("only llm and human actors may write investigation results")
+	// ErrRunRequired means an llm wrote a finding outside any run.
+	ErrRunRequired = errors.New("run_id is required for an llm actor")
 )
 
 // Evidence points at what supports a finding; Ref is a query, object, incident ref or link, shown as text.
@@ -86,7 +88,7 @@ type Run struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// Finding is one thing an investigator found; RunID is empty for a person's finding outside a run.
+// Finding is one thing an investigator found; RunID is empty for a person's finding outside a run, and an llm's always has one.
 type Finding struct {
 	RunID      string     `json:"run_id,omitempty"`
 	Kind       string     `json:"kind"`
@@ -143,6 +145,11 @@ type NewRecommendation struct {
 
 // MayInvestigate reports whether a may write runs, findings and recommendations; a delegate arrives here as its human.
 func MayInvestigate(a auth.Actor) bool { return a.Class == auth.ClassLLM || a.Class == auth.ClassHuman }
+
+// MayFailRun reports whether a may move another actor's open run to status: autosre or any person may fail a run whose owner died.
+func MayFailRun(a auth.Actor, status string) bool {
+	return (a.Class == auth.ClassSystem || a.Class == auth.ClassHuman) && status == RunFailed
+}
 
 // RunFinished reports whether status is final.
 func RunFinished(status string) bool { return status == RunSucceeded || status == RunFailed }

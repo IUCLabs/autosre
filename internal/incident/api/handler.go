@@ -117,7 +117,7 @@ type Store interface {
 	Get(ctx context.Context, ref string, also func(context.Context, pgx.Tx) error) (incident.Detail, error)
 	Triage(ctx context.Context, t incident.Transition) (incident.View, bool, error)
 	RecordRun(ctx context.Context, u incident.RunUpdate) (incident.Run, bool, error)
-	AddFinding(ctx context.Context, f incident.NewFinding) (incident.Finding, error)
+	AddFinding(ctx context.Context, f incident.NewFinding) (incident.Finding, bool, error)
 	AddRecommendation(ctx context.Context, r incident.NewRecommendation) (incident.Recommendation, error)
 }
 
@@ -553,7 +553,7 @@ func decodeTriage(body io.Reader) (TriageRequest, string, string) {
 	if err := dec.Decode(&req); err != nil {
 		return req, "body", "must be one JSON object with state, reason, expected_state and duplicate_of"
 	}
-	if dec.More() {
+	if trailingData(dec) {
 		return req, "body", "has data after the JSON object"
 	}
 	req.State, req.Reason, req.ExpectedState = strings.TrimSpace(req.State), strings.TrimSpace(req.Reason), strings.TrimSpace(req.ExpectedState)

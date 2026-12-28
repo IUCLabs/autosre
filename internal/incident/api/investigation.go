@@ -57,7 +57,7 @@ type RunResponse struct {
 	Changed bool         `json:"changed"`
 }
 
-// FindingRequest is the body of POST /api/v1/incidents/{ref}/findings; run_id is optional for a person.
+// FindingRequest is the body of POST /api/v1/incidents/{ref}/findings; run_id is required for an llm and optional for a person.
 type FindingRequest struct {
 	RunID    string              `json:"run_id,omitempty"`
 	Kind     string              `json:"kind"`
@@ -133,11 +133,14 @@ func decodeObject(body io.Reader, v any) (string, string) {
 		}
 		return "body", "must be one JSON object"
 	}
-	if dec.More() {
+	if trailingData(dec) {
 		return "body", "has data after the JSON object"
 	}
 	return "", ""
 }
+
+// trailingData reports whether anything but whitespace follows the value dec just decoded.
+func trailingData(dec *json.Decoder) bool { return !errors.Is(dec.Decode(&struct{}{}), io.EOF) }
 
 // storeFailed maps an investigation store error to a response; it reports whether err was nil.
 func (h *Handler) storeFailed(w http.ResponseWriter, endpoint string, a auth.Actor, ref string, err error) bool {
@@ -151,7 +154,7 @@ func (h *Handler) storeFailed(w http.ResponseWriter, endpoint string, a auth.Act
 	case errors.Is(err, incident.ErrRunOwner):
 		h.o.Log.Info(endpoint+" refused: run owner", "ref", ref, "actor", a.Name, "actor_class", a.Class, "via", a.Via)
 		h.refuse(w, endpoint, http.StatusForbidden, OutcomeForbidden, err.Error(), "run_id")
-	case errors.Is(err, incident.ErrRunNotFound):
+	case errors.Is(err, incident.ErrRunNotFound), errors.Is(err, incident.ErrRunRequired):
 		h.refuse(w, endpoint, http.StatusBadRequest, OutcomeInvalid, err.Error(), "run_id")
 	case errors.Is(err, incident.ErrRunFinished), errors.Is(err, incident.ErrRecommended):
 		h.refuse(w, endpoint, http.StatusConflict, OutcomeConflict, err.Error(), "run_id")
@@ -206,12 +209,17 @@ func (h *Handler) finding(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if field, msg := req.check(ref); field != "" {
+	if field, msg := req.check(ref, a.Class == auth.ClassLLM); field != "" {
 		h.refuse(w, endpointFinding, http.StatusBadRequest, OutcomeInvalid, msg, field)
 		return
 	}
-	f, err := h.o.Store.AddFinding(r.Context(), incident.NewFinding{Ref: ref, RunID: req.RunID, Kind: req.Kind, Text: req.Text, Evidence: req.Evidence, Actor: a})
+	f, created, err := h.o.Store.AddFinding(r.Context(), incident.NewFinding{Ref: ref, RunID: req.RunID, Kind: req.Kind, Text: req.Text, Evidence: req.Evidence, Actor: a})
 	if h.storeFailed(w, endpointFinding, a, ref, err) {
+		return
+	}
+	if !created {
+		h.o.Metrics.investigation.WithLabelValues(endpointFinding, OutcomeUnchanged).Inc()
+		writeJSON(w, http.StatusOK, FindingResponse{Finding: f})
 		return
 	}
 	h.o.Log.Info("finding added", "ref", ref, "run_id", req.RunID, "kind", req.Kind, "actor", a.Name, "actor_class", a.Class, "via", a.Via)
@@ -285,9 +293,9 @@ func (req *RunRequest) check() (string, string) {
 	return "", ""
 }
 
-func (req *FindingRequest) check(ref string) (string, string) {
+func (req *FindingRequest) check(ref string, needRun bool) (string, string) {
 	req.RunID, req.Kind, req.Text = strings.TrimSpace(req.RunID), strings.TrimSpace(req.Kind), strings.TrimSpace(req.Text)
-	if field, msg := checkRunID(req.RunID, false); field != "" {
+	if field, msg := checkRunID(req.RunID, needRun); field != "" {
 		return field, msg
 	}
 	if !slices.Contains(incident.FindingKinds, req.Kind) {

@@ -32,13 +32,18 @@ func TestIntegrationInvestigation(t *testing.T) {
 			}
 		}
 		ev := []Evidence{{Type: "logs", Ref: `{app="x"} |= "oom"`}, {Type: "incident", Ref: other}}
-		if _, err := s.AddFinding(ctx, NewFinding{Ref: ref, RunID: "inv-1", Kind: "cause", Text: "oom kills", Evidence: ev, Actor: llm}); err != nil {
+		if _, _, err := s.AddFinding(ctx, NewFinding{Ref: ref, RunID: "inv-1", Kind: "cause", Text: "oom kills", Evidence: ev, Actor: llm}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.AddFinding(ctx, NewFinding{Ref: ref, Kind: "observation", Text: "canary only", Actor: person}); err != nil {
+		if _, _, err := s.AddFinding(ctx, NewFinding{Ref: ref, Kind: "observation", Text: "canary only", Actor: person}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.AddFinding(ctx, NewFinding{Ref: ref, RunID: "inv-1", Kind: "impact", Text: "x", Actor: person}); !errors.Is(err, ErrRunOwner) {
+		for _, f := range []NewFinding{{Ref: ref, RunID: "inv-1", Kind: "cause", Text: "oom kills", Actor: llm}, {Ref: ref, Kind: "observation", Text: "canary only", Actor: person}} {
+			if got, created, err := s.AddFinding(ctx, f); err != nil || created || got.CreatedAt.IsZero() {
+				t.Fatalf("repeat %s: %+v %v %v", f.Text, got, created, err)
+			}
+		}
+		if _, _, err := s.AddFinding(ctx, NewFinding{Ref: ref, RunID: "inv-1", Kind: "impact", Text: "x", Actor: person}); !errors.Is(err, ErrRunOwner) {
 			t.Fatalf("someone else's run: %v", err)
 		}
 		before := scalar[string](t, db, `SELECT triage_state || triage_actor FROM incidents WHERE ref = $1`, ref)
@@ -55,7 +60,7 @@ func TestIntegrationInvestigation(t *testing.T) {
 		if _, _, err := s.RecordRun(ctx, RunUpdate{Ref: ref, RunID: "inv-1", Status: RunFailed, Error: "budget", Actor: llm}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.AddFinding(ctx, NewFinding{Ref: ref, RunID: "inv-1", Kind: "impact", Text: "late", Actor: llm}); !errors.Is(err, ErrRunFinished) {
+		if _, _, err := s.AddFinding(ctx, NewFinding{Ref: ref, RunID: "inv-1", Kind: "impact", Text: "late", Actor: llm}); !errors.Is(err, ErrRunFinished) {
 			t.Fatalf("finished run: %v", err)
 		}
 
@@ -82,10 +87,17 @@ func TestIntegrationInvestigation(t *testing.T) {
 			t.Fatalf("events = %v", kinds)
 		}
 
+		if _, _, err := s.RecordRun(ctx, RunUpdate{Ref: ref, RunID: "inv-2", Status: RunRunning, Actor: llm}); err != nil {
+			t.Fatal(err)
+		}
+		if r, changed, err := s.RecordRun(ctx, RunUpdate{Ref: ref, RunID: "inv-2", Status: RunFailed, Error: "owner gone", Actor: auth.System}); err != nil || !changed || r.Actor != llm.Name {
+			t.Fatalf("system fails an abandoned run: %+v %v %v", r, changed, err)
+		}
+
 		if _, _, err := s.Triage(ctx, Transition{Ref: ref, To: TriageDuplicate, Reason: "same node", DuplicateOf: other, Actor: llm}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.AddFinding(ctx, NewFinding{Ref: ref, Kind: "observation", Text: "after the move", Actor: person}); err != nil {
+		if _, _, err := s.AddFinding(ctx, NewFinding{Ref: ref, Kind: "observation", Text: "after the move", Actor: person}); err != nil {
 			t.Fatal(err)
 		}
 		cited := scalar[string](t, db, `SELECT e.kind FROM incident_links l JOIN incident_events e ON e.id = l.event_id WHERE l.kind = 'duplicate_of'`)

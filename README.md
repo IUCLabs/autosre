@@ -306,7 +306,7 @@ An investigator (an `llm` [API actor](#api-actors)) or a person (a `human` token
 {"run_id": "inv-7f3a", "status": "failed", "error": "turn budget exhausted"}
 ```
 
-`run_id` is the caller's id, a Kubernetes name (1 to 63 of `a-z 0-9 -`, starting and ending with a letter or digit), unique per incident. A run starts `queued` or `running` and moves forward to `succeeded` or `failed`, which are final; `error` (at most 2000 characters, line breaks allowed) is required with `failed` and refused otherwise. Repeating the current status changes nothing and returns `"changed": false`. Only the actor that started a run (same name and class, and for a delegated person the same OIDC `sub`) may report on it or write under it. An incident holds at most 50 runs. The response is `200` `{"run": {...}, "changed": true|false}`.
+`run_id` is the caller's id, a Kubernetes name (1 to 63 of `a-z 0-9 -`, starting and ending with a letter or digit), unique per incident. A run starts `queued` or `running` and moves forward to `succeeded` or `failed`, which are final; `error` (at most 2000 characters, line breaks allowed) is required with `failed` and refused otherwise. Repeating the current status changes nothing and returns `"changed": false`. Only the actor that started a run (same name and class, and for a delegated person the same OIDC `sub`) may report on it or write under it, with one exception so a run whose investigator died does not stay open forever: autosre (the `system` actor) or any person may move another actor's open run to `failed`, with an `error`, and to nothing else; the run keeps its owner and the event records who failed it. An `llm` may start at most 50 runs per incident, counted over `llm` runs only; people are not capped, so a looping investigator cannot lock them out. The response is `200` `{"run": {...}, "changed": true|false}`.
 
 `POST /api/v1/incidents/{ref}/findings` adds a finding:
 
@@ -314,7 +314,7 @@ An investigator (an `llm` [API actor](#api-actors)) or a person (a `human` token
 {"run_id": "inv-7f3a", "kind": "cause", "text": "The node's root disk filled at 02:10.", "evidence": [{"type": "metrics", "ref": "node_filesystem_avail_bytes{mountpoint=\"/\"}"}, {"type": "incident", "ref": "inc-4f1c09a2b7d3e816"}]}
 ```
 
-`kind` is `observation`, `hypothesis`, `cause`, `impact` or `mitigation`; `text` is required, at most 4000 characters, line breaks allowed. `run_id` is optional (a person may add a finding outside any run); when set it must name an open run of this incident started by the caller. `evidence` is at most 20 items of `type` `metrics`, `logs`, `kube`, `incident` or `link` and a one-line `ref` of at most 1000 characters: an `incident` ref must be another `inc-` ref and a `link` an `http`/`https` URL with no credentials. Evidence is shown as text, never followed. An incident holds at most 200 findings. The response is `201` `{"finding": {...}}`.
+`kind` is `observation`, `hypothesis`, `cause`, `impact` or `mitigation`; `text` is required, at most 4000 characters, line breaks allowed. `run_id` is required for an `llm` actor and optional for a person (who may add a finding outside any run); when set it must name an open run of this incident started by the caller. `evidence` is at most 20 items of `type` `metrics`, `logs`, `kube`, `incident` or `link` and a one-line `ref` of at most 1000 characters: an `incident` ref must be another `inc-` ref and a `link` an `http`/`https` URL with no credentials. Evidence is shown as text, never followed. An `llm` may add at most 200 findings per incident, counted over `llm` findings only; people are not capped. The response is `201` `{"finding": {...}}`. A write is safe to retry: repeating a finding the same actor already made (same `run_id`, `kind` and `text`) adds nothing and no event, and returns the stored finding with `200`.
 
 `POST /api/v1/incidents/{ref}/recommendations` records a run's recommendation:
 
@@ -327,11 +327,11 @@ An investigator (an `llm` [API actor](#api-actors)) or a person (a `human` token
 
 | Response | When |
 | --- | --- |
-| `400` `{"error", "field"}` | body not one JSON object of the endpoint's fields, a field of the wrong type, or any check above failed; `run_id` names no run of this incident; `duplicate_of` names no incident |
+| `400` `{"error", "field"}` | body not one JSON object of the endpoint's fields (including anything after it), a field of the wrong type, or any check above failed; an `llm` finding has no `run_id`; `run_id` names no run of this incident; `duplicate_of` names no incident |
 | `401` | missing or unknown token, or a delegate's user token failed verification |
-| `403` | a delegate sent no user token, or one for a user outside `oidc_user_group` or whose name is reserved or matches a static actor; the run belongs to another actor |
+| `403` | a delegate sent no user token, or one for a user outside `oidc_user_group` or whose name is reserved or matches a static actor; a `system`-class actor did anything but fail an existing run; the run belongs to another actor (and the call is not a person failing it) |
 | `404` | not an `inc-` ref, or no such incident |
-| `409` | the run status would move backwards or start finished, or the run has finished; the run already has a recommendation; the incident holds the maximum runs or findings |
+| `409` | the run status would move backwards or start finished, or the run has finished; the run already has a recommendation; an `llm` hit its 50-run or 200-finding cap |
 | `415` | `Content-Type` is not `application/json` |
 | `503` | the store failed, or a delegate's user token could not be checked because the issuer is unreachable |
 

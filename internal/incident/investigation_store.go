@@ -17,7 +17,7 @@ const runCols = `id, run_id, status, error, actor, actor_class, via, subject, cr
 
 const runByIDSQL = `SELECT ` + runCols + ` FROM investigation_runs WHERE incident_id = $1 AND run_id = $2 FOR UPDATE`
 
-const countRunsSQL = `SELECT count(*) FROM investigation_runs WHERE incident_id = $1`
+const countRunsSQL = `SELECT count(*) FROM investigation_runs WHERE incident_id = $1 AND actor_class = 'llm'`
 
 const insertRunSQL = `INSERT INTO investigation_runs (incident_id, run_id, actor, actor_class, via, subject, status, error)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -25,7 +25,12 @@ RETURNING created_at, updated_at`
 
 const updateRunSQL = `UPDATE investigation_runs SET status = $2, error = $3, updated_at = now() WHERE id = $1 RETURNING updated_at`
 
-const countFindingsSQL = `SELECT count(*) FROM incident_findings WHERE incident_id = $1`
+const countFindingsSQL = `SELECT count(*) FROM incident_findings WHERE incident_id = $1 AND actor_class = 'llm'`
+
+// sameFindingSQL finds an earlier copy of a finding by the same actor, so a retried write returns it instead of adding another.
+const sameFindingSQL = `SELECT evidence, created_at FROM incident_findings
+WHERE incident_id = $1 AND run_pk IS NOT DISTINCT FROM $2 AND kind = $3 AND text = $4 AND actor = $5 AND actor_class = $6 AND subject IS NOT DISTINCT FROM $7
+ORDER BY id LIMIT 1`
 
 const insertFindingSQL = `INSERT INTO incident_findings (incident_id, run_pk, actor, actor_class, via, subject, kind, text, evidence)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -102,8 +107,9 @@ func note(ctx context.Context, tx pgx.Tx, inc lockedIncident, a auth.Actor, kind
 }
 
 // RecordRun starts a run or moves its status on, recording an event for each change; a repeated status changes nothing.
+// Only the owner moves a run, except that autosre or any person may fail an open one.
 func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, error) {
-	if !MayInvestigate(u.Actor) {
+	if !MayInvestigate(u.Actor) && !MayFailRun(u.Actor, u.Status) {
 		return Run{}, false, ErrActorClass
 	}
 	var out Run
@@ -120,15 +126,14 @@ func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, er
 		pk, cur, err := scanRun(tx.QueryRow(ctx, runByIDSQL, inc.id, u.RunID))
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
+			if !MayInvestigate(u.Actor) {
+				return ErrRunNotFound
+			}
 			if changed, err = CheckRunStatus("", u.Status); err != nil {
 				return err
 			}
-			var n int
-			if err := tx.QueryRow(ctx, countRunsSQL, inc.id).Scan(&n); err != nil {
+			if err := underCap(ctx, tx, countRunsSQL, inc.id, u.Actor, MaxRuns); err != nil {
 				return err
-			}
-			if n >= MaxRuns {
-				return ErrTooMany
 			}
 			out = Run{RunID: u.RunID, Status: u.Status, Actor: u.Actor.Name, ActorClass: string(u.Actor.Class), Via: u.Actor.Via, Subject: u.Actor.Subject}
 			if err := tx.QueryRow(ctx, insertRunSQL, inc.id, u.RunID, u.Actor.Name, string(u.Actor.Class), nullString(u.Actor.Via),
@@ -138,7 +143,7 @@ func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, er
 		case err != nil:
 			return err
 		default:
-			if !OwnsRun(cur, u.Actor) {
+			if !OwnsRun(cur, u.Actor) && !MayFailRun(u.Actor, u.Status) {
 				return ErrRunOwner
 			}
 			out = cur
@@ -163,11 +168,31 @@ func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, er
 	return out, changed, nil
 }
 
-// AddFinding records a finding and its event; under a run it must be the run's actor and the run must be open.
-func (s *TriageStore) AddFinding(ctx context.Context, f NewFinding) (Finding, error) {
-	if !MayInvestigate(f.Actor) {
-		return Finding{}, ErrActorClass
+// underCap refuses an llm write once the incident holds max llm rows of the kind countSQL counts; people are not capped.
+func underCap(ctx context.Context, tx pgx.Tx, countSQL string, incidentID int64, a auth.Actor, max int) error {
+	if a.Class != auth.ClassLLM {
+		return nil
 	}
+	var n int
+	if err := tx.QueryRow(ctx, countSQL, incidentID).Scan(&n); err != nil {
+		return err
+	}
+	if n >= max {
+		return ErrTooMany
+	}
+	return nil
+}
+
+// AddFinding records a finding and its event; under a run it must be the run's actor and the run must be open, and an llm must name one.
+// Repeating a finding the actor already made returns the stored one with created false and writes nothing.
+func (s *TriageStore) AddFinding(ctx context.Context, f NewFinding) (Finding, bool, error) {
+	if !MayInvestigate(f.Actor) {
+		return Finding{}, false, ErrActorClass
+	}
+	if f.RunID == "" && f.Actor.Class == auth.ClassLLM {
+		return Finding{}, false, ErrRunRequired
+	}
+	created := false
 	out := Finding{RunID: f.RunID, Kind: f.Kind, Text: f.Text, Evidence: f.Evidence, Actor: f.Actor.Name, ActorClass: string(f.Actor.Class), Via: f.Actor.Via}
 	if out.Evidence == nil {
 		out.Evidence = []Evidence{}
@@ -183,13 +208,22 @@ func (s *TriageStore) AddFinding(ctx context.Context, f NewFinding) (Finding, er
 				return err
 			}
 		}
-		var n int
-		if err := tx.QueryRow(ctx, countFindingsSQL, inc.id).Scan(&n); err != nil {
+		var ev []Evidence
+		err = tx.QueryRow(ctx, sameFindingSQL, inc.id, runPK, f.Kind, f.Text, f.Actor.Name, string(f.Actor.Class), nullString(f.Actor.Subject)).Scan(&ev, &out.CreatedAt)
+		switch {
+		case err == nil:
+			out.Evidence, out.CreatedAt = ev, out.CreatedAt.UTC()
+			if out.Evidence == nil {
+				out.Evidence = []Evidence{}
+			}
+			return nil
+		case !errors.Is(err, pgx.ErrNoRows):
 			return err
 		}
-		if n >= MaxFindings {
-			return ErrTooMany
+		if err := underCap(ctx, tx, countFindingsSQL, inc.id, f.Actor, MaxFindings); err != nil {
+			return err
 		}
+		created = true
 		if err := tx.QueryRow(ctx, insertFindingSQL, inc.id, runPK, f.Actor.Name, string(f.Actor.Class), nullString(f.Actor.Via),
 			nullString(f.Actor.Subject), f.Kind, f.Text, out.Evidence).Scan(&out.CreatedAt); err != nil {
 			return err
@@ -202,9 +236,9 @@ func (s *TriageStore) AddFinding(ctx context.Context, f NewFinding) (Finding, er
 		return note(ctx, tx, inc, f.Actor, EventFinding, reason)
 	})
 	if err != nil {
-		return Finding{}, err
+		return Finding{}, false, err
 	}
-	return out, nil
+	return out, created, nil
 }
 
 // AddRecommendation records a run's one recommendation and its event; it never changes the incident's triage state.
@@ -258,7 +292,7 @@ func (s *TriageStore) AddRecommendation(ctx context.Context, r NewRecommendation
 	return out, nil
 }
 
-// loadInvestigation fills d's runs, findings and recommendations, oldest first; MaxRuns and MaxFindings bound them.
+// loadInvestigation fills d's runs, findings and recommendations, oldest first; MaxRuns and MaxFindings bound the llm's share.
 func loadInvestigation(ctx context.Context, tx pgx.Tx, d *Detail) error {
 	d.Runs, d.Findings, d.Recommendations = []Run{}, []Finding{}, []Recommendation{}
 	rows, err := tx.Query(ctx, runsSQL, d.ID)

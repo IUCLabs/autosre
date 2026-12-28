@@ -60,6 +60,8 @@ func TestOwnsRunAndMayInvestigate(t *testing.T) {
 type invDB struct {
 	run      []any
 	count    int
+	counted  int
+	same     []any
 	conflict bool
 	targets  map[string]int64
 	notes    [][]any
@@ -80,7 +82,13 @@ func (d *invDB) handler(sql string, a []any) ([][]any, error) {
 		}
 		return [][]any{d.run}, nil
 	case countRunsSQL, countFindingsSQL:
+		d.counted++
 		return [][]any{{d.count}}, nil
+	case sameFindingSQL:
+		if d.same == nil {
+			return nil, nil
+		}
+		return [][]any{d.same}, nil
 	case insertRunSQL, insertFindingSQL:
 		d.inserted[sql] = a
 		return [][]any{rowTimes(sql)}, nil
@@ -163,13 +171,86 @@ func TestRecordRunStartsAndMoves(t *testing.T) {
 	if _, _, err := s.RecordRun(context.Background(), RunUpdate{Ref: testRef, RunID: "inv-1", Status: RunQueued, Actor: auth.System}); !errors.Is(err, ErrActorClass) {
 		t.Fatalf("system: %v", err)
 	}
+	s, d = newInvDB(&invDB{count: MaxRuns})
+	if _, _, err := s.RecordRun(context.Background(), RunUpdate{Ref: testRef, RunID: "inv-2", Status: RunQueued, Actor: carl}); err != nil || d.counted != 0 {
+		t.Fatalf("person past the llm cap: %v counted=%d", err, d.counted)
+	}
+}
+
+func TestMayFailRun(t *testing.T) {
+	for _, c := range []struct {
+		a      auth.Actor
+		status string
+		want   bool
+	}{
+		{auth.System, RunFailed, true},
+		{carl, RunFailed, true},
+		{investigator, RunFailed, false},
+		{auth.System, RunSucceeded, false},
+		{carl, RunRunning, false},
+		{auth.Actor{Name: "wiki", Class: auth.ClassDelegate}, RunFailed, false},
+	} {
+		if MayFailRun(c.a, c.status) != c.want {
+			t.Errorf("MayFailRun(%v, %s) != %v", c.a, c.status, c.want)
+		}
+	}
+}
+
+func TestAbandonedRunFailedByOthers(t *testing.T) {
+	for name, a := range map[string]auth.Actor{"system": auth.System, "person": carl} {
+		s, d := newInvDB(&invDB{run: runRow(RunRunning, investigator)})
+		r, changed, err := s.RecordRun(context.Background(), RunUpdate{Ref: testRef, RunID: "inv-1", Status: RunFailed, Error: "owner gone", Actor: a})
+		if err != nil || !changed || r.Status != RunFailed || r.Error != "owner gone" || r.Actor != "investigator" {
+			t.Fatalf("%s fails: %+v %v %v", name, r, changed, err)
+		}
+		if !reflect.DeepEqual(d.updated, []any{int64(3), RunFailed, "owner gone"}) || d.notes[0][2] != a.Name || d.notes[0][3] != string(a.Class) {
+			t.Fatalf("%s: update %v note %v", name, d.updated, d.notes)
+		}
+	}
+	for name, c := range map[string]struct {
+		db  *invDB
+		u   RunUpdate
+		err error
+	}{
+		"person succeeds":     {&invDB{run: runRow(RunRunning, investigator)}, RunUpdate{Status: RunSucceeded, Actor: carl}, ErrRunOwner},
+		"other llm fails":     {&invDB{run: runRow(RunRunning, investigator)}, RunUpdate{Status: RunFailed, Error: "x", Actor: auth.Actor{Name: "other", Class: auth.ClassLLM}}, ErrRunOwner},
+		"system on finished":  {&invDB{run: runRow(RunSucceeded, investigator)}, RunUpdate{Status: RunFailed, Error: "x", Actor: auth.System}, ErrRunFinished},
+		"system on no run":    {&invDB{}, RunUpdate{Status: RunFailed, Error: "x", Actor: auth.System}, ErrRunNotFound},
+		"system moves status": {&invDB{run: runRow(RunQueued, investigator)}, RunUpdate{Status: RunRunning, Actor: auth.System}, ErrActorClass},
+	} {
+		s, d := newInvDB(c.db)
+		c.u.Ref, c.u.RunID = testRef, "inv-1"
+		if _, _, err := s.RecordRun(context.Background(), c.u); !errors.Is(err, c.err) {
+			t.Errorf("%s: %v, want %v", name, err, c.err)
+		}
+		if len(d.notes) != 0 || d.updated != nil || d.inserted[insertRunSQL] != nil {
+			t.Errorf("%s: wrote %v %v %v", name, d.notes, d.updated, d.inserted)
+		}
+	}
+}
+
+func TestAddFindingRepeatAndCaps(t *testing.T) {
+	stored := []Evidence{{Type: "logs", Ref: "q"}}
+	s, d := newInvDB(&invDB{run: runRow(RunRunning, investigator), same: []any{stored, t0}, count: MaxFindings})
+	f, created, err := s.AddFinding(context.Background(), NewFinding{Ref: testRef, RunID: "inv-1", Kind: "cause", Text: "oom", Actor: investigator})
+	if err != nil || created || !reflect.DeepEqual(f.Evidence, stored) || !f.CreatedAt.Equal(t0) {
+		t.Fatalf("repeat: %+v %v %v", f, created, err)
+	}
+	if len(d.notes) != 0 || d.inserted[insertFindingSQL] != nil || d.counted != 0 {
+		t.Fatalf("repeat wrote: %v %v counted=%d", d.notes, d.inserted, d.counted)
+	}
+
+	s, d = newInvDB(&invDB{count: MaxFindings})
+	if _, created, err := s.AddFinding(context.Background(), NewFinding{Ref: testRef, Kind: "observation", Text: "x", Actor: carl}); err != nil || !created || d.counted != 0 {
+		t.Fatalf("person past the llm cap: %v %v counted=%d", created, err, d.counted)
+	}
 }
 
 func TestAddFinding(t *testing.T) {
 	s, d := newInvDB(&invDB{run: runRow(RunRunning, investigator)})
 	ev := []Evidence{{Type: "logs", Ref: `{app="x"} |= "oom"`}}
-	f, err := s.AddFinding(context.Background(), NewFinding{Ref: testRef, RunID: "inv-1", Kind: "cause", Text: "oom", Evidence: ev, Actor: investigator})
-	if err != nil || f.RunID != "inv-1" || !reflect.DeepEqual(f.Evidence, ev) {
+	f, created, err := s.AddFinding(context.Background(), NewFinding{Ref: testRef, RunID: "inv-1", Kind: "cause", Text: "oom", Evidence: ev, Actor: investigator})
+	if err != nil || !created || f.RunID != "inv-1" || !reflect.DeepEqual(f.Evidence, ev) {
 		t.Fatalf("finding: %+v %v", f, err)
 	}
 	if got := d.inserted[insertFindingSQL]; got[1] != int64(3) || !reflect.DeepEqual(got[8], ev) {
@@ -180,7 +261,7 @@ func TestAddFinding(t *testing.T) {
 	}
 
 	s, d = newInvDB(&invDB{})
-	f, err = s.AddFinding(context.Background(), NewFinding{Ref: testRef, Kind: "observation", Text: "canary only", Actor: carl})
+	f, _, err = s.AddFinding(context.Background(), NewFinding{Ref: testRef, Kind: "observation", Text: "canary only", Actor: carl})
 	if err != nil || f.Evidence == nil || f.Via != "wiki" {
 		t.Fatalf("person's finding: %+v %v", f, err)
 	}
@@ -196,10 +277,11 @@ func TestAddFinding(t *testing.T) {
 		"no such run":    {&invDB{}, "inv-1", ErrRunNotFound},
 		"finished run":   {&invDB{run: runRow(RunSucceeded, investigator)}, "inv-1", ErrRunFinished},
 		"someone else's": {&invDB{run: runRow(RunRunning, carl)}, "inv-1", ErrRunOwner},
-		"at the cap":     {&invDB{count: MaxFindings}, "", ErrTooMany},
+		"at the cap":     {&invDB{run: runRow(RunRunning, investigator), count: MaxFindings}, "inv-1", ErrTooMany},
+		"no run":         {&invDB{}, "", ErrRunRequired},
 	} {
 		s, d := newInvDB(c.db)
-		if _, err := s.AddFinding(context.Background(), NewFinding{Ref: testRef, RunID: c.run, Kind: "cause", Text: "x", Actor: investigator}); !errors.Is(err, c.err) {
+		if _, _, err := s.AddFinding(context.Background(), NewFinding{Ref: testRef, RunID: c.run, Kind: "cause", Text: "x", Actor: investigator}); !errors.Is(err, c.err) {
 			t.Errorf("%s: %v, want %v", name, err, c.err)
 		}
 		if len(d.notes) != 0 || d.inserted[insertFindingSQL] != nil {
