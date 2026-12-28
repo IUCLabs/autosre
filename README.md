@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/autosre-banner.svg" alt="autosre — Alerts in, incidents out. Humans decide." width="720"></p>
+
 # autosre
 
 Kubernetes operator that turns Alertmanager alerts and scheduled log/metric checks into deduplicated issues, human-approved plans and pull requests.
