@@ -1,4 +1,4 @@
-.PHONY: build test test-integration test-race lint vet fmt pre-commit docker ko run clean tidy check-go patch minor major
+.PHONY: build test test-integration test-race lint vet fmt pre-commit docker ko run clean tidy check-go patch minor major vendor-bootstrap
 
 MODULE  := github.com/IUCLabs/autosre
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "0.0.0-dev")
@@ -50,6 +50,23 @@ run: build
 
 clean:
 	rm -rf bin/
+
+BOOTSTRAP_VERSION := 5.3.9
+BOOTSTRAP_SHA256  := 06bdf78289c3c12ea99d40df84eedf6278c724c73eebf38f11f3a65b44ec8c94
+NPM_REGISTRY      ?= https://registry.npmjs.org
+BOOTSTRAP_URL     ?= $(NPM_REGISTRY)/bootstrap/-/bootstrap-$(BOOTSTRAP_VERSION).tgz
+BOOTSTRAP_TGZ     := bin/bootstrap-$(BOOTSTRAP_VERSION).tgz
+WIKI_VENDOR       := internal/wiki/static/vendor
+
+# Refreshes the wiki's vendored Bootstrap CSS from the pinned npm tarball.
+vendor-bootstrap:
+	@mkdir -p bin/bootstrap $(WIKI_VENDOR)
+	curl -fsSL -o $(BOOTSTRAP_TGZ) $(BOOTSTRAP_URL)
+	echo "$(BOOTSTRAP_SHA256)  $(BOOTSTRAP_TGZ)" | sha256sum -c -
+	tar -xzf $(BOOTSTRAP_TGZ) -C bin/bootstrap package/dist/css/bootstrap.min.css package/LICENSE
+	rm -f $(WIKI_VENDOR)/bootstrap-*.min.css
+	install -m 0644 bin/bootstrap/package/dist/css/bootstrap.min.css $(WIKI_VENDOR)/bootstrap-$(BOOTSTRAP_VERSION).min.css
+	install -m 0644 bin/bootstrap/package/LICENSE $(WIKI_VENDOR)/bootstrap-LICENSE
 
 tidy:
 	go mod tidy
