@@ -53,7 +53,8 @@ clean:
 
 BOOTSTRAP_VERSION := 5.3.9
 BOOTSTRAP_SHA256  := 06bdf78289c3c12ea99d40df84eedf6278c724c73eebf38f11f3a65b44ec8c94
-BOOTSTRAP_URL     := https://artifactapi.k8s.syd1.au.unkin.net/api/v1/remote/npmjs/bootstrap/-/bootstrap-$(BOOTSTRAP_VERSION).tgz
+NPM_REGISTRY      ?= https://registry.npmjs.org
+BOOTSTRAP_URL     ?= $(NPM_REGISTRY)/bootstrap/-/bootstrap-$(BOOTSTRAP_VERSION).tgz
 BOOTSTRAP_TGZ     := bin/bootstrap-$(BOOTSTRAP_VERSION).tgz
 WIKI_VENDOR       := internal/wiki/static/vendor
 
