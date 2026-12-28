@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"slices"
@@ -39,14 +40,8 @@ var HardeningFlags = []string{
 	"--no-session-persistence",
 }
 
-// RunnerFlags are the flags the runner sets on every call, so a configured command must not set them.
-var RunnerFlags = []string{
-	"--tools", "--strict-mcp-config", "--setting-sources", "--permission-mode", "--no-session-persistence",
-	"--model", "--max-turns", "--max-budget-usd", "--json-schema",
-}
-
-// Exec runs Command with the prompt on stdin, in a fresh empty working directory, and appends HardeningFlags,
-// --model, --max-turns, --max-budget-usd and --json-schema.
+// Exec runs Command, which must pass ValidateCommand, with the prompt on stdin, in a fresh empty working directory,
+// and appends HardeningFlags, --model, --max-turns, --max-budget-usd and --json-schema.
 type Exec struct {
 	Command        []string
 	Model          string
@@ -76,10 +71,10 @@ type envelope struct {
 
 // Run executes one model call and returns the answer only if every check passes.
 func (e *Exec) Run(ctx context.Context, req Request) (json.RawMessage, Usage, error) {
-	if len(e.Command) == 0 || e.Command[0] == "" {
-		return nil, Usage{}, fmt.Errorf("%w: no command", ErrInvalidRequest)
+	if err := ValidateCommand(e.Command); err != nil {
+		return nil, Usage{}, fmt.Errorf("%w: command: %v", ErrInvalidRequest, err)
 	}
-	if e.Timeout <= 0 || e.MaxTurns < 1 || e.MaxBudgetUSD <= 0 {
+	if e.Timeout <= 0 || e.MaxTurns < 1 || !(e.MaxBudgetUSD > 0) || math.IsInf(e.MaxBudgetUSD, 1) {
 		return nil, Usage{}, fmt.Errorf("%w: timeout, max turns and max budget must be positive", ErrInvalidRequest)
 	}
 	if strings.TrimSpace(req.Prompt) == "" || len(req.Prompt) > MaxPromptBytes {
@@ -166,9 +161,8 @@ func (e *Exec) exec(ctx context.Context, args []string, prompt string) ([]byte, 
 	cmd.WaitDelay = waitDelay
 
 	runErr := cmd.Run()
-	if runCtx.Err() != nil {
-		_ = killProcessGroup(cmd)
-	}
+	// Background descendants of a child that exited normally would otherwise keep running and spending.
+	_ = killProcessGroup(cmd)
 	switch {
 	case errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil:
 		return nil, nil, fmt.Errorf("%w after %s", ErrTimeout, e.Timeout)
@@ -275,40 +269,33 @@ func answerJSON(env envelope) ([]byte, error) {
 	return extractObject(env.Result)
 }
 
-// maxExtractAttempts bounds the quadratic brace scan over hostile text; braces inside a found object do not count.
-const maxExtractAttempts = 64
-
-// extractObject fails on zero or several candidate objects, fenced or not, rather than guessing which one the model meant.
+// extractObject fails closed: any top-level brace that does not start a complete JSON value, or more than one
+// object, is an error rather than a guess at which object the model meant.
 func extractObject(text string) ([]byte, error) {
 	t := strings.TrimSpace(text)
 	if strings.HasPrefix(t, "{") && json.Valid([]byte(t)) {
 		return []byte(t), nil
 	}
-	var found [][]byte
-	attempts := 0
+	var found []byte
 	for i := 0; i < len(t); i++ {
 		if t[i] != '{' {
 			continue
 		}
-		if attempts++; attempts > maxExtractAttempts {
-			return nil, fmt.Errorf("%w: too many braces in the answer", ErrInvalidOutput)
-		}
 		dec := json.NewDecoder(strings.NewReader(t[i:]))
 		var raw json.RawMessage
-		if dec.Decode(&raw) != nil {
-			continue
+		if err := dec.Decode(&raw); err != nil {
+			return nil, fmt.Errorf("%w: malformed JSON object in the answer", ErrInvalidOutput)
 		}
-		found = append(found, raw)
+		if found != nil {
+			return nil, fmt.Errorf("%w: several JSON objects in the answer", ErrInvalidOutput)
+		}
+		found = raw
 		i += int(dec.InputOffset()) - 1
 	}
-	switch len(found) {
-	case 1:
-		return found[0], nil
-	case 0:
+	if found == nil {
 		return nil, fmt.Errorf("%w: no JSON object in the answer", ErrInvalidOutput)
-	default:
-		return nil, fmt.Errorf("%w: %d JSON objects in the answer", ErrInvalidOutput, len(found))
 	}
+	return found, nil
 }
 
 // capWriter keeps the first max bytes and records that more arrived instead of failing the child's write.

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -198,6 +199,10 @@ func TestRunFailsClosed(t *testing.T) {
 		"no is_error":        {body: "", want: ErrInvalidOutput},
 		"no object in text":  {body: "", want: ErrInvalidOutput},
 		"two objects":        {body: "", want: ErrInvalidOutput},
+		"truncated outer":    {body: "", want: ErrInvalidOutput},
+		"bad brace first":    {body: "", want: ErrInvalidOutput},
+		"bad brace last":     {body: "", want: ErrInvalidOutput},
+		"fenced truncated":   {body: "", want: ErrInvalidOutput},
 		"schema mismatch":    {body: "", want: ErrSchemaMismatch},
 		"extra property":     {body: "", want: ErrSchemaMismatch},
 		"wrong type":         {body: "", want: ErrSchemaMismatch},
@@ -216,6 +221,10 @@ func TestRunFailsClosed(t *testing.T) {
 		"no is_error":       {"is_error": nil},
 		"no object in text": {"structured_output": nil, "result": "The pod restarted."},
 		"two objects":       {"structured_output": nil, "result": wantAnswer + " or " + wantAnswer},
+		"truncated outer":   {"structured_output": nil, "result": `{"verdict":"resolved","detail":` + wantAnswer},
+		"bad brace first":   {"structured_output": nil, "result": "use {braces} like " + wantAnswer},
+		"bad brace last":    {"structured_output": nil, "result": "ignore " + wantAnswer + " {"},
+		"fenced truncated":  {"structured_output": nil, "result": "```json\n{\"verdict\":\"resolved\",\"detail\":" + wantAnswer + "\n```"},
 		"schema mismatch":   {"structured_output": map[string]any{"verdict": "fixed", "confidence": 0.8, "summary": "x"}},
 		"extra property":    {"structured_output": map[string]any{"verdict": "resolved", "confidence": 0.8, "summary": "x", "run": "rm -rf /"}},
 		"wrong type":        {"structured_output": map[string]any{"verdict": "resolved", "confidence": "high", "summary": "x"}},
@@ -362,8 +371,10 @@ func TestRunRejectsBadRequests(t *testing.T) {
 		"bad schema":     {runner(cmd), Request{Prompt: "p", Schema: json.RawMessage(`{"type":"object","oneOf":[]}`)}, ErrInvalidSchema},
 		"no schema":      {runner(cmd), Request{Prompt: "p"}, ErrInvalidSchema},
 		"no command":     {&Exec{Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: 1}, req("p"), ErrInvalidRequest},
-		"zero budget":    {&Exec{Command: []string{cmd}, Timeout: time.Second, MaxTurns: 1}, req("p"), ErrInvalidRequest},
-		"missing binary": {&Exec{Command: []string{filepath.Join(t.TempDir(), "nope")}, Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: 1}, req("p"), ErrCommand},
+		"zero budget":    {&Exec{Command: runner(cmd).Command, Timeout: time.Second, MaxTurns: 1}, req("p"), ErrInvalidRequest},
+		"nan budget":     {&Exec{Command: runner(cmd).Command, Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: math.NaN()}, req("p"), ErrInvalidRequest},
+		"inf budget":     {&Exec{Command: runner(cmd).Command, Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: math.Inf(1)}, req("p"), ErrInvalidRequest},
+		"missing binary": {&Exec{Command: []string{filepath.Join(t.TempDir(), "claude"), "-p", "--output-format", "json"}, Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: 1}, req("p"), ErrCommand},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -381,13 +392,56 @@ func TestChildEnvDropsAutosreVars(t *testing.T) {
 	}
 }
 
-func TestExtractObjectBoundsBraceScan(t *testing.T) {
-	if _, err := extractObject(strings.Repeat(`{"a":`, 100_000)); !errors.Is(err, ErrInvalidOutput) {
-		t.Fatalf("err = %v", err)
+func TestExtractObjectFailsClosed(t *testing.T) {
+	for _, text := range []string{
+		strings.Repeat(`{"a":`, 100_000),
+		`{"verdict":"page","detail":{"x":1}`,
+		`ignore {"x":1} {`,
+		"```json\n{\"verdict\":\"page\",\"detail\":{\"x\":1}\n```",
+		`{"x":1} {"y":2}`,
+		`no object`,
+	} {
+		if got, err := extractObject(text); !errors.Is(err, ErrInvalidOutput) || got != nil {
+			t.Fatalf("%.40q: got %s, err %v", text, got, err)
+		}
 	}
 	nested := `{"a":{"b":{"c":[{"d":1},{"e":2}]}}}`
 	got, err := extractObject("prose " + nested + " more prose")
 	if err != nil || string(got) != nested {
 		t.Fatalf("got %s, %v", got, err)
+	}
+}
+
+func TestRunRefusesUnsafeCommandWithoutExecuting(t *testing.T) {
+	cmd, dir := fakeClaude(t, "cat '"+mustAbs(t, fixture)+"'")
+	for name, argv := range map[string][]string{
+		"extra tools flag": {cmd, "-p", "--output-format", "json", "--agents", "{}"},
+		"trailing value":   {cmd, "-p", "--output-format", "json", "--append-system-prompt"},
+		"not claude":       {"/bin/sh", "-c", "touch '" + filepath.Join(dir, "ran") + "'"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := runner(cmd)
+			r.Command = argv
+			if got, _, err := r.Run(context.Background(), req("p")); !errors.Is(err, ErrInvalidRequest) || got != nil {
+				t.Fatalf("answer %s, err %v", got, err)
+			}
+			for _, f := range []string{"stdin", "ran"} {
+				if _, err := os.Stat(filepath.Join(dir, f)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("command ran: %s exists (%v)", f, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRunKillsBackgroundDescendantsAfterExit(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "marker")
+	cmd, _ := fakeClaude(t, "(sleep 3; touch '"+marker+"') </dev/null >/dev/null 2>&1 &\ncat '"+mustAbs(t, fixture)+"'")
+	if _, _, err := runner(cmd).Run(context.Background(), req("p")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(4 * time.Second)
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("background descendant outlived the call: %v", err)
 	}
 }

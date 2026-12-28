@@ -1,0 +1,98 @@
+package llm
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestValidateCommandAccepts(t *testing.T) {
+	cases := map[string][]string{
+		"default":              DefaultCommand,
+		"print long":           {"claude", "--print", "--output-format", "json"},
+		"eq output":            {"claude", "-p", "--output-format=json"},
+		"order":                {"claude", "--output-format", "json", "--verbose", "-p"},
+		"ccproxy wrapper":      {"ccproxy", "key", "exec", "--", "claude", "-p", "--output-format", "json"},
+		"absolute claude":      {"/usr/local/bin/claude", "-p", "--output-format", "json"},
+		"wrapped absolute":     {"env", "-i", "/opt/bin/claude", "-p", "--output-format", "json"},
+		"append prompt":        {"claude", "-p", "--output-format", "json", "--append-system-prompt", "be brief"},
+		"append prompt eq":     {"claude", "-p", "--output-format", "json", "--append-system-prompt=a=b"},
+		"empty append prompt":  {"claude", "-p", "--output-format", "json", "--append-system-prompt", ""},
+		"append prompt dashed": {"claude", "-p", "--output-format", "json", "--append-system-prompt", "--tools"},
+		"fallback model":       {"claude", "-p", "--output-format", "json", "--fallback-model", "sonnet"},
+	}
+	for name, argv := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := ValidateCommand(argv); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestValidateCommandRejects(t *testing.T) {
+	base := []string{"claude", "-p", "--output-format", "json"}
+	with := func(extra ...string) []string { return append(append([]string{}, base...), extra...) }
+	cases := map[string]struct {
+		argv []string
+		want string
+	}{
+		"empty":                  {nil, "no claude"},
+		"no claude":              {[]string{"ccproxy", "key", "exec", "--", "-p", "--output-format", "json"}, "no claude"},
+		"claude suffix":          {[]string{"claude-code", "-p", "--output-format", "json"}, "no claude"},
+		"empty wrapper arg":      {[]string{"", "claude", "-p", "--output-format", "json"}, "argument 0 is empty"},
+		"nul":                    {[]string{"cc\x00", "claude", "-p", "--output-format", "json"}, "NUL"},
+		"no print":               {[]string{"claude", "--output-format", "json"}, "-p or --print"},
+		"no output format":       {[]string{"claude", "-p"}, "--output-format json"},
+		"text output":            {[]string{"claude", "-p", "--output-format", "text"}, "must be json"},
+		"stream output eq":       {[]string{"claude", "-p", "--output-format=stream-json"}, "must be json"},
+		"print as prompt value":  {[]string{"claude", "--append-system-prompt", "-p", "--output-format", "json"}, "-p or --print"},
+		"json as prompt value":   {[]string{"claude", "-p", "--append-system-prompt", "--output-format=json"}, "--output-format json"},
+		"print before claude":    {[]string{"wrap", "-p", "claude", "--output-format", "json"}, "-p or --print"},
+		"trailing append":        {with("--append-system-prompt"), "needs a value"},
+		"trailing fallback":      {with("--fallback-model"), "needs a value"},
+		"trailing output format": {[]string{"claude", "-p", "--output-format"}, "needs a value"},
+		"empty fallback":         {with("--fallback-model", ""), "needs a model"},
+		"value on bool":          {with("--verbose=true"), "takes no value"},
+		"print eq":               {[]string{"claude", "-p=1", "--output-format", "json"}, "not an allowed"},
+		"combined short":         {[]string{"claude", "-pc", "--output-format", "json"}, "not an allowed"},
+		"double print":           {with("--print"), "more than once"},
+		"double output":          {with("--output-format", "json"), "more than once"},
+		"positional":             {with("hello"), "not an allowed"},
+		"double dash":            {with("--", "x"), "not an allowed"},
+		"single dash":            {with("-"), "not an allowed"},
+		"empty after claude":     {with(""), "not an allowed"},
+	}
+	for _, f := range []string{
+		"--chrome", "--ide", "--brief", "--agents", "--agent", "--file", "--permission-prompt-tool",
+		"--resume", "-r", "--continue", "-c", "--session-id", "--fork-session", "--from-pr", "--teleport",
+		"--bg", "--background", "--cloud", "--remote-control", "--worktree", "-w", "--input-format",
+		"--tools", "--strict-mcp-config", "--setting-sources", "--permission-mode", "--no-session-persistence",
+		"--model", "--max-turns", "--max-budget-usd", "--json-schema",
+		"--settings", "--mcp-config", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
+		"--add-dir", "--plugin-dir", "--plugin-url", "--allowed-tools", "--allowedTools", "--disallowed-tools",
+		"--disallowedTools", "--system-prompt", "--debug", "-d", "--append-system-prompt-file",
+	} {
+		cases["flag "+f] = struct {
+			argv []string
+			want string
+		}{with(f, "x"), "not an allowed"}
+		if strings.HasPrefix(f, "--") {
+			cases["flag "+f+"="] = struct {
+				argv []string
+				want string
+			}{with(f + "=x"), "not an allowed"}
+		}
+	}
+	cases["system prompt before print"] = struct {
+		argv []string
+		want string
+	}{[]string{"claude", "--system-prompt", "-p", "--output-format", "json"}, "--system-prompt"}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := ValidateCommand(tc.argv)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want mention of %q", err, tc.want)
+			}
+		})
+	}
+}
