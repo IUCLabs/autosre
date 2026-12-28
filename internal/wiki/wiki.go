@@ -5,8 +5,11 @@ package wiki
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"html/template"
 	"log/slog"
 	"net/http"
@@ -27,12 +30,21 @@ import (
 //go:embed templates/*.html
 var templateFS embed.FS
 
-//go:embed static/style.css
+//go:embed static
 var staticFS embed.FS
+
+// staticAssets are the only files served under /static/, by name and content type.
+var staticAssets = map[string]string{
+	"style.css":                      "text/css; charset=utf-8",
+	"vendor/bootstrap-5.3.9.min.css": "text/css; charset=utf-8",
+}
+
+// immutableCache is sent for an asset requested with its current version, which changes with its content.
+const immutableCache = "public, max-age=31536000, immutable"
 
 // SecurityHeaders go on every wiki response: no scripts, no framing, no third-party anything.
 var SecurityHeaders = map[string]string{
-	"Content-Security-Policy": "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+	"Content-Security-Policy": "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
 	"X-Content-Type-Options":  "nosniff",
 	"X-Frame-Options":         "DENY",
 	"Referrer-Policy":         "same-origin",
@@ -95,8 +107,49 @@ type Options struct {
 
 // Handler serves the wiki pages.
 type Handler struct {
-	o     Options
-	pages map[string]*template.Template
+	o      Options
+	pages  map[string]*template.Template
+	assets map[string]asset
+}
+
+type asset struct {
+	body    []byte
+	ctype   string
+	version string
+}
+
+func loadAssets() (map[string]asset, error) {
+	out := make(map[string]asset, len(staticAssets))
+	for name, ctype := range staticAssets {
+		body, err := staticFS.ReadFile("static/" + name)
+		if err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(body)
+		out[name] = asset{body: body, ctype: ctype, version: hex.EncodeToString(sum[:6])}
+	}
+	return out, nil
+}
+
+// assetURL is the versioned URL of an allowlisted asset, for templates.
+func (h *Handler) assetURL(name string) (string, error) {
+	a, ok := h.assets[name]
+	if !ok {
+		return "", fmt.Errorf("no static asset %q", name)
+	}
+	return "/static/" + name + "?v=" + a.version, nil
+}
+
+// serveAsset caches immutably only for the current version, so a stale or guessed ?v= is never pinned.
+func (h *Handler) serveAsset(name string) http.Handler {
+	a := h.assets[name]
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("v") == a.version {
+			w.Header().Set("Cache-Control", immutableCache)
+		}
+		w.Header().Set("Content-Type", a.ctype)
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(a.body))
+	})
 }
 
 // NewHandler parses the embedded templates.
@@ -107,9 +160,13 @@ func NewHandler(o Options) (*Handler, error) {
 	if o.Log == nil {
 		o.Log = slog.Default()
 	}
-	h := &Handler{o: o, pages: map[string]*template.Template{}}
+	assets, err := loadAssets()
+	if err != nil {
+		return nil, err
+	}
+	h := &Handler{o: o, pages: map[string]*template.Template{}, assets: assets}
 	for _, p := range []string{"incidents", "incident", "issues", "error"} {
-		t, err := template.New("layout.html").Funcs(funcs).ParseFS(templateFS, "templates/layout.html", "templates/"+p+".html")
+		t, err := template.New("layout.html").Funcs(funcs).Funcs(template.FuncMap{"asset": h.assetURL}).ParseFS(templateFS, "templates/layout.html", "templates/"+p+".html")
 		if err != nil {
 			return nil, err
 		}
@@ -121,9 +178,9 @@ func NewHandler(o Options) (*Handler, error) {
 // Register mounts the pages on anything with a ServeMux-style Handle.
 func (h *Handler) Register(handle func(pattern string, handler http.Handler)) {
 	handle("GET /{$}", secure(http.RedirectHandler("/incidents", http.StatusSeeOther)))
-	handle("GET /static/style.css", secure(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, staticFS, "static/style.css")
-	})))
+	for name := range h.assets {
+		handle("GET /static/"+name, secure(h.serveAsset(name)))
+	}
 	handle("GET /incidents", secure(http.HandlerFunc(h.incidents)))
 	handle("GET /incidents/{ref}", secure(http.HandlerFunc(h.incident)))
 	handle("POST /incidents/{ref}/triage", secure(http.HandlerFunc(h.triageAction)))

@@ -2,6 +2,8 @@ package wiki
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -122,7 +124,15 @@ func (f *fixture) get(t *testing.T, target, token string) *httptest.ResponseReco
 
 func checkSecurityHeaders(t *testing.T, w *httptest.ResponseRecorder) {
 	t.Helper()
+	checkHeaders(t, w, "no-store")
+}
+
+func checkHeaders(t *testing.T, w *httptest.ResponseRecorder, cache string) {
+	t.Helper()
 	for k, v := range SecurityHeaders {
+		if k == "Cache-Control" {
+			v = cache
+		}
 		if got := w.Header().Get(k); got != v {
 			t.Errorf("%s = %q, want %q", k, got, v)
 		}
@@ -130,6 +140,80 @@ func checkSecurityHeaders(t *testing.T, w *httptest.ResponseRecorder) {
 	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors 'none'") || strings.Contains(csp, "script-src") {
 		t.Errorf("csp = %q", csp)
 	}
+}
+
+func TestCSPAllowsDataOnlyForImages(t *testing.T) {
+	for _, d := range strings.Split(SecurityHeaders["Content-Security-Policy"], ";") {
+		d = strings.TrimSpace(d)
+		name, _, _ := strings.Cut(d, " ")
+		switch {
+		case name == "img-src":
+			if d != "img-src 'self' data:" {
+				t.Errorf("img-src = %q", d)
+			}
+		case strings.Contains(d, "data:"):
+			t.Errorf("%s allows data:", d)
+		}
+	}
+}
+
+// vendoredCSS pins the file make vendor-bootstrap extracts; refresh it only with that target.
+const vendoredCSS = "9caac977a0af0c2229abd397eee3345899c4020da2a1a0b711c1cc543fe3719d"
+
+func TestVendoredBootstrapIsPinned(t *testing.T) {
+	b, err := staticFS.ReadFile("static/vendor/bootstrap-5.3.9.min.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != vendoredCSS {
+		t.Fatalf("vendored bootstrap css sha256 = %x", sum)
+	}
+	if l, err := staticFS.ReadFile("static/vendor/bootstrap-LICENSE"); err != nil || !bytes.Contains(l, []byte("The MIT License")) {
+		t.Fatalf("bootstrap license missing: %v", err)
+	}
+}
+
+func TestStaticAssetsAreVersionedAndCached(t *testing.T) {
+	f := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.ListResponse{}))
+	page := f.get(t, "/incidents", userTok)
+	checkSecurityHeaders(t, page)
+	for _, name := range []string{"style.css", "vendor/bootstrap-5.3.9.min.css"} {
+		want := mustRead(t, "static/"+name)
+		sum := sha256.Sum256(want)
+		versioned := "/static/" + name + "?v=" + hex.EncodeToString(sum[:6])
+		w := f.get(t, versioned, "")
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/css; charset=utf-8" || !bytes.Equal(w.Body.Bytes(), want) {
+			t.Fatalf("%s: %d %q", versioned, w.Code, w.Header().Get("Content-Type"))
+		}
+		checkHeaders(t, w, "public, max-age=31536000, immutable")
+		for _, other := range []string{"/static/" + name, "/static/" + name + "?v=000000000000"} {
+			w := f.get(t, other, "")
+			if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), want) {
+				t.Fatalf("%s: %d", other, w.Code)
+			}
+			checkSecurityHeaders(t, w)
+		}
+	}
+	sum := sha256.Sum256(mustRead(t, "static/style.css"))
+	if link := `<link rel="stylesheet" href="/static/style.css?v=` + hex.EncodeToString(sum[:6]) + `">`; !strings.Contains(page.Body.String(), link) {
+		t.Fatalf("page lacks %s", link)
+	}
+}
+
+func TestAssetURLRefusesUnknownAssets(t *testing.T) {
+	h := &Handler{assets: map[string]asset{}}
+	if _, err := h.assetURL("vendor/bootstrap-LICENSE"); err == nil {
+		t.Fatal("named an asset outside the allowlist")
+	}
+}
+
+func mustRead(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := staticFS.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func view(r string) incident.View {
@@ -391,20 +475,15 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 
 func TestStaticRootAndUnknownPaths(t *testing.T) {
 	f := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.ListResponse{}))
-	w := f.get(t, "/static/style.css", "")
-	if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/css") {
-		t.Fatalf("css: %d %q", w.Code, w.Header().Get("Content-Type"))
-	}
-	checkSecurityHeaders(t, w)
 	if w := f.get(t, "/", userTok); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/incidents" {
 		t.Fatalf("root: %d %q", w.Code, w.Header().Get("Location"))
 	}
-	for _, p := range []string{"/static/", "/static/x.css", "/static/style.css/"} {
+	for _, p := range []string{"/static/", "/static/x.css", "/static/style.css/", "/static/vendor/", "/static/vendor/bootstrap-LICENSE", "/static/vendor/bootstrap.min.css"} {
 		if w := f.get(t, p, ""); w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), `href="style.css"`) {
 			t.Fatalf("%s: %d\n%s", p, w.Code, w.Body)
 		}
 	}
-	w = f.get(t, "/nope", userTok)
+	w := f.get(t, "/nope", userTok)
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unknown: %d", w.Code)
 	}
