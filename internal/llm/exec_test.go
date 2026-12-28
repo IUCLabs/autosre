@@ -37,7 +37,7 @@ func fakeClaude(t *testing.T, body string) (cmd, dir string) {
 	t.Helper()
 	dir = t.TempDir()
 	cmd = filepath.Join(dir, "claude")
-	script := "#!/bin/sh\nD='" + dir + "'\ncat > \"$D/stdin\"\nprintf '%s\\n' \"$@\" > \"$D/args\"\nenv > \"$D/env\"\n" + body + "\n"
+	script := "#!/bin/sh\nD='" + dir + "'\ncat > \"$D/stdin\"\nprintf '%s\\n' \"$@\" > \"$D/args\"\nenv > \"$D/env\"\npwd > \"$D/pwd\"\nls -A > \"$D/ls\"\n" + body + "\n"
 	if err := os.WriteFile(cmd, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -116,13 +116,46 @@ func TestRunValidStructuredOutput(t *testing.T) {
 	if s := readFile(t, filepath.Join(dir, "stdin")); s != "why did KubePodCrashLooping fire?" {
 		t.Fatalf("stdin = %q", s)
 	}
-	args := strings.Split(strings.TrimSpace(readFile(t, filepath.Join(dir, "args"))), "\n")
-	want := []string{"-p", "--output-format", "json", "--model", "sonnet", "--max-turns", "5", "--max-budget-usd", "0.5", "--json-schema"}
+	args := strings.Split(strings.TrimSuffix(readFile(t, filepath.Join(dir, "args")), "\n"), "\n")
+	want := []string{"-p", "--output-format", "json",
+		"--tools", "", "--strict-mcp-config", "--setting-sources", "", "--permission-mode", "dontAsk", "--no-session-persistence",
+		"--model", "sonnet", "--max-turns", "5", "--max-budget-usd", "0.5", "--json-schema"}
 	if len(args) != len(want)+1 || strings.Join(args[:len(want)], " ") != strings.Join(want, " ") {
 		t.Fatalf("args = %q", args)
 	}
 	if !json.Valid([]byte(args[len(want)])) || strings.ContainsAny(args[len(want)], "\n ") {
 		t.Fatalf("schema arg not compact JSON: %q", args[len(want)])
+	}
+}
+
+func TestRunUsesEmptyTempWorkDir(t *testing.T) {
+	cmd, dir := fakeClaude(t, "cat '"+mustAbs(t, fixture)+"'")
+	r := runner(cmd)
+	r.TempDir = t.TempDir()
+	if _, _, err := r.Run(context.Background(), req("p")); err != nil {
+		t.Fatal(err)
+	}
+	wd := strings.TrimSpace(readFile(t, filepath.Join(dir, "pwd")))
+	if filepath.Dir(wd) != r.TempDir || !strings.HasPrefix(filepath.Base(wd), "autosre-llm-") {
+		t.Fatalf("working dir = %q, want a fresh dir under %q", wd, r.TempDir)
+	}
+	if ls := readFile(t, filepath.Join(dir, "ls")); ls != "" {
+		t.Fatalf("working dir not empty: %q", ls)
+	}
+	if _, err := os.Stat(wd); !os.IsNotExist(err) {
+		t.Fatalf("working dir %q not removed: %v", wd, err)
+	}
+	if left, _ := os.ReadDir(r.TempDir); len(left) != 0 {
+		t.Fatalf("temp dir left behind: %v", left)
+	}
+}
+
+func TestRunMissingTempDirFails(t *testing.T) {
+	cmd, _ := fakeClaude(t, "cat '"+mustAbs(t, fixture)+"'")
+	r := runner(cmd)
+	r.TempDir = filepath.Join(t.TempDir(), "missing")
+	if _, _, err := r.Run(context.Background(), req("p")); !errors.Is(err, ErrCommand) {
+		t.Fatalf("err = %v, want ErrCommand", err)
 	}
 }
 

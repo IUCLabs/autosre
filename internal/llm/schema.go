@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -237,7 +238,10 @@ func (s *Schema) check(v any, path string) error {
 			return fmt.Errorf("%s: does not match pattern", path)
 		}
 	case json.Number:
-		r, _ := new(big.Rat).SetString(x.String())
+		r, ok := new(big.Rat).SetString(x.String())
+		if !ok {
+			return fmt.Errorf("%s: number out of range", path)
+		}
 		if s.minimum != nil && r.Cmp(s.minimum) < 0 || s.maximum != nil && r.Cmp(s.maximum) > 0 {
 			return fmt.Errorf("%s: number out of range", path)
 		}
@@ -414,7 +418,31 @@ func parseValue(dec *json.Decoder, depth int) (any, error) {
 			return list, err
 		}
 		return nil, errors.New("invalid JSON")
+	case json.Number:
+		if err := checkNumber(t.String()); err != nil {
+			return nil, err
+		}
+		return t, nil
 	default:
 		return t, nil
 	}
+}
+
+const (
+	// maxNumberLen and maxExponent keep big.Rat from expanding a number like 1e999999 into a huge integer.
+	maxNumberLen = 64
+	maxExponent  = 400
+)
+
+func checkNumber(n string) error {
+	if len(n) > maxNumberLen {
+		return fmt.Errorf("number longer than %d characters", maxNumberLen)
+	}
+	if i := strings.IndexAny(n, "eE"); i >= 0 {
+		exp, err := strconv.Atoi(n[i+1:])
+		if err != nil || exp < -maxExponent || exp > maxExponent {
+			return fmt.Errorf("number exponent beyond ±%d", maxExponent)
+		}
+	}
+	return nil
 }

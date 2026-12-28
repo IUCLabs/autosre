@@ -343,7 +343,7 @@ func applyLLMEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		}
 		cfg.LLMCommand = argv
 	}
-	if v, ok := lookup(EnvPrefix + "LLM_MODEL"); ok && v != "" {
+	if v, ok := lookup(EnvPrefix + "LLM_MODEL"); ok && strings.TrimSpace(v) != "" {
 		cfg.LLMModel = strings.TrimSpace(v)
 	}
 	if v, ok := lookup(EnvPrefix + "LLM_MAX_BUDGET_USD"); ok && v != "" {
@@ -553,8 +553,12 @@ const (
 	maxLLMCommandArgSz = 4096
 )
 
-// llmRunnerFlags are appended by the runner per call, so llm_command must not set them.
-var llmRunnerFlags = []string{"--model", "--max-turns", "--max-budget-usd", "--json-schema"}
+// llmUnsafeFlags would undo the runner's hardening by adding tools, MCP servers, settings, plugins or directories.
+var llmUnsafeFlags = []string{
+	"--settings", "--mcp-config", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
+	"--add-dir", "--plugin-dir", "--plugin-url",
+	"--allowed-tools", "--allowedTools", "--disallowed-tools", "--disallowedTools",
+}
 
 var llmModelRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,199}$`)
 
@@ -562,14 +566,20 @@ func (c Config) validateLLM() error {
 	if len(c.LLMCommand) == 0 || len(c.LLMCommand) > maxLLMCommandArgs {
 		return fmt.Errorf("llm_command must hold 1 to %d arguments", maxLLMCommandArgs)
 	}
-	jsonOutput := false
+	jsonOutput, printMode := false, false
 	for i, a := range c.LLMCommand {
 		if a == "" && i == 0 || len(a) > maxLLMCommandArgSz || strings.ContainsRune(a, 0) {
 			return fmt.Errorf("llm_command[%d] must be a non-empty argument of at most %d bytes", i, maxLLMCommandArgSz)
 		}
 		name, _, _ := strings.Cut(a, "=")
-		if slices.Contains(llmRunnerFlags, name) {
-			return fmt.Errorf("llm_command[%d]: %s is set per call from the llm_* keys", i, name)
+		if slices.Contains(llm.RunnerFlags, name) {
+			return fmt.Errorf("llm_command[%d]: %s is set by the runner on every call", i, name)
+		}
+		if slices.Contains(llmUnsafeFlags, name) {
+			return fmt.Errorf("llm_command[%d]: %s would undo the runner's hardening", i, name)
+		}
+		if a == "-p" || a == "--print" {
+			printMode = true
 		}
 		if a == "--output-format=json" || a == "--output-format" && i+1 < len(c.LLMCommand) && c.LLMCommand[i+1] == "json" {
 			jsonOutput = true
@@ -579,6 +589,9 @@ func (c Config) validateLLM() error {
 	}
 	if !jsonOutput {
 		return errors.New("llm_command must pass --output-format json")
+	}
+	if !printMode {
+		return errors.New("llm_command must pass -p or --print")
 	}
 	if c.LLMModel != "" && !llmModelRE.MatchString(c.LLMModel) {
 		return fmt.Errorf("llm_model must be a model alias or name, got %q", c.LLMModel)

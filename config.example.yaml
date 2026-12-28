@@ -65,7 +65,9 @@ oidc_groups_claim: ak_groups
 #wiki_api_token_file: /var/run/secrets/autosre/wiki-token
 #wiki_csrf_key_file: /var/run/secrets/autosre/wiki-csrf-key
 wiki_api_timeout: 10s
-# Headless Claude Code for LLM calls; in a pod wrap it so ccproxy supplies the credentials:
+# Headless Claude Code for LLM calls; in a pod wrap it so ccproxy supplies the credentials. Needs -p and
+# --output-format json; the runner adds --tools "", --strict-mcp-config, --setting-sources "",
+# --permission-mode dontAsk, --no-session-persistence and the llm_* flags itself, so do not set them here:
 #llm_command: [ccproxy, key, exec, --, claude, -p, --output-format, json]
 llm_command: [claude, -p, --output-format, json]
 llm_model: ""

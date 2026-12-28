@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,7 +19,6 @@ const (
 	MaxPromptBytes = 8 << 20
 	// DefaultMaxOutputBytes bounds what a runaway command can make autosre buffer.
 	DefaultMaxOutputBytes = 4 << 20
-	maxStderrBytes        = 64 << 10
 	// waitDelay is how long Wait waits for the killed group to release its pipes.
 	waitDelay = 2 * time.Second
 	// childEnvDenyPrefix keeps autosre's own secrets (API tokens, GitHub key, database) out of the model's process.
@@ -26,10 +26,27 @@ const (
 )
 
 // DefaultCommand is the headless Claude Code invocation; in a pod it is wrapped as `ccproxy key exec -- claude ...`
-// so the proxy, not autosre, supplies the credentials.
+// so the proxy, not autosre, supplies the credentials. The runner appends HardeningFlags and the per-call flags.
 var DefaultCommand = []string{"claude", "-p", "--output-format", "json"}
 
-// Exec runs Command with the prompt on stdin and appends --model, --max-turns, --max-budget-usd and --json-schema.
+// HardeningFlags strip the child of built-in tools, MCP servers, user/project/local settings (hooks, CLAUDE.md) and
+// saved sessions, so an injected prompt has nothing to read secrets with.
+var HardeningFlags = []string{
+	"--tools", "",
+	"--strict-mcp-config",
+	"--setting-sources", "",
+	"--permission-mode", "dontAsk",
+	"--no-session-persistence",
+}
+
+// RunnerFlags are the flags the runner sets on every call, so a configured command must not set them.
+var RunnerFlags = []string{
+	"--tools", "--strict-mcp-config", "--setting-sources", "--permission-mode", "--no-session-persistence",
+	"--model", "--max-turns", "--max-budget-usd", "--json-schema",
+}
+
+// Exec runs Command with the prompt on stdin, in a fresh empty working directory, and appends HardeningFlags,
+// --model, --max-turns, --max-budget-usd and --json-schema.
 type Exec struct {
 	Command        []string
 	Model          string
@@ -39,6 +56,8 @@ type Exec struct {
 	MaxOutputBytes int64
 	// Env replaces the filtered process environment when non-nil.
 	Env []string
+	// TempDir is where the per-call working directory is made; empty means os.TempDir().
+	TempDir string
 }
 
 // envelope is the `claude -p --output-format json` result message (the Agent SDK's SDKResultMessage).
@@ -108,7 +127,7 @@ func (e *Exec) Run(ctx context.Context, req Request) (json.RawMessage, Usage, er
 }
 
 func (e *Exec) args(schema string) []string {
-	args := append([]string{}, e.Command[1:]...)
+	args := append(slices.Clone(e.Command[1:]), HardeningFlags...)
 	if e.Model != "" {
 		args = append(args, "--model", e.Model)
 	}
@@ -123,7 +142,13 @@ func (e *Exec) args(schema string) []string {
 func (e *Exec) exec(ctx context.Context, args []string, prompt string) ([]byte, error, error) {
 	runCtx, cancel := context.WithTimeout(ctx, e.Timeout)
 	defer cancel()
+	dir, err := os.MkdirTemp(e.TempDir, "autosre-llm-")
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: working directory: %v", ErrCommand, err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
 	cmd := exec.CommandContext(runCtx, e.Command[0], args...)
+	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(prompt)
 	limit := e.MaxOutputBytes
 	if limit <= 0 {
@@ -131,7 +156,7 @@ func (e *Exec) exec(ctx context.Context, args []string, prompt string) ([]byte, 
 	}
 	stdout := &capWriter{max: limit}
 	cmd.Stdout = stdout
-	cmd.Stderr = &capWriter{max: maxStderrBytes}
+	// A nil Stderr is /dev/null: no pipe for a lingering grandchild to hold, and stderr never reaches an error.
 	cmd.Env = e.Env
 	if cmd.Env == nil {
 		cmd.Env = childEnv(os.Environ())
@@ -141,7 +166,7 @@ func (e *Exec) exec(ctx context.Context, args []string, prompt string) ([]byte, 
 	cmd.WaitDelay = waitDelay
 
 	runErr := cmd.Run()
-	if cmd.Process != nil {
+	if runCtx.Err() != nil {
 		_ = killProcessGroup(cmd)
 	}
 	switch {
