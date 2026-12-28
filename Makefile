@@ -63,6 +63,7 @@ vendor-bootstrap:
 	curl -fsSL -o $(BOOTSTRAP_TGZ) $(BOOTSTRAP_URL)
 	echo "$(BOOTSTRAP_SHA256)  $(BOOTSTRAP_TGZ)" | sha256sum -c -
 	tar -xzf $(BOOTSTRAP_TGZ) -C bin/bootstrap package/dist/css/bootstrap.min.css package/LICENSE
+	rm -f $(WIKI_VENDOR)/bootstrap-*.min.css
 	install -m 0644 bin/bootstrap/package/dist/css/bootstrap.min.css $(WIKI_VENDOR)/bootstrap-$(BOOTSTRAP_VERSION).min.css
 	install -m 0644 bin/bootstrap/package/LICENSE $(WIKI_VENDOR)/bootstrap-LICENSE
 

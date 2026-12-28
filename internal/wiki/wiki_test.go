@@ -201,9 +201,20 @@ func TestStaticAssetsAreVersionedAndCached(t *testing.T) {
 }
 
 func TestAssetURLRefusesUnknownAssets(t *testing.T) {
-	h := &Handler{assets: map[string]asset{}}
+	assets, err := loadAssets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{assets: assets}
 	if _, err := h.assetURL("vendor/bootstrap-LICENSE"); err == nil {
 		t.Fatal("named an asset outside the allowlist")
+	}
+	for _, name := range []string{"style.css", "vendor/bootstrap-5.3.9.min.css"} {
+		sum := sha256.Sum256(mustRead(t, "static/"+name))
+		got, err := h.assetURL(name)
+		if want := "/static/" + name + "?v=" + hex.EncodeToString(sum[:6]); err != nil || got != want {
+			t.Fatalf("%s: %q, %v; want %q", name, got, err, want)
+		}
 	}
 }
 
