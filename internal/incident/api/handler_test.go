@@ -46,6 +46,7 @@ type memStore struct {
 	err     error
 	// held is how many held issues each incident has for a will_fix, wont_fix or duplicate move to settle.
 	held int64
+	inv  memInvestigation
 }
 
 func (m *memStore) List(_ context.Context, f incident.Filter) ([]incident.View, error) {

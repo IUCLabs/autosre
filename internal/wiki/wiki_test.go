@@ -237,6 +237,46 @@ func TestIncidentPageRendersEverythingEscaped(t *testing.T) {
 	}
 }
 
+// Investigation results show escaped, evidence as text only, and their timeline events by kind rather than as a move.
+func TestIncidentPageShowsInvestigation(t *testing.T) {
+	f := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.DetailResponse{
+		Incident: view(ref),
+		Events: []incident.TimelineEvent{
+			{Kind: incident.EventFinding, From: "investigating", To: "investigating", Actor: "investigator", ActorClass: "llm", Reason: "cause finding", CreatedAt: t0},
+		},
+		Runs: []incident.Run{{RunID: "inv-1", Status: incident.RunFailed, Error: "budget " + evil, Actor: "investigator", ActorClass: "llm", CreatedAt: t0, UpdatedAt: t0}},
+		Findings: []incident.Finding{{RunID: "inv-1", Kind: "cause", Text: "disk " + evil, Evidence: []incident.Evidence{{Type: "link", Ref: "javascript:alert(2)"}},
+			Actor: "investigator", ActorClass: "llm", CreatedAt: t0}},
+		Recommendations: []incident.Recommendation{{RunID: "inv-1", State: "duplicate", DuplicateOf: otherRef, Rationale: "same <b>disk</b>", Confidence: "high",
+			Actor: "carl", ActorClass: "human", Via: "wiki", CreatedAt: t0}},
+	}))
+	w := f.get(t, "/incidents/"+ref, userTok)
+	if w.Code != http.StatusOK {
+		t.Fatalf("code %d: %s", w.Code, w.Body)
+	}
+	body := w.Body.String()
+	if strings.Contains(body, "<script>") || strings.Contains(body, "<b>disk</b>") || strings.Contains(body, `href="javascript:`) {
+		t.Fatalf("unescaped content:\n%s", body)
+	}
+	for _, s := range []string{
+		`<span class="badge triage-duplicate">duplicate</span> of <a href="/incidents/` + otherRef + `">`,
+		"high confidence",
+		"carl (human via wiki) · run inv-1",
+		"same &lt;b&gt;disk&lt;/b&gt;",
+		`<span class="badge">cause</span>`,
+		"<code>javascript:alert(2)</code>",
+		`inv-1 <span class="badge">failed</span>`,
+		`<span class="badge">finding</span>`,
+	} {
+		if !strings.Contains(body, s) {
+			t.Errorf("page lacks %q", s)
+		}
+	}
+	if strings.Contains(body, `<span class="badge triage-investigating">investigating</span> →`) {
+		t.Error("a finding event shows as a transition")
+	}
+}
+
 func TestIssueListForwardsFilters(t *testing.T) {
 	f := newFixture(t, time.Second, jsonReply(http.StatusOK, issueapi.ListResponse{Issues: []issue.Summary{
 		{Ref: "iss-00000000000000a1", State: "failed", LastErrorStage: "attempts", Target: "github:IUCLabs/autosre", Title: evil, IncidentRef: ref, CreatedAt: t0, UpdatedAt: t0},

@@ -1,0 +1,316 @@
+package incident
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/IUCLabs/autosre/internal/auth"
+)
+
+// lockIncidentSQL serialises investigation writes on one incident, so the caps hold and each event records the state it was made in.
+const lockIncidentSQL = `SELECT id, triage_state FROM incidents WHERE ref = $1 FOR NO KEY UPDATE`
+
+const runCols = `id, run_id, status, error, actor, actor_class, via, subject, created_at, updated_at`
+
+const runByIDSQL = `SELECT ` + runCols + ` FROM investigation_runs WHERE incident_id = $1 AND run_id = $2 FOR UPDATE`
+
+const countRunsSQL = `SELECT count(*) FROM investigation_runs WHERE incident_id = $1`
+
+const insertRunSQL = `INSERT INTO investigation_runs (incident_id, run_id, actor, actor_class, via, subject, status, error)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING created_at, updated_at`
+
+const updateRunSQL = `UPDATE investigation_runs SET status = $2, error = $3, updated_at = now() WHERE id = $1 RETURNING updated_at`
+
+const countFindingsSQL = `SELECT count(*) FROM incident_findings WHERE incident_id = $1`
+
+const insertFindingSQL = `INSERT INTO incident_findings (incident_id, run_pk, actor, actor_class, via, subject, kind, text, evidence)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+RETURNING created_at`
+
+const insertRecommendationSQL = `INSERT INTO incident_recommendations (incident_id, run_pk, actor, actor_class, via, subject, state, duplicate_of, rationale, confidence)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT (run_pk) DO NOTHING
+RETURNING created_at`
+
+// noteSQL records a non-transition event in the incident's current state.
+const noteSQL = `INSERT INTO incident_events (incident_id, from_state, to_state, actor, actor_class, reason, via, subject, kind)
+VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8)`
+
+const runsSQL = `SELECT ` + runCols + ` FROM investigation_runs WHERE incident_id = $1 ORDER BY id`
+
+const findingsSQL = `SELECT r.run_id, f.kind, f.text, f.evidence, f.actor, f.actor_class, f.via, f.created_at
+FROM incident_findings f LEFT JOIN investigation_runs r ON r.id = f.run_pk
+WHERE f.incident_id = $1
+ORDER BY f.id`
+
+const recommendationsSQL = `SELECT r.run_id, c.state, d.ref, c.rationale, c.confidence, c.actor, c.actor_class, c.via, c.created_at
+FROM incident_recommendations c
+JOIN investigation_runs r ON r.id = c.run_pk
+LEFT JOIN incidents d ON d.id = c.duplicate_of
+WHERE c.incident_id = $1
+ORDER BY c.id`
+
+type lockedIncident struct {
+	id    int64
+	state string
+}
+
+func lockIncident(ctx context.Context, tx pgx.Tx, ref string) (lockedIncident, error) {
+	var l lockedIncident
+	err := tx.QueryRow(ctx, lockIncidentSQL, ref).Scan(&l.id, &l.state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return l, ErrNotFound
+	}
+	return l, err
+}
+
+func scanRun(row pgx.Row) (int64, Run, error) {
+	var pk int64
+	var r Run
+	var runErr, via, subject *string
+	if err := row.Scan(&pk, &r.RunID, &r.Status, &runErr, &r.Actor, &r.ActorClass, &via, &subject, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		return 0, Run{}, err
+	}
+	r.Error, r.Via, r.Subject = deref(runErr), deref(via), deref(subject)
+	r.CreatedAt, r.UpdatedAt = r.CreatedAt.UTC(), r.UpdatedAt.UTC()
+	return pk, r, nil
+}
+
+// openRun finds the run a finding or recommendation is written under: it must exist, belong to the actor and still be open.
+func openRun(ctx context.Context, tx pgx.Tx, incidentID int64, runID string, a auth.Actor) (int64, error) {
+	pk, r, err := scanRun(tx.QueryRow(ctx, runByIDSQL, incidentID, runID))
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return 0, ErrRunNotFound
+	case err != nil:
+		return 0, err
+	case !OwnsRun(r, a):
+		return 0, ErrRunOwner
+	case RunFinished(r.Status):
+		return 0, ErrRunFinished
+	}
+	return pk, nil
+}
+
+func note(ctx context.Context, tx pgx.Tx, inc lockedIncident, a auth.Actor, kind, reason string) error {
+	_, err := tx.Exec(ctx, noteSQL, inc.id, inc.state, a.Name, string(a.Class), reason, nullString(a.Via), nullString(a.Subject), kind)
+	return err
+}
+
+// RecordRun starts a run or moves its status on, recording an event for each change; a repeated status changes nothing.
+func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, error) {
+	if !MayInvestigate(u.Actor) {
+		return Run{}, false, ErrActorClass
+	}
+	var out Run
+	changed := false
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		inc, err := lockIncident(ctx, tx, u.Ref)
+		if err != nil {
+			return err
+		}
+		runErr := nullString(u.Error)
+		if u.Status != RunFailed {
+			runErr = nil
+		}
+		pk, cur, err := scanRun(tx.QueryRow(ctx, runByIDSQL, inc.id, u.RunID))
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			if changed, err = CheckRunStatus("", u.Status); err != nil {
+				return err
+			}
+			var n int
+			if err := tx.QueryRow(ctx, countRunsSQL, inc.id).Scan(&n); err != nil {
+				return err
+			}
+			if n >= MaxRuns {
+				return ErrTooMany
+			}
+			out = Run{RunID: u.RunID, Status: u.Status, Actor: u.Actor.Name, ActorClass: string(u.Actor.Class), Via: u.Actor.Via, Subject: u.Actor.Subject}
+			if err := tx.QueryRow(ctx, insertRunSQL, inc.id, u.RunID, u.Actor.Name, string(u.Actor.Class), nullString(u.Actor.Via),
+				nullString(u.Actor.Subject), u.Status, runErr).Scan(&out.CreatedAt, &out.UpdatedAt); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		default:
+			if !OwnsRun(cur, u.Actor) {
+				return ErrRunOwner
+			}
+			out = cur
+			if changed, err = CheckRunStatus(cur.Status, u.Status); err != nil || !changed {
+				return err
+			}
+			if err := tx.QueryRow(ctx, updateRunSQL, pk, u.Status, runErr).Scan(&out.UpdatedAt); err != nil {
+				return err
+			}
+			out.Status = u.Status
+		}
+		out.Error = ""
+		if runErr != nil {
+			out.Error = u.Error
+		}
+		out.CreatedAt, out.UpdatedAt = out.CreatedAt.UTC(), out.UpdatedAt.UTC()
+		return note(ctx, tx, inc, u.Actor, EventRun, fmt.Sprintf("run %s %s", u.RunID, u.Status))
+	})
+	if err != nil {
+		return Run{}, false, err
+	}
+	return out, changed, nil
+}
+
+// AddFinding records a finding and its event; under a run it must be the run's actor and the run must be open.
+func (s *TriageStore) AddFinding(ctx context.Context, f NewFinding) (Finding, error) {
+	if !MayInvestigate(f.Actor) {
+		return Finding{}, ErrActorClass
+	}
+	out := Finding{RunID: f.RunID, Kind: f.Kind, Text: f.Text, Evidence: f.Evidence, Actor: f.Actor.Name, ActorClass: string(f.Actor.Class), Via: f.Actor.Via}
+	if out.Evidence == nil {
+		out.Evidence = []Evidence{}
+	}
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		inc, err := lockIncident(ctx, tx, f.Ref)
+		if err != nil {
+			return err
+		}
+		var runPK any
+		if f.RunID != "" {
+			if runPK, err = openRun(ctx, tx, inc.id, f.RunID, f.Actor); err != nil {
+				return err
+			}
+		}
+		var n int
+		if err := tx.QueryRow(ctx, countFindingsSQL, inc.id).Scan(&n); err != nil {
+			return err
+		}
+		if n >= MaxFindings {
+			return ErrTooMany
+		}
+		if err := tx.QueryRow(ctx, insertFindingSQL, inc.id, runPK, f.Actor.Name, string(f.Actor.Class), nullString(f.Actor.Via),
+			nullString(f.Actor.Subject), f.Kind, f.Text, out.Evidence).Scan(&out.CreatedAt); err != nil {
+			return err
+		}
+		out.CreatedAt = out.CreatedAt.UTC()
+		reason := f.Kind + " finding"
+		if f.RunID != "" {
+			reason += " in run " + f.RunID
+		}
+		return note(ctx, tx, inc, f.Actor, EventFinding, reason)
+	})
+	if err != nil {
+		return Finding{}, err
+	}
+	return out, nil
+}
+
+// AddRecommendation records a run's one recommendation and its event; it never changes the incident's triage state.
+func (s *TriageStore) AddRecommendation(ctx context.Context, r NewRecommendation) (Recommendation, error) {
+	if !MayInvestigate(r.Actor) {
+		return Recommendation{}, ErrActorClass
+	}
+	if (r.State == TriageDuplicate) != (r.DuplicateOf != "") {
+		return Recommendation{}, ErrTargetRequired
+	}
+	if r.DuplicateOf != "" && r.DuplicateOf == r.Ref {
+		return Recommendation{}, ErrTargetSelf
+	}
+	out := Recommendation{RunID: r.RunID, State: r.State, DuplicateOf: r.DuplicateOf, Rationale: r.Rationale, Confidence: r.Confidence,
+		Actor: r.Actor.Name, ActorClass: string(r.Actor.Class), Via: r.Actor.Via}
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		inc, err := lockIncident(ctx, tx, r.Ref)
+		if err != nil {
+			return err
+		}
+		runPK, err := openRun(ctx, tx, inc.id, r.RunID, r.Actor)
+		if err != nil {
+			return err
+		}
+		var target any
+		if r.DuplicateOf != "" {
+			var id int64
+			err := tx.QueryRow(ctx, idByRefSQL, r.DuplicateOf).Scan(&id)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrTargetNotFound
+			}
+			if err != nil {
+				return err
+			}
+			target = id
+		}
+		err = tx.QueryRow(ctx, insertRecommendationSQL, inc.id, runPK, r.Actor.Name, string(r.Actor.Class), nullString(r.Actor.Via),
+			nullString(r.Actor.Subject), r.State, target, r.Rationale, r.Confidence).Scan(&out.CreatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrRecommended
+		}
+		if err != nil {
+			return err
+		}
+		out.CreatedAt = out.CreatedAt.UTC()
+		return note(ctx, tx, inc, r.Actor, EventRecommendation, fmt.Sprintf("recommends %s (%s confidence) in run %s", r.State, r.Confidence, r.RunID))
+	})
+	if err != nil {
+		return Recommendation{}, err
+	}
+	return out, nil
+}
+
+// loadInvestigation fills d's runs, findings and recommendations, oldest first; MaxRuns and MaxFindings bound them.
+func loadInvestigation(ctx context.Context, tx pgx.Tx, d *Detail) error {
+	d.Runs, d.Findings, d.Recommendations = []Run{}, []Finding{}, []Recommendation{}
+	rows, err := tx.Query(ctx, runsSQL, d.ID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		_, r, err := scanRun(rows)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		d.Runs = append(d.Runs, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows, err = tx.Query(ctx, findingsSQL, d.ID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var f Finding
+		var runID, via *string
+		if err := rows.Scan(&runID, &f.Kind, &f.Text, &f.Evidence, &f.Actor, &f.ActorClass, &via, &f.CreatedAt); err != nil {
+			rows.Close()
+			return err
+		}
+		f.RunID, f.Via, f.CreatedAt = deref(runID), deref(via), f.CreatedAt.UTC()
+		if f.Evidence == nil {
+			f.Evidence = []Evidence{}
+		}
+		d.Findings = append(d.Findings, f)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows, err = tx.Query(ctx, recommendationsSQL, d.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c Recommendation
+		var dup, via *string
+		if err := rows.Scan(&c.RunID, &c.State, &dup, &c.Rationale, &c.Confidence, &c.Actor, &c.ActorClass, &via, &c.CreatedAt); err != nil {
+			return err
+		}
+		c.DuplicateOf, c.Via, c.CreatedAt = deref(dup), deref(via), c.CreatedAt.UTC()
+		d.Recommendations = append(d.Recommendations, c)
+	}
+	return rows.Err()
+}

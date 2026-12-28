@@ -31,7 +31,8 @@ func (m *memStore) Get(ctx context.Context, r string, also func(context.Context,
 		m.mu.Unlock()
 		return incident.Detail{}, incident.ErrNotFound
 	}
-	d := incident.Detail{View: *v, Events: []incident.TimelineEvent{{To: incident.TriageNew, Actor: "autosre", ActorClass: "system", CreatedAt: clock}}}
+	d := incident.Detail{View: *v, Events: []incident.TimelineEvent{{Kind: incident.EventTriage, To: incident.TriageNew, Actor: "autosre", ActorClass: "system", CreatedAt: clock}}}
+	d.Runs, d.Findings, d.Recommendations = m.inv.detail(r)
 	m.mu.Unlock()
 	if also != nil {
 		if err := also(ctx, nil); err != nil {
