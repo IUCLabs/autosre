@@ -11,7 +11,6 @@ import (
 var claudeFlags = map[string]bool{
 	"-p":                     false,
 	"--print":                false,
-	"--verbose":              false,
 	"--output-format":        true,
 	"--append-system-prompt": true,
 	"--fallback-model":       true,
@@ -29,7 +28,11 @@ func ValidateCommand(argv []string) error {
 		if strings.ContainsRune(a, 0) {
 			return fmt.Errorf("argument %d holds a NUL byte", i)
 		}
-		if filepath.Base(a) == "claude" {
+		isClaude := filepath.Base(a) == "claude"
+		if (i == 0 || isClaude) && strings.ContainsRune(a, filepath.Separator) && !filepath.IsAbs(a) {
+			return fmt.Errorf("argument %d: %q is a relative path; the command runs in an empty directory, so use a bare name or an absolute path", i, a)
+		}
+		if isClaude {
 			start = i
 			break
 		}
@@ -46,7 +49,7 @@ func ValidateCommand(argv []string) error {
 		}
 		takesValue, ok := claudeFlags[name]
 		if !ok {
-			return fmt.Errorf("argument %d: %q is not an allowed claude flag (allowed: -p, --print, --verbose, --output-format json, --append-system-prompt, --fallback-model)", i, a)
+			return fmt.Errorf("argument %d: %q is not an allowed claude flag (allowed: -p, --print, --output-format json, --append-system-prompt, --fallback-model)", i, a)
 		}
 		if hasValue && !takesValue {
 			return fmt.Errorf("argument %d: %s takes no value", i, name)

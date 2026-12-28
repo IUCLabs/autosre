@@ -774,12 +774,23 @@ func TestLLMSettings(t *testing.T) {
 		t.Fatalf("env: %+v", cfg)
 	}
 
-	cfg, err = Load(p, env(map[string]string{"AUTOSRE_LLM_MODEL": "  \t"}))
+	cfg, err = Load(p, env(map[string]string{"AUTOSRE_LLM_MODEL": "  \t", "AUTOSRE_LLM_MAX_BUDGET_USD": " \t "}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.LLMModel != "claude-sonnet-5-5" {
 		t.Fatalf("blank AUTOSRE_LLM_MODEL replaced the file's model: %q", cfg.LLMModel)
+	}
+	if cfg.LLMMaxBudgetUSD != 0.25 {
+		t.Fatalf("blank AUTOSRE_LLM_MAX_BUDGET_USD replaced the file's budget: %v", cfg.LLMMaxBudgetUSD)
+	}
+
+	cfg, err = Load(p, env(map[string]string{"AUTOSRE_LLM_MAX_BUDGET_USD": " 0.5\n"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLMMaxBudgetUSD != 0.5 {
+		t.Fatalf("padded AUTOSRE_LLM_MAX_BUDGET_USD: %v", cfg.LLMMaxBudgetUSD)
 	}
 }
 

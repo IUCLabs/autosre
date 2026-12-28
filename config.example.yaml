@@ -67,7 +67,7 @@ oidc_groups_claim: ak_groups
 wiki_api_timeout: 10s
 # Headless Claude Code for LLM calls; in a pod wrap it so ccproxy supplies the credentials. Allowlisted: any
 # wrapper prefix up to the first argument named claude, then only -p/--print and --output-format json (both
-# required), plus optional --verbose, --append-system-prompt <text> and --fallback-model <model>. The runner adds
+# required), plus optional --append-system-prompt <text> and --fallback-model <model>. The runner adds
 # --tools "", --strict-mcp-config, --setting-sources "", --permission-mode dontAsk, --no-session-persistence and
 # the llm_* flags itself:
 #llm_command: [ccproxy, key, exec, --, claude, -p, --output-format, json]

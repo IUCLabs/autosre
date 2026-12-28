@@ -261,7 +261,8 @@ func decodeEnvelope(b []byte) (envelope, bool) {
 	return env, true
 }
 
-// answerJSON prefers --json-schema's structured_output and otherwise extracts the one JSON object in the result text.
+// answerJSON prefers --json-schema's structured_output and otherwise takes the result text only when it is the answer
+// object alone.
 func answerJSON(env envelope) ([]byte, error) {
 	if so := bytes.TrimSpace(env.StructuredOutput); len(so) > 0 && !bytes.Equal(so, []byte("null")) {
 		return so, nil
@@ -269,33 +270,35 @@ func answerJSON(env envelope) ([]byte, error) {
 	return extractObject(env.Result)
 }
 
-// extractObject fails closed: any top-level brace that does not start a complete JSON value, or more than one
-// object, is an error rather than a guess at which object the model meant.
+// extractObject fails closed: the trimmed text must be exactly one JSON object, or exactly one ``` or ```json fence
+// whose body is exactly one JSON object, with nothing else around it. An object quoted inside prose is never taken,
+// since it may have been copied from untrusted evidence.
 func extractObject(text string) ([]byte, error) {
 	t := strings.TrimSpace(text)
-	if strings.HasPrefix(t, "{") && json.Valid([]byte(t)) {
-		return []byte(t), nil
+	if body, ok := fenceBody(t); ok {
+		t = strings.TrimSpace(body)
 	}
-	var found []byte
-	for i := 0; i < len(t); i++ {
-		if t[i] != '{' {
-			continue
-		}
-		dec := json.NewDecoder(strings.NewReader(t[i:]))
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return nil, fmt.Errorf("%w: malformed JSON object in the answer", ErrInvalidOutput)
-		}
-		if found != nil {
-			return nil, fmt.Errorf("%w: several JSON objects in the answer", ErrInvalidOutput)
-		}
-		found = raw
-		i += int(dec.InputOffset()) - 1
+	if !strings.HasPrefix(t, "{") || !json.Valid([]byte(t)) {
+		return nil, fmt.Errorf("%w: the answer is not exactly one JSON object", ErrInvalidOutput)
 	}
-	if found == nil {
-		return nil, fmt.Errorf("%w: no JSON object in the answer", ErrInvalidOutput)
+	return []byte(t), nil
+}
+
+// fenceBody returns the body of t when t is exactly one ``` or ```json fenced block.
+func fenceBody(t string) (string, bool) {
+	const fence = "```"
+	open, rest, ok := strings.Cut(t, "\n")
+	if !ok || !strings.HasPrefix(open, fence) {
+		return "", false
 	}
-	return found, nil
+	if lang := strings.TrimSpace(open[len(fence):]); lang != "" && lang != "json" {
+		return "", false
+	}
+	body, ok := strings.CutSuffix(rest, fence)
+	if !ok || strings.Contains(body, fence) || (body != "" && !strings.HasSuffix(body, "\n")) {
+		return "", false
+	}
+	return body, true
 }
 
 // capWriter keeps the first max bytes and records that more arrived instead of failing the child's write.

@@ -10,7 +10,7 @@ func TestValidateCommandAccepts(t *testing.T) {
 		"default":              DefaultCommand,
 		"print long":           {"claude", "--print", "--output-format", "json"},
 		"eq output":            {"claude", "-p", "--output-format=json"},
-		"order":                {"claude", "--output-format", "json", "--verbose", "-p"},
+		"order":                {"claude", "--output-format", "json", "--fallback-model", "haiku", "-p"},
 		"ccproxy wrapper":      {"ccproxy", "key", "exec", "--", "claude", "-p", "--output-format", "json"},
 		"absolute claude":      {"/usr/local/bin/claude", "-p", "--output-format", "json"},
 		"wrapped absolute":     {"env", "-i", "/opt/bin/claude", "-p", "--output-format", "json"},
@@ -52,7 +52,11 @@ func TestValidateCommandRejects(t *testing.T) {
 		"trailing fallback":      {with("--fallback-model"), "needs a value"},
 		"trailing output format": {[]string{"claude", "-p", "--output-format"}, "needs a value"},
 		"empty fallback":         {with("--fallback-model", ""), "needs a model"},
-		"value on bool":          {with("--verbose=true"), "takes no value"},
+		"value on bool":          {[]string{"claude", "--print=true", "--output-format", "json"}, "takes no value"},
+		"relative claude":        {[]string{"./claude", "-p", "--output-format", "json"}, "relative path"},
+		"relative dir claude":    {[]string{"bin/claude", "-p", "--output-format", "json"}, "relative path"},
+		"relative wrapper":       {[]string{"./ccproxy", "key", "exec", "--", "claude", "-p", "--output-format", "json"}, "relative path"},
+		"wrapped relative":       {[]string{"env", "bin/claude", "-p", "--output-format", "json"}, "relative path"},
 		"print eq":               {[]string{"claude", "-p=1", "--output-format", "json"}, "not an allowed"},
 		"combined short":         {[]string{"claude", "-pc", "--output-format", "json"}, "not an allowed"},
 		"double print":           {with("--print"), "more than once"},
@@ -70,7 +74,7 @@ func TestValidateCommandRejects(t *testing.T) {
 		"--model", "--max-turns", "--max-budget-usd", "--json-schema",
 		"--settings", "--mcp-config", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
 		"--add-dir", "--plugin-dir", "--plugin-url", "--allowed-tools", "--allowedTools", "--disallowed-tools",
-		"--disallowedTools", "--system-prompt", "--debug", "-d", "--append-system-prompt-file",
+		"--disallowedTools", "--system-prompt", "--debug", "-d", "--append-system-prompt-file", "--verbose",
 	} {
 		cases["flag "+f] = struct {
 			argv []string

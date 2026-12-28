@@ -346,7 +346,7 @@ func applyLLMEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	if v, ok := lookup(EnvPrefix + "LLM_MODEL"); ok && strings.TrimSpace(v) != "" {
 		cfg.LLMModel = strings.TrimSpace(v)
 	}
-	if v, ok := lookup(EnvPrefix + "LLM_MAX_BUDGET_USD"); ok && v != "" {
+	if v, ok := lookup(EnvPrefix + "LLM_MAX_BUDGET_USD"); ok && strings.TrimSpace(v) != "" {
 		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
 		if err != nil {
 			return fmt.Errorf("invalid %sLLM_MAX_BUDGET_USD: %w", EnvPrefix, err)
