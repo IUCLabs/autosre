@@ -53,7 +53,7 @@ clean:
 
 BOOTSTRAP_VERSION := 5.3.9
 BOOTSTRAP_SHA256  := 06bdf78289c3c12ea99d40df84eedf6278c724c73eebf38f11f3a65b44ec8c94
-NPM_REGISTRY_URL  := $(patsubst %/,%,$(or $(NPM_REGISTRY),$(npm_config_registry),https://registry.npmjs.org))
+NPM_REGISTRY_URL  := $(patsubst %/,%,$(or $(strip $(NPM_REGISTRY)),$(strip $(npm_config_registry)),$(strip $(NPM_CONFIG_REGISTRY)),https://registry.npmjs.org))
 BOOTSTRAP_URL     ?= $(NPM_REGISTRY_URL)/bootstrap/-/bootstrap-$(BOOTSTRAP_VERSION).tgz
 BOOTSTRAP_TGZ     := bin/bootstrap-$(BOOTSTRAP_VERSION).tgz
 WIKI_VENDOR       := internal/wiki/static/vendor
