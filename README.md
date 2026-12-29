@@ -93,6 +93,20 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `leader_election_lease` | `AUTOSRE_LEADER_ELECTION_LEASE` | `autosre`; the `coordination.k8s.io` Lease name (DNS subdomain) |
 | `leader_election_namespace` | `AUTOSRE_LEADER_ELECTION_NAMESPACE` | empty (the pod's service account namespace) |
 | - | `AUTOSRE_POD_NAME` | unset (the hostname, which Kubernetes sets to the pod name); the Lease holder identity, env only, set from the downward API `metadata.name` |
+| `agent_image` | `AUTOSRE_AGENT_IMAGE` | unset (off); enables [investigation Jobs](#investigation-jobs) on the leader, and then every `agent_*`/`ccproxy_*` key without a default is required |
+| `agent_interval` | `AUTOSRE_AGENT_INTERVAL` | `30s`; how often the leader reconciles runs and Jobs |
+| `agent_max_concurrent` | `AUTOSRE_AGENT_MAX_CONCURRENT` | `3` (1 to 50); open runs of `agent_actor` at once |
+| `agent_timeout` | `AUTOSRE_AGENT_TIMEOUT` | `15m` (`1m` to `6h`, longer than `llm_timeout`); the Job's `activeDeadlineSeconds` |
+| `agent_max_incident_age` | `AUTOSRE_AGENT_MAX_INCIDENT_AGE` | `24h`; older incidents are never picked, so enabling Jobs does not work through a backlog |
+| `agent_actor` | `AUTOSRE_AGENT_ACTOR` | `autosre-agent`; the llm [API actor](#api-actors) (or `api`) whose token the agent holds and who owns its runs |
+| `agent_service_account` | `AUTOSRE_AGENT_SERVICE_ACCOUNT` | `autosre-agent`; the Job pod's service account, which ccproxy logs in to Vault with |
+| `agent_api_url` | `AUTOSRE_AGENT_API_URL` | unset; the autosre API base URL the agent calls |
+| `agent_token_secret` | `AUTOSRE_AGENT_TOKEN_SECRET` | unset; Secret in the pod's namespace whose `token` key is `agent_actor`'s API token |
+| `agent_cpu_request`, `agent_memory_request`, `agent_cpu_limit`, `agent_memory_limit` | `AUTOSRE_AGENT_CPU_REQUEST`, ... | `250m`, `512Mi`, `1`, `1Gi`; the agent container's resources |
+| `ccproxy_image` | `AUTOSRE_CCPROXY_IMAGE` | unset; the init container image that runs `ccproxy key install /ccproxy` |
+| `ccproxy_url`, `ccproxy_role` | `AUTOSRE_CCPROXY_URL`, `AUTOSRE_CCPROXY_ROLE` | unset; the agent's `CCPROXY_URL` and `CCPROXY_ROLE` |
+| `ccproxy_vault_addr` | `AUTOSRE_CCPROXY_VAULT_ADDR` | unset; the agent's `VAULT_ADDR` (https) |
+| `ccproxy_vault_k8s_mount`, `ccproxy_vault_k8s_role`, `ccproxy_oidc_role` | `AUTOSRE_CCPROXY_VAULT_K8S_MOUNT`, `AUTOSRE_CCPROXY_VAULT_K8S_ROLE`, `AUTOSRE_CCPROXY_OIDC_ROLE` | `kubernetes`, `autosre-agent`, `ccproxy`; the agent's `VAULT_K8S_MOUNT`, `VAULT_K8S_ROLE` and `CCPROXY_OIDC_ROLE` |
 
 Durations need a unit (`30s`); bare numbers and sub-second values are rejected.
 
@@ -105,6 +119,21 @@ Durations need a unit (`30s`); bare numbers and sub-second values are rejected.
 - kills the command's process group at `llm_timeout`, and again once the command exits so nothing it backgrounded keeps running, and refuses more than 4 MiB of stdout;
 - reads the `--output-format json` result and fails on a non-`success` subtype, `is_error`, a `total_cost_usd` above `llm_max_budget_usd` or a `num_turns` above `llm_max_turns`;
 - takes the answer from `structured_output`, or else from `result` only when the whole trimmed text is exactly one JSON object, or exactly one ` ``` ` or ` ```json ` fence whose body is exactly one JSON object and nothing else (an object inside prose, several objects or fences, an array, or trailing text is an error, so an object quoted from the evidence never becomes the answer), and validates it against the caller's schema, rejecting duplicate keys. The validator supports `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `minItems` and `maxItems`; any other keyword fails the schema, and an object schema without `additionalProperties` rejects extra properties.
+
+### Investigation Jobs
+
+With `agent_image` set, the leader runs each investigation as a Kubernetes Job in its own namespace; runs stay in Postgres. Every `agent_interval` it:
+
+- creates the Job of a queued automatic run that has none (a create that failed or never happened), until the run is `max(4 × agent_interval, 2m)` old. A queued run whose Job name would pass 63 characters is failed at once;
+- fails, as `autosre`, each open automatic run whose Job is gone (or, for a queued run past that window, was never created), failed, completed without closing the run, or older than `agent_timeout` plus two minutes from the Job's creation, and deletes a still-running Job whose run is closed once it has run on for `max(2 × agent_interval, 1m)`; a finished Job is left to its TTL. Jobs are matched to runs by both labels, `autosre/incident` and `autosre/run-id`;
+- picks incidents in triage state `new` whose alert is firing, created within `agent_max_incident_age` and with no run other than automatic ones whose Job was never created, newest first, up to `agent_max_concurrent` minus the open runs. So an incident whose Job could never be created is retried, up to 3 runs in all; a run that started (its Job was created or found, or the agent moved it) and failed is not retried;
+- queues an automatic run as `autosre` on behalf of `agent_actor` (only the system may do this, only for an llm actor and only as `queued`; the run belongs to the llm, which moves it), then creates Job `autosre-<run id>` and records the run as started. A failed create leaves the run queued and starts nothing more until the next pass; queueing refuses an incident that got a run meanwhile.
+
+Only automatic runs get Jobs: a run `agent_actor` posts through the API with its own token is never adopted, and it counts as the incident's run. While the last Job create failed, no new incident is queued; queued runs are retried, and once none is left the leader dry-runs a create each pass until one succeeds. `autosre_agent_jobs_created_total` counts only Jobs the controller created, not ones it found already there.
+
+The Job has `backoffLimit: 0`, `activeDeadlineSeconds` from `agent_timeout`, `ttlSecondsAfterFinished: 3600`, labels `autosre/run-id` and `autosre/incident`, a non-root read-only pod with all capabilities dropped and `RuntimeDefault` seccomp, and emptyDirs at `/tmp` (`HOME`) and `/ccproxy`. Its init container copies ccproxy into `/ccproxy`; the agent runs `autosre agent investigate` with `AUTOSRE_RUN_ID`, `AUTOSRE_INCIDENT_REF`, `AUTOSRE_API_URL`, `AUTOSRE_TOKEN` (from the Secret), `AUTOSRE_LLM_COMMAND=["/ccproxy/ccproxy","key","exec","--","claude","-p","--output-format","json"]` and the `llm_*` settings.
+
+autosre's service account needs `batch/jobs` list, create (also used for the dry-run) and delete in its namespace.
 
 ### Upgrading from the alert issue writer
 

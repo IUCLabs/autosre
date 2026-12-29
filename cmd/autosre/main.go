@@ -13,12 +13,15 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/IUCLabs/golib/pg"
 	"github.com/prometheus/client_golang/prometheus"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 
+	"github.com/IUCLabs/autosre/internal/agentjob"
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/config"
 	"github.com/IUCLabs/autosre/internal/dbread"
@@ -222,6 +225,15 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	if writer != nil {
 		elector.Add("issue-writer", writer.Run)
 	}
+	agents, err := newAgentJobs(cfg, pool, srv.Registry(), log, rest.InClusterConfig, os.ReadFile)
+	if err != nil {
+		return err
+	}
+	if agents != nil {
+		elector.Add("agent-jobs", agents.Run)
+	} else {
+		log.Info("agent jobs disabled: agent_image is not set")
+	}
 	bgCtx, stopBg := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() { elector.Run(bgCtx) })
@@ -277,6 +289,42 @@ func newElector(cfg config.Config, reg prometheus.Registerer, log *slog.Logger, 
 	opts.Client = client
 	opts.Name = cfg.LeaderElectionLease
 	return leader.New(opts)
+}
+
+// newAgentJobs builds the investigation Job controller when agent_image is set; it needs in-cluster credentials and namespace.
+func newAgentJobs(cfg config.Config, db incident.Beginner, reg prometheus.Registerer, log *slog.Logger,
+	inCluster func() (*rest.Config, error), readFile func(string) ([]byte, error)) (*agentjob.Controller, error) {
+	if !cfg.AgentEnabled() {
+		return nil, nil
+	}
+	rc, err := inCluster()
+	if err != nil {
+		return nil, fmt.Errorf("agent jobs need in-cluster kubernetes config: %w", err)
+	}
+	rc.Timeout = 30 * time.Second
+	client, err := kubernetes.NewForConfig(rest.AddUserAgent(rc, "autosre-agent-jobs"))
+	if err != nil {
+		return nil, fmt.Errorf("agent jobs: %w", err)
+	}
+	ns, err := leader.Namespace("", readFile)
+	if err != nil {
+		return nil, fmt.Errorf("agent jobs: %w", err)
+	}
+	spec, err := cfg.AgentSpec(ns)
+	if err != nil {
+		return nil, err
+	}
+	return agentjob.New(agentjob.Options{
+		Store:          incident.NewTriageStore(db),
+		Client:         client,
+		Spec:           spec,
+		Actor:          auth.Actor{Name: cfg.AgentActor, Class: auth.ClassLLM},
+		MaxConcurrent:  cfg.AgentMaxConcurrent,
+		MaxIncidentAge: cfg.AgentMaxIncidentAge,
+		Interval:       cfg.AgentInterval,
+		Metrics:        agentjob.NewMetrics(reg),
+		Log:            log,
+	})
 }
 
 // newIncidentAPI mounts the incident list, detail and triage endpoints when any api token is set; targets is nil with no provider.
