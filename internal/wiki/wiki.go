@@ -36,6 +36,7 @@ var staticFS embed.FS
 // staticAssets are the only files served under /static/, by name and content type.
 var staticAssets = map[string]string{
 	"style.css":                            "text/css; charset=utf-8",
+	"theme.js":                             "text/javascript; charset=utf-8",
 	"vendor/bootstrap-5.3.9.min.css":       "text/css; charset=utf-8",
 	"vendor/bootstrap-5.3.9.bundle.min.js": "text/javascript; charset=utf-8",
 	"wiki.js":                              "text/javascript; charset=utf-8",

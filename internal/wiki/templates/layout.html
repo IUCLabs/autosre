@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="same-origin">
+<script src="{{asset "theme.js"}}"></script>
 {{block "head" .}}{{end}}
 <title>{{.Title}} · autosre</title>
 <link rel="stylesheet" href="{{asset "vendor/bootstrap-5.3.9.min.css"}}">
@@ -41,6 +42,14 @@
 <button class="btn btn-outline-secondary" type="submit">Search</button>
 </div>
 </form>
+<div class="theme-toggle" hidden>
+<p class="form-label small text-body-secondary" id="theme-label">Theme</p>
+<div class="btn-group btn-group-sm w-100" role="group" aria-labelledby="theme-label">
+<button class="btn btn-outline-secondary" type="button" data-theme-value="light" aria-pressed="false">Light</button>
+<button class="btn btn-outline-secondary" type="button" data-theme-value="dark" aria-pressed="false">Dark</button>
+<button class="btn btn-outline-secondary" type="button" data-theme-value="auto" aria-pressed="false">Auto</button>
+</div>
+</div>
 <hr class="my-0">
 <a class="link-secondary small" href="{{signOut}}">Sign out</a>
 </div>

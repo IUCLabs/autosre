@@ -204,7 +204,7 @@ func TestIncidentPageOffersPersonMoves(t *testing.T) {
 			t.Errorf("page offers %q", s)
 		}
 	}
-	checkOwnScripts(t, body)
+	checkOnlyOwnScripts(t, body)
 	if !regexp.MustCompile(`name="key" value="wiki-[0-9a-f]{32}"`).MatchString(body) {
 		t.Error("draft has no idempotency key")
 	}

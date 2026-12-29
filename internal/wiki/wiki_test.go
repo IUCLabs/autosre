@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -159,28 +160,43 @@ func TestCSPAllowsOnlySelfScripts(t *testing.T) {
 	}
 }
 
-// scriptTag is the deferred script tag for an embedded script at its current version.
-func scriptTag(t *testing.T, name string) string {
+func assetScript(t *testing.T, name, attrs string) string {
 	t.Helper()
 	sum := sha256.Sum256(mustRead(t, "static/"+name))
-	return `<script src="/static/` + name + `?v=` + hex.EncodeToString(sum[:6]) + `" defer></script>`
+	return `<script src="/static/` + name + `?v=` + hex.EncodeToString(sum[:6]) + `"` + attrs + `></script>`
 }
 
-// checkOwnScripts asserts a page carries only the vendored Bootstrap bundle and wiki.js after it, each once.
-func checkOwnScripts(t *testing.T, body string) {
+var inlineHandler = regexp.MustCompile(`(?i)\son[a-z]+="`)
+
+// checkOnlyOwnScripts asserts a page carries exactly three scripts, all the wiki's own files at their current
+// version: theme.js loaded synchronously in <head> before any stylesheet, so the colour mode is set before
+// the first paint, then the deferred Bootstrap bundle and the deferred wiki.js, in that order.
+func checkOnlyOwnScripts(t *testing.T, body string) {
 	t.Helper()
-	rest := body
-	for _, name := range []string{"vendor/bootstrap-5.3.9.bundle.min.js", "wiki.js"} {
-		tag := scriptTag(t, name)
-		before, after, ok := strings.Cut(rest, tag)
-		if !ok || strings.Contains(after, tag) || strings.Contains(before, "<script") {
-			t.Errorf("page lacks %s once, in order, with no other script before it", tag)
-			return
+	theme := assetScript(t, "theme.js", "")
+	bundle := assetScript(t, "vendor/bootstrap-5.3.9.bundle.min.js", " defer")
+	wiki := assetScript(t, "wiki.js", " defer")
+	for _, tag := range []string{theme, bundle, wiki} {
+		if strings.Count(body, tag) != 1 {
+			t.Fatalf("page lacks %s once", tag)
 		}
-		rest = after
+	}
+	if strings.Index(body, bundle) > strings.Index(body, wiki) {
+		t.Error("wiki.js must load after the Bootstrap bundle")
+	}
+	rest := body
+	for _, tag := range []string{theme, bundle, wiki} {
+		rest = strings.Replace(rest, tag, "", 1)
 	}
 	if strings.Contains(rest, "<script") {
-		t.Error("page carries a script other than the bundle and wiki.js")
+		t.Errorf("page carries a script other than theme.js, the bundle and wiki.js")
+	}
+	head, _, _ := strings.Cut(body, "</head>")
+	if i := strings.Index(head, theme); i < 0 || i > strings.Index(head, "<link rel=\"stylesheet\"") {
+		t.Errorf("theme.js must load in <head> before the stylesheets")
+	}
+	if m := inlineHandler.FindString(body); m != "" {
+		t.Errorf("page carries inline handler %q", m)
 	}
 }
 
@@ -234,6 +250,7 @@ func TestStaticAssetsAreVersionedAndCached(t *testing.T) {
 	checkSecurityHeaders(t, page)
 	for name, ctype := range map[string]string{
 		"style.css":                            "text/css; charset=utf-8",
+		"theme.js":                             "text/javascript; charset=utf-8",
 		"vendor/bootstrap-5.3.9.min.css":       "text/css; charset=utf-8",
 		"vendor/bootstrap-5.3.9.bundle.min.js": "text/javascript; charset=utf-8",
 		"wiki.js":                              "text/javascript; charset=utf-8",
@@ -264,7 +281,7 @@ func TestStaticAssetsAreVersionedAndCached(t *testing.T) {
 	if strings.Index(body, "bootstrap-5.3.9.min.css") > strings.Index(body, "style.css") {
 		t.Fatal("style.css must load after bootstrap to override it")
 	}
-	checkOwnScripts(t, body)
+	checkOnlyOwnScripts(t, body)
 }
 
 func TestAssetURLRefusesUnknownAssets(t *testing.T) {
@@ -276,7 +293,7 @@ func TestAssetURLRefusesUnknownAssets(t *testing.T) {
 	if _, err := h.assetURL("vendor/bootstrap-LICENSE"); err == nil {
 		t.Fatal("named an asset outside the allowlist")
 	}
-	for _, name := range []string{"style.css", "vendor/bootstrap-5.3.9.min.css", "vendor/bootstrap-5.3.9.bundle.min.js", "wiki.js"} {
+	for _, name := range []string{"style.css", "theme.js", "vendor/bootstrap-5.3.9.min.css", "vendor/bootstrap-5.3.9.bundle.min.js", "wiki.js"} {
 		sum := sha256.Sum256(mustRead(t, "static/"+name))
 		got, err := h.assetURL(name)
 		if want := "/static/" + name + "?v=" + hex.EncodeToString(sum[:6]); err != nil || got != want {
@@ -617,7 +634,7 @@ func TestStaticRootAndUnknownPaths(t *testing.T) {
 	if strings.Contains(w.Body.String(), "method=\"post\"") {
 		t.Fatal("page carries a mutating form")
 	}
-	checkOwnScripts(t, w.Body.String())
+	checkOnlyOwnScripts(t, w.Body.String())
 }
 
 func TestNewClientRejectsBadSettings(t *testing.T) {
@@ -648,7 +665,8 @@ func TestErrorMessageShapes(t *testing.T) {
 }
 
 // Every page shares the sidebar layout: one main nav marking the current section, an offcanvas for narrow
-// screens whose toggler still works as a link without JavaScript, a skip link and responsive tables.
+// screens whose toggler still works as a link without JavaScript, a skip link, responsive tables and a
+// light/dark/auto theme toggle that stays hidden until theme.js can make it work.
 func TestLayoutSidebarAndMobileNav(t *testing.T) {
 	incidents := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.ListResponse{Incidents: []incident.View{view(ref)}}))
 	detail := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.DetailResponse{Incident: view(ref)}))
@@ -675,6 +693,11 @@ func TestLayoutSidebarAndMobileNav(t *testing.T) {
 				`<a class="btn-close" href="#" data-bs-dismiss="offcanvas" data-bs-target="#sidebar" aria-label="Close navigation"></a>`,
 				`<form class="sidebar-search" method="get" action="/incidents" role="search" aria-label="Search incidents">`,
 				`href="/oauth2/sign_out?rd=/">Sign out</a>`,
+				`<div class="theme-toggle" hidden>`,
+				`<div class="btn-group btn-group-sm w-100" role="group" aria-labelledby="theme-label">`,
+				`<button class="btn btn-outline-secondary" type="button" data-theme-value="light" aria-pressed="false">Light</button>`,
+				`<button class="btn btn-outline-secondary" type="button" data-theme-value="dark" aria-pressed="false">Dark</button>`,
+				`<button class="btn btn-outline-secondary" type="button" data-theme-value="auto" aria-pressed="false">Auto</button>`,
 			} {
 				if n := strings.Count(body, s); n != 1 {
 					t.Errorf("page has %d of %q", n, s)
@@ -706,8 +729,72 @@ func TestLayoutSidebarAndMobileNav(t *testing.T) {
 			if tc.name == "incidents" && !strings.Contains(body, `role="search" aria-label="Filter incidents">`) {
 				t.Error("incident filters lack their landmark label")
 			}
-			checkOwnScripts(t, body)
+			checkOnlyOwnScripts(t, body)
 		})
+	}
+}
+
+// theme.js follows the OS colour scheme unless a stored choice overrides it, and builds nothing from strings.
+func TestThemeScriptFollowsOSAndStoredChoice(t *testing.T) {
+	js := string(mustRead(t, "static/theme.js"))
+	for _, s := range []string{
+		"setAttribute('data-bs-theme'",
+		"matchMedia('(prefers-color-scheme: dark)')",
+		"dark.addEventListener('change'",
+		"localStorage.getItem(key)",
+		"addEventListener('click'",
+		"setAttribute('aria-pressed'",
+		"addEventListener('pageshow'",
+		"event.persisted",
+	} {
+		if !strings.Contains(js, s) {
+			t.Errorf("theme.js lacks %q", s)
+		}
+	}
+	for _, s := range []string{"innerHTML", "eval(", "document.write", "new Function", "setTimeout("} {
+		if strings.Contains(js, s) {
+			t.Errorf("theme.js uses %q", s)
+		}
+	}
+}
+
+// Bootstrap 5.3's .btn-outline-secondary and .link-secondary use #6c757d: 2.84:1 on the dark sidebar and 4.45:1 on
+// the light one, so style.css darkens them to gray-700 (7.76:1) and swaps them to theme-aware colours under
+// data-bs-theme=dark. Bootstrap's translucent focus rings fall under 3:1 in both themes, so every focusable control
+// gets an opaque primary-text-emphasis outline instead (12.81:1 light, 5.51:1 dark on the sidebar), also on pressed buttons where
+// Bootstrap's more specific .active/:active focus rules would otherwise bring the ring back. Inactive sidebar links use
+// link-hover-color in light mode (6.11:1; link-color is 4.27:1), and light-mode move notes fade to .85 so the warning
+// tone stays at 4.60:1 when hovered (.8 gives 4.12:1). Triage move buttons put tone text
+// on the tone border colour when hovered, focused or pressed (3.19:1 for warning), so dark mode keeps the tone
+// background there and marks the state with the border and a focus outline instead.
+func TestDarkModeSecondaryControlsUseThemeColours(t *testing.T) {
+	css := string(mustRead(t, "static/style.css"))
+	for _, s := range []string{
+		"[data-bs-theme=dark] .btn-outline-secondary { --bs-btn-color: var(--bs-secondary-color); --bs-btn-border-color: var(--bs-border-color);",
+		"[data-bs-theme=dark] .link-secondary { color: var(--bs-secondary-color) !important;",
+		"[data-bs-theme=dark] .moves .btn { --bs-btn-hover-color: var(--bs-emphasis-color); --bs-btn-hover-bg: var(--tone-bg, var(--bs-tertiary-bg));",
+		"--bs-btn-active-color: var(--bs-emphasis-color); --bs-btn-active-bg: var(--tone-bg, var(--bs-tertiary-bg));",
+		"[data-bs-theme=dark] .moves .btn:focus-visible { outline: 2px solid var(--tone-fg, var(--bs-emphasis-color));",
+		".btn-outline-secondary { --bs-btn-color: var(--bs-gray-700); }",
+		".link-secondary { color: var(--bs-gray-700) !important;",
+		"a:focus-visible, .btn:focus-visible, .btn-close:focus-visible, .nav-link:focus-visible, .navbar-toggler:focus-visible, .form-control:focus-visible, .form-select:focus-visible, .form-check-input:focus-visible, .btn.active:focus-visible, .btn:first-child:active:focus-visible, :not(.btn-check)+.btn:active:focus-visible { outline: 2px solid var(--bs-primary-text-emphasis); outline-offset: 2px; box-shadow: none; }",
+		".sidebar .nav-link:not(.active) { --bs-nav-link-color: var(--bs-link-hover-color); }",
+		"[data-bs-theme=dark] .sidebar .nav-link:not(.active) { --bs-nav-link-color: var(--bs-link-color); }",
+		".moves .note { font-size: .7rem; opacity: .85; }",
+		"[data-bs-theme=dark] .moves .note { opacity: .8; }",
+		".table thead th {",
+	} {
+		if !strings.Contains(css, s) {
+			t.Errorf("style.css lacks dark-mode override %q", s)
+		}
+	}
+	for _, line := range strings.Split(css, "\n") {
+		if strings.Contains(line, "--bs-secondary-color") && (strings.Contains(line, ".btn-outline-secondary") || strings.Contains(line, ".link-secondary")) && !strings.HasPrefix(line, "[data-bs-theme=dark] ") {
+			t.Errorf("secondary-colour override not scoped to dark mode: %s", line)
+		}
+		if strings.HasPrefix(line, "[data-bs-theme=dark] .moves") && strings.Contains(line, "bg: var(--tone-border") {
+			t.Errorf("dark-mode move button state uses the tone border as background: %s", line)
+		}
 	}
 }
 
