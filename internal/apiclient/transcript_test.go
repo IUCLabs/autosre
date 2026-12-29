@@ -101,25 +101,22 @@ func TestFitTranscriptTruncatesAtCaps(t *testing.T) {
 	if !got.Truncated {
 		t.Fatal("not marked truncated")
 	}
+	scrubbed := serverStores(t, got)
 	for name, f := range map[string]struct {
-		v   string
-		max int
-		cut bool
+		sent, stored string
+		max          int
+		cut          bool
 	}{
-		"prompt":     {got.Prompt, incidentapi.MaxTranscriptPrompt, true},
-		"output":     {got.Output, incidentapi.MaxTranscriptOutput, true},
-		"structured": {got.Structured, incidentapi.MaxTranscriptStructured, false},
-		"error":      {got.Error, incidentapi.MaxTranscriptError, true},
+		"prompt":     {got.Prompt, scrubbed.Prompt, incidentapi.MaxTranscriptPrompt, true},
+		"output":     {got.Output, scrubbed.Output, incidentapi.MaxTranscriptOutput, true},
+		"structured": {got.Structured, scrubbed.Structured, incidentapi.MaxTranscriptStructured, false},
+		"error":      {got.Error, scrubbed.Error, incidentapi.MaxTranscriptError, true},
 	} {
-		scrubbed, _ := redact.Text(f.v)
-		if len(f.v) > f.max || len(scrubbed) > f.max {
-			t.Errorf("%s is %d bytes, %d scrubbed, over %d", name, len(f.v), len(scrubbed), f.max)
-		}
-		if strings.HasSuffix(f.v, TruncatedMarker) != f.cut {
+		if strings.HasSuffix(f.sent, TruncatedMarker) != f.cut {
 			t.Errorf("%s cut = %v, want %v", name, !f.cut, f.cut)
 		}
-		if f.cut && len(scrubbed) < f.max*3/4 {
-			t.Errorf("%s cut too far: %d bytes scrubbed", name, len(scrubbed))
+		if f.cut && len(f.stored) < f.max*3/4 {
+			t.Errorf("%s cut too far: %d bytes scrubbed", name, len(f.stored))
 		}
 	}
 	if got.Subtype != "abc" || len(got.Model) != incidentapi.MaxTranscriptLabel || got.CostUSD != 0 || got.Turns != 0 || got.DurationMS != 0 {
@@ -133,8 +130,88 @@ func TestFitTranscriptCountsBytesAsSent(t *testing.T) {
 	if s, _ := redact.Text(text); len(s) > incidentapi.MaxTranscriptError {
 		t.Fatalf("fixture scrubs to %d bytes, want it under the cap", len(s))
 	}
-	got := FitTranscript(incidentapi.TranscriptRequest{TranscriptContent: incident.TranscriptContent{Prompt: "p", Error: text}})
-	if len(got.Error) > incidentapi.MaxTranscriptError || !got.Truncated {
-		t.Fatalf("error is %d bytes, truncated %v", len(got.Error), got.Truncated)
+	got := FitTranscript(incidentapi.TranscriptRequest{Seq: 1, TranscriptContent: incident.TranscriptContent{Prompt: "p", Error: text}})
+	if !got.Truncated {
+		t.Fatal("not marked truncated")
+	}
+	serverStores(t, got.TranscriptContent)
+}
+
+// serverStores sends c through JSON as the client does and holds it to the server's as-received caps, Scrub and CheckScrubbed.
+func serverStores(t *testing.T, c incident.TranscriptContent) incident.TranscriptContent {
+	t.Helper()
+	b, err := json.Marshal(incidentapi.TranscriptRequest{Seq: 1, TranscriptContent: c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req incidentapi.TranscriptRequest
+	if err := json.Unmarshal(b, &req); err != nil {
+		t.Fatal(err)
+	}
+	r := req.TranscriptContent
+	if strings.TrimSpace(r.Prompt) == "" {
+		t.Fatal("server would refuse an empty prompt")
+	}
+	for name, f := range map[string]struct {
+		v   string
+		max int
+	}{
+		"prompt": {r.Prompt, incidentapi.MaxTranscriptPrompt}, "output": {r.Output, incidentapi.MaxTranscriptOutput},
+		"structured": {r.Structured, incidentapi.MaxTranscriptStructured}, "error": {r.Error, incidentapi.MaxTranscriptError},
+	} {
+		if len(f.v) > f.max {
+			t.Fatalf("%s is %d bytes as received, over %d", name, len(f.v), f.max)
+		}
+	}
+	scrubbed, _, _ := incident.Scrub(r)
+	if err := incident.CheckScrubbed(scrubbed); err != nil {
+		t.Fatalf("server would refuse the scrubbed transcript: %v", err)
+	}
+	return scrubbed
+}
+
+func TestFitTranscriptRedactsBeforeCutting(t *testing.T) {
+	limit := incidentapi.MaxTranscriptError
+	budget := limit - len(TruncatedMarker)
+	for name, tok := range map[string]string{
+		"github":    "ghp_" + strings.Repeat("Q7Z9", 9),
+		"anthropic": "sk-ant-" + strings.Repeat("Q7Z9", 10),
+		"aws":       "AKIA" + strings.Repeat("Q7Z9", 4),
+		"vault":     "hvs." + strings.Repeat("Q7Z9", 6),
+		"jwt":       "eyJQ7Z9Q7Z9.Q7Z9Q7Z9Q7Z9.Q7Z9Q7Z9",
+		"bearer":    "Bearer " + strings.Repeat("Q7Z9q7z9", 3),
+	} {
+		for _, at := range []int{len(tok) / 4, len(tok) / 2, len(tok) - 1} {
+			text := strings.Repeat("x", budget-at) + " " + tok + " " + strings.Repeat("y", 100)
+			got := FitTranscript(incidentapi.TranscriptRequest{TranscriptContent: incident.TranscriptContent{Prompt: "p", Error: text}}).TranscriptContent
+			if !strings.HasSuffix(got.Error, TruncatedMarker) {
+				t.Fatalf("%s at %d: not cut", name, at)
+			}
+			if stored := serverStores(t, got).Error; strings.Contains(stored, "Q7Z") || strings.Contains(stored, "q7z") {
+				t.Errorf("%s cut %d bytes in: a fragment survives the server scrub: %q", name, at, stored[len(stored)-len(TruncatedMarker)-40:])
+			}
+		}
+	}
+}
+
+func TestFitTranscriptFitsGrowingText(t *testing.T) {
+	limit := incidentapi.MaxTranscriptError
+	for name, text := range map[string]string{
+		"aws keys":       strings.Repeat("AKIAQ7Z9Q7Z9Q7Z9Q7Z9 ", limit/21+1),
+		"anthropic keys": strings.Repeat("sk-ant-AAAAAAAA ", limit/16),
+		"invalid utf-8":  strings.Repeat("\xff", limit),
+		"mixed":          strings.Repeat("é\xff\u202e AKIAQ7Z9Q7Z9Q7Z9Q7Z9 ", limit/40+1),
+	} {
+		got := FitTranscript(incidentapi.TranscriptRequest{TranscriptContent: incident.TranscriptContent{Prompt: text, Error: text}}).TranscriptContent
+		if !got.Truncated {
+			t.Errorf("%s: not marked truncated", name)
+		}
+		serverStores(t, got)
+	}
+}
+
+func TestFitTextKeepsMarkerWhenNothingFits(t *testing.T) {
+	if got, cut := fitText(strings.Repeat("a", 100), len(TruncatedMarker)); !cut || got != TruncatedMarker {
+		t.Fatalf("fitText = %q, %v", got, cut)
 	}
 }

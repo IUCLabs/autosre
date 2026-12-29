@@ -28,6 +28,9 @@ const MaxFindings = 20
 // failTimeout bounds the best-effort call that marks the run failed, which runs even once ctx is cancelled.
 const failTimeout = 15 * time.Second
 
+// transcriptTimeout bounds the best-effort transcript upload, short enough that it and the fail mark fit in the pod's termination grace.
+const transcriptTimeout = 5 * time.Second
+
 // ErrRunFinished means the run was already failed before this attempt, so there is nothing to do and nothing to mark.
 var ErrRunFinished = errors.New("run has already finished")
 
@@ -250,7 +253,7 @@ func transcript(prompt string, raw json.RawMessage, s llm.Session, err error) in
 // saveTranscript stores the session under the run's first free seq, best effort: a failure is logged and never changes the run.
 // It runs even once ctx is cancelled, so a timed-out session is still kept.
 func saveTranscript(ctx context.Context, o Options, log *slog.Logger, req incidentapi.TranscriptRequest) {
-	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failTimeout)
+	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), transcriptTimeout)
 	defer cancel()
 	for seq := 1; seq <= incident.MaxTranscripts; seq++ {
 		req.Seq = seq

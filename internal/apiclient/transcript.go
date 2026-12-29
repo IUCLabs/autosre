@@ -61,19 +61,19 @@ func scrubbedLen(s string) int {
 }
 
 // fitText cuts s at a character boundary so that, with TruncatedMarker, it is at most limit bytes both as sent and once scrubbed.
+// Credentials are redacted before the cut, so none is cut into a fragment the server's scrub would no longer recognise.
 func fitText(s string, limit int) (string, bool) {
 	if len(s) <= limit && scrubbedLen(s) <= limit {
 		return s, false
 	}
-	budget := limit - len(TruncatedMarker)
-	for budget > 0 {
+	s, _ = redact.Secrets(s)
+	for budget := limit - len(TruncatedMarker); budget > 0; budget -= limit/16 + 1 {
 		cut := prefix(s, budget)
 		if scrubbedLen(cut+TruncatedMarker) <= limit {
 			return cut + TruncatedMarker, true
 		}
-		budget -= limit/16 + 1
 	}
-	return "", true
+	return TruncatedMarker, true
 }
 
 // prefix is the longest start of s whose hidden characters, escaped as the server escapes them, take at most budget bytes.

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/IUCLabs/autosre/internal/apiclient"
 	"github.com/IUCLabs/autosre/internal/incident"
@@ -38,12 +39,17 @@ type fakeAPI struct {
 	failCtxDone bool
 	tsErrs      []error
 	transcripts []incidentapi.TranscriptRequest
+	stored      []incidentapi.TranscriptRequest
 	tsCtxDone   bool
+	tsTimeout   time.Duration
 }
 
 func (f *fakeAPI) AddTranscript(ctx context.Context, ref, runID string, req incidentapi.TranscriptRequest) (incidentapi.TranscriptResponse, bool, error) {
 	f.transcripts = append(f.transcripts, req)
 	f.tsCtxDone = f.tsCtxDone || ctx.Err() != nil
+	if d, ok := ctx.Deadline(); ok {
+		f.tsTimeout = time.Until(d)
+	}
 	if ref != testRef || runID != testRunID {
 		return incidentapi.TranscriptResponse{}, false, &apiclient.APIError{Status: http.StatusNotFound}
 	}
@@ -52,6 +58,10 @@ func (f *fakeAPI) AddTranscript(ctx context.Context, ref, runID string, req inci
 		f.tsErrs = f.tsErrs[1:]
 		return incidentapi.TranscriptResponse{}, false, err
 	}
+	if strings.Contains(f.statuses(), incident.RunSucceeded) || strings.Contains(f.statuses(), incident.RunFailed) {
+		return incidentapi.TranscriptResponse{}, false, &apiclient.APIError{Status: http.StatusConflict, Field: "run_id"}
+	}
+	f.stored = append(f.stored, req)
 	return incidentapi.TranscriptResponse{Transcript: incidentapi.TranscriptReceipt{RunID: runID, Seq: req.Seq}}, true, nil
 }
 
@@ -594,10 +604,10 @@ func TestInvestigateSavesTranscriptOnSuccess(t *testing.T) {
 	if err := Investigate(context.Background(), opts(api, r)); err != nil {
 		t.Fatal(err)
 	}
-	if len(api.transcripts) != 1 {
-		t.Fatalf("transcripts = %d", len(api.transcripts))
+	if len(api.stored) != 1 {
+		t.Fatalf("stored transcripts = %d", len(api.stored))
 	}
-	got := api.transcripts[0]
+	got := api.stored[0]
 	want := incidentapi.TranscriptRequest{Seq: 1, TranscriptContent: incident.TranscriptContent{Prompt: r.prompt, Output: "done", Structured: goodAnswer,
 		Subtype: "success", StopReason: "end_turn", Model: "model-a,model-b", CostUSD: 0.5, Turns: 3, DurationMS: 900, DurationAPIMS: 800, InputTokens: 10,
 		OutputTokens: 5, CacheReadTokens: 2, CacheCreationTokens: 1, SessionID: "s-1"}}
@@ -618,10 +628,10 @@ func TestInvestigateSavesTranscriptOnFailure(t *testing.T) {
 			if err := Investigate(context.Background(), opts(api, r)); err == nil {
 				t.Fatal("investigation succeeded")
 			}
-			if len(api.transcripts) != 1 || api.statuses() != "running,failed" {
-				t.Fatalf("transcripts = %d statuses = %s", len(api.transcripts), api.statuses())
+			if len(api.stored) != 1 || api.statuses() != "running,failed" {
+				t.Fatalf("stored transcripts = %d statuses = %s", len(api.stored), api.statuses())
 			}
-			ts := api.transcripts[0]
+			ts := api.stored[0]
 			if ts.Prompt != r.prompt || !ts.IsError || ts.Error == "" {
 				t.Fatalf("transcript = %+v", ts)
 			}
@@ -643,8 +653,11 @@ func TestInvestigateSavesTranscriptAfterCancel(t *testing.T) {
 	if err := Investigate(ctx, opts(api, r)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v", err)
 	}
-	if len(api.transcripts) != 1 || api.tsCtxDone {
-		t.Fatalf("transcripts = %d, upload had a done context: %v", len(api.transcripts), api.tsCtxDone)
+	if len(api.stored) != 1 || api.tsCtxDone {
+		t.Fatalf("stored transcripts = %d, upload had a done context: %v", len(api.stored), api.tsCtxDone)
+	}
+	if api.tsTimeout <= 0 || api.tsTimeout > transcriptTimeout || transcriptTimeout >= failTimeout {
+		t.Fatalf("upload deadline %v, want at most %v and under the fail mark's %v", api.tsTimeout, transcriptTimeout, failTimeout)
 	}
 }
 
