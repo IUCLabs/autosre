@@ -11,19 +11,23 @@ import (
 
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/incident"
+	"github.com/IUCLabs/autosre/internal/redact"
 )
 
 // TranscriptPath is where an investigator stores a run's LLM session text and a person reads it back.
 const TranscriptPath = "/api/v1/incidents/{ref}/runs/{run_id}/transcript"
 
-// Limits on a transcript write, in bytes for the session text and characters for the one-line fields.
+// Limits on a transcript write, in bytes for the session text and characters for the one-line fields; the store holds the
+// scrubbed text to the same caps.
 const (
-	MaxTranscriptBody       = 1 << 20
-	MaxTranscriptPrompt     = 512 << 10
-	MaxTranscriptOutput     = 256 << 10
-	MaxTranscriptStructured = 256 << 10
-	MaxTranscriptError      = 16 << 10
-	MaxTranscriptLabel      = 200
+	MaxTranscriptPrompt     = incident.MaxTranscriptPrompt
+	MaxTranscriptOutput     = incident.MaxTranscriptOutput
+	MaxTranscriptStructured = incident.MaxTranscriptStructured
+	MaxTranscriptError      = incident.MaxTranscriptError
+	MaxTranscriptLabel      = incident.MaxTranscriptLabel
+	// MaxTranscriptBody fits every field at its cap however it is JSON-escaped: a byte as \u00XX is six bytes, and a
+	// four-byte character as a surrogate pair twelve, with room left for the names and numbers.
+	MaxTranscriptBody = 6*(MaxTranscriptPrompt+MaxTranscriptOutput+MaxTranscriptStructured+MaxTranscriptError) + 4*12*MaxTranscriptLabel + 4<<10
 )
 
 // endpointTranscript labels transcript writes in the investigation requests metric.
@@ -90,6 +94,10 @@ func (h *Handler) transcript(w http.ResponseWriter, r *http.Request) {
 		h.refuse(w, endpointTranscript, http.StatusConflict, OutcomeConflict, err.Error(), "seq")
 		return
 	}
+	if tooBig := (*incident.TranscriptTooLargeError)(nil); errors.As(err, &tooBig) {
+		h.refuse(w, endpointTranscript, http.StatusBadRequest, OutcomeInvalid, tooBig.Reason(), tooBig.Field)
+		return
+	}
 	if h.storeFailed(w, endpointTranscript, a, ref, err) {
 		return
 	}
@@ -141,7 +149,8 @@ func (h *Handler) transcripts(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// check bounds the session text by bytes but leaves it as sent: the store escapes hidden characters and redacts credentials.
+// check bounds the session text by bytes as sent and leaves it so: the store escapes hidden characters, redacts credentials and
+// holds the result to the same caps.
 func (req *TranscriptRequest) check() (string, string) {
 	c := &req.TranscriptContent
 	if req.Seq < 1 || req.Seq > incident.MaxTranscripts {
@@ -172,7 +181,7 @@ func (req *TranscriptRequest) check() (string, string) {
 		switch {
 		case utf8.RuneCountInString(*f.v) > MaxTranscriptLabel:
 			return f.name, "must be at most " + strconv.Itoa(MaxTranscriptLabel) + " characters"
-		case !cleanText(*f.v) || strings.ContainsAny(*f.v, "\n\t"):
+		case strings.IndexFunc(*f.v, redact.Hidden) >= 0 || strings.ContainsAny(*f.v, "\n\t"):
 			return f.name, "must be one line with no control or invisible characters"
 		}
 	}

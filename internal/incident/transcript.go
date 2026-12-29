@@ -3,7 +3,9 @@ package incident
 import (
 	"context"
 	"errors"
+	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -15,6 +17,15 @@ import (
 // MaxTranscripts bounds the sessions one run may store: seq runs from 1 to MaxTranscripts.
 const MaxTranscripts = 10
 
+// Caps on a stored transcript, in bytes of scrubbed text for the session text and characters for the one-line fields.
+const (
+	MaxTranscriptPrompt     = 512 << 10
+	MaxTranscriptOutput     = 256 << 10
+	MaxTranscriptStructured = 256 << 10
+	MaxTranscriptError      = 16 << 10
+	MaxTranscriptLabel      = 200
+)
+
 var (
 	// ErrTranscriptActor means someone other than an llm wrote a transcript.
 	ErrTranscriptActor = errors.New("only an llm actor may write a transcript")
@@ -23,6 +34,20 @@ var (
 	// ErrTranscriptExists means the run already stored a different transcript under that seq.
 	ErrTranscriptExists = errors.New("run already has a different transcript with this seq")
 )
+
+// TranscriptTooLargeError means a field is over its cap once scrubbed: escaping a hidden character makes it up to eight bytes.
+type TranscriptTooLargeError struct {
+	Field string
+	Max   int
+	Unit  string
+}
+
+// Reason is the refusal without the field name.
+func (e *TranscriptTooLargeError) Reason() string {
+	return "must be at most " + strconv.Itoa(e.Max) + " " + e.Unit + " once hidden characters are escaped and credentials redacted"
+}
+
+func (e *TranscriptTooLargeError) Error() string { return e.Field + " " + e.Reason() }
 
 // TranscriptContent is what an LLM session left behind, as its investigator reports it.
 type TranscriptContent struct {
@@ -80,6 +105,25 @@ func Scrub(c TranscriptContent) (TranscriptContent, int, int) {
 	return c, total, len(c.Prompt) + len(c.Output) + len(c.Structured) + len(c.Error)
 }
 
+// CheckScrubbed holds scrubbed content to the caps, so the stored text is never larger than they say.
+func CheckScrubbed(c TranscriptContent) error {
+	for _, f := range []struct {
+		name string
+		v    string
+		max  int
+	}{{"prompt", c.Prompt, MaxTranscriptPrompt}, {"output", c.Output, MaxTranscriptOutput}, {"structured", c.Structured, MaxTranscriptStructured}, {"error", c.Error, MaxTranscriptError}} {
+		if len(f.v) > f.max {
+			return &TranscriptTooLargeError{Field: f.name, Max: f.max, Unit: "bytes"}
+		}
+	}
+	for _, f := range []struct{ name, v string }{{"subtype", c.Subtype}, {"stop_reason", c.StopReason}, {"model", c.Model}, {"session_id", c.SessionID}} {
+		if utf8.RuneCountInString(f.v) > MaxTranscriptLabel {
+			return &TranscriptTooLargeError{Field: f.name, Max: MaxTranscriptLabel, Unit: "characters"}
+		}
+	}
+	return nil
+}
+
 const transcriptCols = `prompt, output, structured, error, subtype, is_error, stop_reason, model, cost_usd, turns, duration_ms, duration_api_ms,
 input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, session_id, truncated, redactions, bytes`
 
@@ -114,6 +158,9 @@ func (s *TriageStore) AddTranscript(ctx context.Context, n NewTranscript) (Trans
 		return Transcript{}, false, ErrTranscriptSeq
 	}
 	c, redactions, size := Scrub(n.Content)
+	if err := CheckScrubbed(c); err != nil {
+		return Transcript{}, false, err
+	}
 	out := Transcript{RunID: n.RunID, Seq: n.Seq, TranscriptContent: c, Redactions: redactions, Bytes: size}
 	created := false
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {

@@ -160,7 +160,7 @@ func TestIntegrationInvestigation(t *testing.T) {
 		if err != nil || len(d.Runs) != 2 || !d.Runs[0].HasTranscript || d.Runs[1].HasTranscript {
 			t.Fatalf("runs = %+v %v", d.Runs, err)
 		}
-		if n := scalar[int64](t, db, `SELECT count(*) FROM incident_events e JOIN incidents i ON i.id = e.incident_id WHERE i.ref =  AND e.kind = 'run'`, ref); n != 3 {
+		if n := scalar[int64](t, db, `SELECT count(*) FROM incident_events e JOIN incidents i ON i.id = e.incident_id WHERE i.ref = $1 AND e.kind = 'run'`, ref); n != 3 {
 			t.Fatalf("run events = %d; transcripts must add none", n)
 		}
 	})

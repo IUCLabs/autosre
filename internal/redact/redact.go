@@ -19,6 +19,7 @@ const (
 	KindVault      = "vault_token"
 	KindGitHub     = "github_token"
 	KindAWS        = "aws_access_key_id"
+	KindAWSSecret  = "aws_secret_access_key"
 	KindPrivateKey = "private_key"
 )
 
@@ -29,15 +30,30 @@ type pattern struct {
 	keep int
 }
 
+// pemLine is one line of a PEM body: base64, or an encrypted key's Proc-Type or DEK-Info header.
+const pemLine = `(?:[A-Za-z0-9+/=]+|Proc-Type: ?[0-9A-Z,]+|DEK-Info: ?[A-Z0-9-]+,[0-9A-Fa-f]+)`
+
+// pemSpace is whitespace or a JSON-escaped line break between PEM lines.
+const pemSpace = `(?:\s|\\[nr])*`
+
+// privateKey takes a whole BEGIN to END block whose body is only PEM content; without an END, or with anything else inside,
+// it takes the header and the PEM lines that follow it, each ended by a line break, plus a last base64 run at the end of the
+// text, so a bare header cannot hide the prose after it.
+var privateKey = `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:` +
+	`(?:` + pemSpace + pemLine + `)*` + pemSpace + `-----END [A-Z0-9 ]*PRIVATE KEY-----` +
+	`|(?:` + pemSpace + pemLine + `[ \t\r]*(?:\n|(?:\\r)?\\n))*(?:` + pemSpace + `(?:[A-Za-z0-9+/=]+)?\z)?)`
+
 // patterns run in order; a private key block goes first so the keys inside it count once.
 var patterns = []pattern{
-	{KindPrivateKey, regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?s:.*?)(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)`), 0},
+	{KindPrivateKey, regexp.MustCompile(privateKey), 0},
 	{KindAnthropic, regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{8,}`), 0},
 	{KindBearer, regexp.MustCompile(`(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{16,}`), 1},
 	{KindJWT, regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*`), 0},
-	{KindVault, regexp.MustCompile(`\bhv[sb]\.[A-Za-z0-9_-]{20,}`), 0},
+	{KindVault, regexp.MustCompile(`\bhv[sbr]\.[A-Za-z0-9_-]{20,}`), 0},
+	{KindVault, regexp.MustCompile(`(?i)((?:VAULT_TOKEN["']?\s*[:=]|\bX-Vault-Token\s*:)\s*["']?)[sb]\.[A-Za-z0-9]{24,}`), 1},
 	{KindGitHub, regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}`), 0},
 	{KindAWS, regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`), 0},
+	{KindAWSSecret, regexp.MustCompile(`(?i)((?:aws_)?secret_?access_?key["']?\s*[:=]\s*["']?)[A-Za-z0-9/+=]{40,}`), 1},
 }
 
 // Marker is what a credential of kind is replaced with.

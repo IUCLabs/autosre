@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf16"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -41,6 +44,9 @@ func (m *memStore) AddTranscript(_ context.Context, n incident.NewTranscript) (i
 		return incident.Transcript{}, false, err
 	}
 	c, redactions, size := incident.Scrub(n.Content)
+	if err := incident.CheckScrubbed(c); err != nil {
+		return incident.Transcript{}, false, err
+	}
 	for _, t := range m.transcripts {
 		if t.ref == n.Ref && t.RunID == n.RunID && t.Seq == n.Seq {
 			if t.TranscriptContent != c {
@@ -236,6 +242,9 @@ func TestTranscriptValidation(t *testing.T) {
 		"error too big":     {with(func(r *TranscriptRequest) { r.Error = strings.Repeat("e", MaxTranscriptError+1) }), "error"},
 		"model two lines":   {with(func(r *TranscriptRequest) { r.Model = "a\nb" }), "model"},
 		"subtype bidi":      {with(func(r *TranscriptRequest) { r.Subtype = "ok\u202e" }), "subtype"},
+		"model separator":   {with(func(r *TranscriptRequest) { r.Model = "a\u2028b" }), "model"},
+		"error hidden":      {with(func(r *TranscriptRequest) { r.Error = strings.Repeat("\x01", MaxTranscriptError) }), "error"},
+		"output hidden":     {with(func(r *TranscriptRequest) { r.Output = strings.Repeat("\u202e", MaxTranscriptOutput/3) }), "output"},
 		"session too long":  {with(func(r *TranscriptRequest) { r.SessionID = strings.Repeat("x", MaxTranscriptLabel+1) }), "session_id"},
 		"negative cost":     {with(func(r *TranscriptRequest) { r.CostUSD = -1 }), "cost_usd"},
 		"negative turns":    {with(func(r *TranscriptRequest) { r.Turns = -1 }), "turns"},
@@ -258,8 +267,40 @@ func TestTranscriptValidation(t *testing.T) {
 	if r := f.do(t, http.MethodPost, transcriptPath("inv-1"), llmTok, nil); r.code != http.StatusUnsupportedMediaType {
 		t.Fatalf("no content type: %d", r.code)
 	}
-	if invCount(f, endpointTranscript, OutcomeInvalid) != 17 {
+	if invCount(f, endpointTranscript, OutcomeInvalid) != 20 {
 		t.Fatalf("invalid = %v", invCount(f, endpointTranscript, OutcomeInvalid))
+	}
+}
+
+// escapeAll writes s as a JSON string with every character \u-escaped, the largest encoding a client may send.
+func escapeAll(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		if r1, r2 := utf16.EncodeRune(r); r1 != unicode.ReplacementChar {
+			fmt.Fprintf(&b, `\u%04x\u%04x`, r1, r2)
+			continue
+		}
+		fmt.Fprintf(&b, `\u%04x`, r)
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func TestTranscriptBodyCapFitsEveryFieldFullyEscaped(t *testing.T) {
+	f := newFixture(t, incident.TriageInvestigating)
+	f.startRun(t, llmTok, "inv-1")
+	label := escapeAll(strings.Repeat("\U0001F600", MaxTranscriptLabel))
+	body := fmt.Sprintf(`{"seq":1,"prompt":%s,"output":%s,"structured":%s,"error":%s,"subtype":%s,"stop_reason":%s,"model":%s,"session_id":%s,`+
+		`"is_error":false,"truncated":true,"cost_usd":1e300,"turns":2147483647,"duration_ms":9223372036854775807,"duration_api_ms":9223372036854775807,`+
+		`"input_tokens":9223372036854775807,"output_tokens":9223372036854775807,"cache_read_tokens":9223372036854775807,"cache_creation_tokens":9223372036854775807}`,
+		escapeAll(strings.Repeat("<", MaxTranscriptPrompt)), escapeAll(strings.Repeat("<", MaxTranscriptOutput)),
+		escapeAll(strings.Repeat("<", MaxTranscriptStructured)), escapeAll(strings.Repeat("<", MaxTranscriptError)), label, label, label, label)
+	if len(body) > MaxTranscriptBody {
+		t.Fatalf("worst-case body is %d bytes, cap %d", len(body), MaxTranscriptBody)
+	}
+	if r := f.post(t, transcriptPath("inv-1"), llmTok, "", body); r.code != http.StatusCreated {
+		t.Fatalf("fully escaped body at the caps: %d %.200s", r.code, r.body)
 	}
 }
 

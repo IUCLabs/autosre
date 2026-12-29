@@ -129,6 +129,33 @@ func TestAddTranscriptRefusals(t *testing.T) {
 	}
 }
 
+func TestAddTranscriptHoldsScrubbedTextToTheCaps(t *testing.T) {
+	for name, c := range map[string]struct {
+		mod   func(*TranscriptContent)
+		field string
+	}{
+		"hidden error":  {func(c *TranscriptContent) { c.Error = strings.Repeat("\x01", MaxTranscriptError) }, "error"},
+		"hidden prompt": {func(c *TranscriptContent) { c.Prompt = strings.Repeat("\u200b", MaxTranscriptPrompt/3) }, "prompt"},
+		"redacted grew": {func(c *TranscriptContent) { c.Output = strings.Repeat("sk-ant-AAAAAAAA ", MaxTranscriptOutput/16) }, "output"},
+		"hidden label":  {func(c *TranscriptContent) { c.Model = strings.Repeat("\u2028", MaxTranscriptLabel) }, "model"},
+		"at the caps": {func(c *TranscriptContent) {
+			c.Prompt, c.Output, c.Error = strings.Repeat("p", MaxTranscriptPrompt), strings.Repeat("o", MaxTranscriptOutput), strings.Repeat("e", MaxTranscriptError)
+		}, ""},
+	} {
+		content := sampleContent()
+		c.mod(&content)
+		d := &transcriptDB{invDB: invDB{run: runRow(RunRunning, investigator)}}
+		_, _, err := newTranscriptDB(d).AddTranscript(context.Background(), NewTranscript{Ref: testRef, RunID: "inv-1", Seq: 1, Content: content, Actor: investigator})
+		var tooBig *TranscriptTooLargeError
+		switch {
+		case c.field == "" && err != nil:
+			t.Errorf("%s: %v", name, err)
+		case c.field != "" && (!errors.As(err, &tooBig) || tooBig.Field != c.field || d.inserted != nil):
+			t.Errorf("%s: %v, inserted %v", name, err, d.inserted != nil)
+		}
+	}
+}
+
 func TestTranscriptsReadsInSeqOrder(t *testing.T) {
 	c, n, size := Scrub(sampleContent())
 	db := &pgfake.DB{Handler: func(sql string, a []any) ([][]any, error) {
