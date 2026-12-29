@@ -59,6 +59,63 @@ func TestSecretsCountsAndLeavesHostsReadable(t *testing.T) {
 	}
 }
 
+func TestSecretsGluedToEscapesAndUnderscores(t *testing.T) {
+	tokens := map[string]string{
+		"anthropic": "sk-ant-api03-AbCdEf_123-xyz",
+		"jwt":       "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
+		"vault":     "hvs.CAESIJ0123456789abcdefghij",
+		"github":    "ghp_0123456789abcdefghijABCDEFGHIJ012345",
+		"pat":       "github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+		"aws":       "AKIAIOSFODNN7EXAMPLE",
+		"aws sts":   "ASIAIOSFODNN7EXAMPLE",
+	}
+	kinds := map[string]string{"anthropic": KindAnthropic, "jwt": KindJWT, "vault": KindVault, "github": KindGitHub, "pat": KindGitHub,
+		"aws": KindAWS, "aws sts": KindAWS}
+	lefts := map[string]string{"ansi": "\x1b[32m", "ansi reset": "\x1b[0m", "json newline": `\n`, "json tab": `\t`, "json cr": `\r`, "underscore": "TOKEN_"}
+	for name, tok := range tokens {
+		for lname, left := range lefts {
+			if lname == "underscore" && (name == "aws" || name == "aws sts") {
+				continue
+			}
+			in := "x " + left + tok + ` y`
+			want := "x " + left + Marker(kinds[name]) + ` y`
+			if got, n := Secrets(in); got != want || n != 1 {
+				t.Errorf("%s after %s: %q (%d), want %q", name, lname, got, n, want)
+			}
+		}
+	}
+	if got, n := Secrets("AKIAIOSFODNN7EXAMPLE,ASIAIOSFODNN7EXAMPLE"); got != Marker(KindAWS)+","+Marker(KindAWS) || n != 2 {
+		t.Errorf("adjacent aws keys: %q (%d)", got, n)
+	}
+	if got, n := Secrets(`{"log":"\nBearer abcdef0123456789abcdef"}`); got != `{"log":"\nBearer [redacted:bearer]"}` || n != 1 {
+		t.Errorf("bearer after json newline: %q (%d)", got, n)
+	}
+}
+
+func TestAWSKeyIDNeedsAnEdge(t *testing.T) {
+	for _, plain := range []string{"ASIAN markets", "SOUTHEASTASIAN", "the ASIANS", "XAKIAIOSFODNN7EXAMPLE", "aASIAIOSFODNN7EXAMPLE",
+		"7AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLEX"} {
+		if got, n := Secrets(plain); got != plain || n != 0 {
+			t.Errorf("%q changed to %q (%d)", plain, got, n)
+		}
+	}
+}
+
+func TestKeyedSecretsInEscapedJSON(t *testing.T) {
+	secret := "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+	for name, c := range map[string]struct{ in, want string }{
+		"aws secret":     {`{\"aws_secret_access_key\": \"` + secret + `\"}`, `{\"aws_secret_access_key\": \"[redacted:aws_secret_access_key]\"}`},
+		"aws secret sts": {`\"SecretAccessKey\":\"` + secret + `\"`, `\"SecretAccessKey\":\"[redacted:aws_secret_access_key]\"`},
+		"vault legacy":   {`{\"VAULT_TOKEN\": \"s.AbCdEfGhIjKlMnOpQrStUvWx\"}`, `{\"VAULT_TOKEN\": \"[redacted:vault_token]\"}`},
+		"vault header":   {`-H \"X-Vault-Token: b.AAAAAQJ0123456789abcdefgh\"`, `-H \"X-Vault-Token: [redacted:vault_token]\"`},
+		"vault single":   {`{\'VAULT_TOKEN\':\'s.AbCdEfGhIjKlMnOpQrStUvWx\'}`, `{\'VAULT_TOKEN\':\'[redacted:vault_token]\'}`},
+	} {
+		if got, n := Secrets(c.in); got != c.want || n != 1 {
+			t.Errorf("%s: %q (%d), want %q", name, got, n, c.want)
+		}
+	}
+}
+
 func TestPrivateKeyBlockCountsOnce(t *testing.T) {
 	got, n := Secrets("-----BEGIN PRIVATE KEY-----\nAKIAIOSFODNN7EXAMPLE\nASIAIOSFODNN7EXAMPLE\n-----END PRIVATE KEY-----")
 	if n != 1 || got != Marker(KindPrivateKey) {

@@ -43,17 +43,24 @@ var privateKey = `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:` +
 	`(?:` + pemSpace + pemLine + `)*` + pemSpace + `-----END [A-Z0-9 ]*PRIVATE KEY-----` +
 	`|(?:` + pemSpace + pemLine + `[ \t\r]*(?:\n|(?:\\r)?\\n))*(?:` + pemSpace + `(?:[A-Za-z0-9+/=]+)?\z)?)`
 
-// patterns run in order; a private key block goes first so the keys inside it count once.
+// escLeft is a JSON-escaped line break or tab, or an ANSI colour code, which ends in a letter and so hides a word boundary.
+const escLeft = `\\[nrt]|\x1b\[[0-9;]*m`
+
+// quote is a quote, bare or JSON-escaped, around a key or its value.
+const quote = `(?:\\?["'])?`
+
+// patterns run in order; a private key block goes first so the keys inside it count once. Distinctive prefixes match
+// anywhere, so a token glued to an escape, a colour code or an underscore is still caught.
 var patterns = []pattern{
 	{KindPrivateKey, regexp.MustCompile(privateKey), 0},
-	{KindAnthropic, regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{8,}`), 0},
-	{KindBearer, regexp.MustCompile(`(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{16,}`), 1},
-	{KindJWT, regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*`), 0},
-	{KindVault, regexp.MustCompile(`\bhv[sbr]\.[A-Za-z0-9_-]{20,}`), 0},
-	{KindVault, regexp.MustCompile(`(?i)((?:VAULT_TOKEN["']?\s*[:=]|\bX-Vault-Token\s*:)\s*["']?)[sb]\.[A-Za-z0-9]{24,}`), 1},
-	{KindGitHub, regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}`), 0},
-	{KindAWS, regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`), 0},
-	{KindAWSSecret, regexp.MustCompile(`(?i)((?:aws_)?secret_?access_?key["']?\s*[:=]\s*["']?)[A-Za-z0-9/+=]{40,}`), 1},
+	{KindAnthropic, regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]{8,}`), 0},
+	{KindBearer, regexp.MustCompile(`(?i)((?:\b|` + escLeft + `)bearer\s+)[A-Za-z0-9._~+/=-]{16,}`), 1},
+	{KindJWT, regexp.MustCompile(`eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*`), 0},
+	{KindVault, regexp.MustCompile(`hv[sbr]\.[A-Za-z0-9_-]{20,}`), 0},
+	{KindVault, regexp.MustCompile(`(?i)((?:VAULT_TOKEN` + quote + `\s*[:=]|\bX-Vault-Token\s*:)\s*` + quote + `)[sb]\.[A-Za-z0-9]{24,}`), 1},
+	{KindGitHub, regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}`), 0},
+	{KindAWS, regexp.MustCompile(`(^|[^A-Za-z0-9]|` + escLeft + `)(?:AKIA|ASIA)[0-9A-Z]{16}\b`), 1},
+	{KindAWSSecret, regexp.MustCompile(`(?i)((?:aws_)?secret_?access_?key` + quote + `\s*[:=]\s*` + quote + `)[A-Za-z0-9/+=]{40,}`), 1},
 }
 
 // Marker is what a credential of kind is replaced with.
