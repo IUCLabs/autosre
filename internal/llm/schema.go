@@ -18,7 +18,7 @@ import (
 const maxDepth = 64
 
 // Schema is a compiled JSON Schema subset. Unknown keywords fail compilation rather than being silently skipped, and an
-// object schema without additionalProperties rejects extra properties.
+// object schema (type object, or properties declared) without additionalProperties rejects extra properties.
 type Schema struct {
 	types     []string
 	props     map[string]*Schema
@@ -66,6 +66,7 @@ func compile(v any, path string, depth int) (*Schema, error) {
 		return nil, fmt.Errorf("%s: schema must be an object", path)
 	}
 	s := &Schema{}
+	_, extraSet := m["additionalProperties"]
 	for k, val := range m {
 		var err error
 		switch k {
@@ -120,6 +121,10 @@ func compile(v any, path string, depth int) (*Schema, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s/%s: %v", path, k, err)
 		}
+	}
+	// Only an object schema defaults to closed; an untyped {} accepts any value, objects of any shape included.
+	if !extraSet && !slices.Contains(s.types, "object") && s.props == nil {
+		s.extraOK = true
 	}
 	for _, r := range s.required {
 		if s.props[r] == nil && !s.extraOK {

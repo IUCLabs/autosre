@@ -33,6 +33,7 @@
 <ul class="nav nav-pills flex-column gap-1">
 <li class="nav-item"><a class="nav-link{{if eq .Nav "incidents"}} active{{end}}" href="/incidents"{{if eq .Nav "incidents"}} aria-current="page"{{end}}>Incidents</a></li>
 <li class="nav-item"><a class="nav-link{{if eq .Nav "issues"}} active{{end}}" href="/issues"{{if eq .Nav "issues"}} aria-current="page"{{end}}>Issues</a></li>
+<li class="nav-item"><a class="nav-link{{if eq .Nav "queue"}} active{{end}}" href="/queue"{{if eq .Nav "queue"}} aria-current="page"{{end}}>Agent queue</a></li>
 </ul>
 </nav>
 <form class="sidebar-search" method="get" action="/incidents" role="search" aria-label="Search incidents">

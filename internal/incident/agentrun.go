@@ -25,15 +25,21 @@ type OpenRun struct {
 // neverStarted matches an automatic run that failed before its Job existed; it does not count as the incident's run.
 const neverStarted = `(r.automatic AND r.status = 'failed' AND r.job_started_at IS NULL)`
 
-// uninvestigatedSQL picks firing, untriaged incidents whose only runs are fewer than $3 automatic ones that never got a
-// Job, newest first, so a backlog older than the age bound is never picked up and an incident gets at most one
-// automatic run that started.
-const uninvestigatedSQL = `SELECT i.ref FROM incidents i
-WHERE i.triage_state = 'new' AND i.state = 'open' AND i.created_at >= now() - $2::float8 * interval '1 second'
+// waitingWhere is the agent queue: firing, untriaged incidents created within $1 seconds whose only runs are fewer than $2
+// automatic ones that never got a Job, so a backlog older than the age bound is never picked up and an incident gets at
+// most one automatic run that started. The query joins agent_queue_pins as p.
+const waitingWhere = `i.triage_state = 'new' AND i.state = 'open' AND i.created_at >= now() - $1::float8 * interval '1 second'
 AND NOT EXISTS (SELECT 1 FROM investigation_runs r WHERE r.incident_id = i.id AND NOT ` + neverStarted + `)
-AND (SELECT count(*) FROM investigation_runs r WHERE r.incident_id = i.id) < $3
-ORDER BY i.id DESC
-LIMIT $1`
+AND (SELECT count(*) FROM investigation_runs r WHERE r.incident_id = i.id) < $2`
+
+// queueOrder puts pinned incidents first in the order people set, then the rest newest first.
+const queueOrder = `ORDER BY p.position NULLS LAST, i.id DESC`
+
+// uninvestigatedSQL picks the head of the agent queue.
+const uninvestigatedSQL = `SELECT i.ref FROM incidents i LEFT JOIN agent_queue_pins p ON p.incident_id = i.id
+WHERE ` + waitingWhere + `
+` + queueOrder + `
+LIMIT $3`
 
 // autoBlockedSQL is uninvestigatedSQL's run condition for one incident, checked again under its lock before queueing.
 const autoBlockedSQL = `SELECT EXISTS (SELECT 1 FROM investigation_runs r WHERE r.incident_id = $1 AND NOT ` + neverStarted + `)
@@ -48,9 +54,9 @@ const markJobStartedSQL = `UPDATE investigation_runs r SET job_started_at = now(
 FROM incidents i
 WHERE i.id = r.incident_id AND i.ref = $1 AND r.run_id = $2 AND r.automatic AND r.job_started_at IS NULL`
 
-// Uninvestigated lists up to limit new, firing incidents created within maxAge that autosre may queue a run for, newest first.
+// Uninvestigated lists up to limit new, firing incidents created within maxAge that autosre may queue a run for, in queue order.
 func (s *TriageStore) Uninvestigated(ctx context.Context, maxAge time.Duration, limit int) ([]string, error) {
-	return s.refs(ctx, uninvestigatedSQL, limit, maxAge.Seconds(), MaxAutoAttempts)
+	return s.refs(ctx, uninvestigatedSQL, maxAge.Seconds(), MaxAutoAttempts, limit)
 }
 
 // OpenRunsOf lists the open runs autosre queued for a, oldest first; a run a posted itself is not listed.

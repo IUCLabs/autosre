@@ -119,7 +119,7 @@ func TestNewIncidentAPI(t *testing.T) {
 		return 0
 	}
 	srv := server.New(server.Options{Log: log})
-	if err := newIncidentAPI(tokensFor(t, config.Default()), &pgfake.DB{}, nil, nil, srv, log); err != nil {
+	if err := newIncidentAPI(config.Default(), tokensFor(t, config.Default()), &pgfake.DB{}, nil, nil, srv, log); err != nil {
 		t.Fatal(err)
 	}
 	if code := get(srv); code != http.StatusNotFound {
@@ -129,7 +129,7 @@ func TestNewIncidentAPI(t *testing.T) {
 	cfg.APIActors = []config.APIActor{{Name: "ben", Class: "human", Approver: true}}
 	cfg.APIActorTokens = map[string]string{"ben": "0123456789abcdef-ben"}
 	srv = server.New(server.Options{Log: log})
-	if err := newIncidentAPI(tokensFor(t, cfg), &pgfake.DB{}, nil, nil, srv, log); err != nil {
+	if err := newIncidentAPI(cfg, tokensFor(t, cfg), &pgfake.DB{}, nil, nil, srv, log); err != nil {
 		t.Fatal(err)
 	}
 	if code := get(srv); code != http.StatusUnauthorized {
@@ -346,6 +346,99 @@ func TestNewElectorModes(t *testing.T) {
 	e, err = newElector(cfg, prometheus.NewRegistry(), log, inCluster)
 	if err != nil || e.Enabled() {
 		t.Fatalf("disabled: err=%v", err)
+	}
+}
+
+func TestAgentArgs(t *testing.T) {
+	if code, _, stderr := runArgs(t, "agent", "--help"); code != 0 || !strings.Contains(stderr, "agent investigate") {
+		t.Fatalf("help: code=%d stderr=%q", code, stderr)
+	}
+	for _, args := range [][]string{{"agent"}, {"agent", "summarise"}} {
+		if code, _, stderr := runArgs(t, args...); code != 1 || !strings.Contains(stderr, "needs a task") {
+			t.Fatalf("%v: code=%d stderr=%q", args, code, stderr)
+		}
+	}
+	if code, _, stderr := runArgs(t, "agent", "investigate", "extra"); code != 1 || !strings.Contains(stderr, "takes no arguments") {
+		t.Fatalf("positional: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestAgentInvestigateRequiresAPISettings(t *testing.T) {
+	t.Setenv("AUTOSRE_TOKEN", "")
+	t.Setenv("AUTOSRE_API_URL", "")
+	code, _, stderr := runArgs(t, "agent", "investigate", "--run-id", "inv-1", "--incident", "inc-0000000000000001")
+	if code != 1 || !strings.Contains(stderr, "AUTOSRE_API_URL") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	t.Setenv("AUTOSRE_API_URL", "https://autosre.example")
+	code, _, stderr = runArgs(t, "agent", "investigate", "--run-id", "inv-1", "--incident", "inc-0000000000000001")
+	if code != 1 || !strings.Contains(stderr, "token is empty") {
+		t.Fatalf("no token: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestAgentInvestigateRefusesBadLLMConfig(t *testing.T) {
+	t.Setenv("AUTOSRE_LLM_COMMAND", `["sh","-c","true"]`)
+	code, _, stderr := runArgs(t, "agent", "investigate")
+	if code != 1 || !strings.Contains(stderr, "llm_command") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestNewLLMUsesConfig(t *testing.T) {
+	cfg := config.Default()
+	cfg.LLMModel = "sonnet"
+	cfg.LLMMaxTurns = 3
+	e := newLLM(cfg)
+	if e.Model != "sonnet" || e.MaxTurns != 3 || e.Timeout != cfg.LLMTimeout || e.MaxBudgetUSD != cfg.LLMMaxBudgetUSD || e.Env != nil {
+		t.Fatalf("%+v", e)
+	}
+}
+
+// clearAutosreEnv unsets every AUTOSRE_* variable for the test, restoring them afterwards.
+func clearAutosreEnv(t *testing.T) {
+	t.Helper()
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, config.EnvPrefix) {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+}
+
+func TestAgentInvestigateStartsWithContractEnvOnly(t *testing.T) {
+	const ref, runID, token = "inc-00000000000000a1", "inv-1", "0123456789abcdef-llm"
+	var gets int
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token || r.Method != http.MethodGet || r.URL.Path != "/api/v1/incidents/"+ref {
+			http.Error(w, `{"error":"unexpected"}`, http.StatusTeapot)
+			return
+		}
+		gets++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"incident":{"ref":"`+ref+`"},"runs":[{"run_id":"`+runID+`","status":"succeeded"}]}`)
+	}))
+	defer api.Close()
+
+	clearAutosreEnv(t)
+	for k, v := range map[string]string{
+		"RUN_ID": runID, "INCIDENT_REF": ref, "API_URL": api.URL, "TOKEN": token,
+		"LLM_MODEL": "sonnet", "LLM_MAX_TURNS": "3", "LLM_TIMEOUT": "1m", "LLM_MAX_BUDGET_USD": "0.5",
+		"LLM_COMMAND": `["claude","-p","--output-format","json"]`,
+	} {
+		t.Setenv(config.EnvPrefix+k, v)
+	}
+	if code, _, stderr := runArgs(t, "agent", "investigate"); code != 0 || gets != 1 {
+		t.Fatalf("code=%d gets=%d stderr=%q", code, gets, stderr)
+	}
+
+	serveCfg := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(serveCfg, []byte("api_actors:\n  - name: investigator\n    class: llm\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(config.EnvPrefix+"CONFIG", serveCfg)
+	if code, _, stderr := runArgs(t, "agent", "investigate"); code != 1 || !strings.Contains(stderr, config.APITokenEnv("investigator")) {
+		t.Fatalf("serve config: code=%d stderr=%q", code, stderr)
 	}
 }
 

@@ -70,6 +70,7 @@ type invDB struct {
 	notes       [][]any
 	inserted    map[string][]any
 	updated     []any
+	unpinned    []any
 }
 
 func (d *invDB) handler(sql string, a []any) ([][]any, error) {
@@ -105,6 +106,11 @@ func (d *invDB) handler(sql string, a []any) ([][]any, error) {
 			return nil, nil
 		}
 		return [][]any{{t0}}, nil
+	case deletePinSQL:
+		d.unpinned = a
+		return nil, nil
+	case shareQueueSQL:
+		return nil, nil
 	case updateRunSQL:
 		d.updated = a
 		return [][]any{{t0}}, nil
@@ -245,6 +251,22 @@ func TestAddFindingRepeatAndCaps(t *testing.T) {
 	}
 	if len(d.notes) != 0 || d.inserted[insertFindingSQL] != nil || d.counted != 0 {
 		t.Fatalf("repeat wrote: %v %v counted=%d", d.notes, d.inserted, d.counted)
+	}
+
+	for _, status := range []string{RunSucceeded, RunFailed} {
+		s, d = newInvDB(&invDB{run: runRow(status, investigator), same: []any{stored, t0}})
+		f, created, err = s.AddFinding(context.Background(), NewFinding{Ref: testRef, RunID: "inv-1", Kind: "cause", Text: "oom", Evidence: stored, Actor: investigator})
+		if err != nil || created || !f.CreatedAt.Equal(t0) || len(d.notes) != 0 || d.inserted[insertFindingSQL] != nil {
+			t.Fatalf("repeat after the run %s: %+v %v %v", status, f, created, err)
+		}
+		s, _ = newInvDB(&invDB{run: runRow(status, investigator), same: []any{stored, t0}})
+		if _, _, err := s.AddFinding(context.Background(), NewFinding{Ref: testRef, RunID: "inv-1", Kind: "cause", Text: "new", Evidence: []Evidence{{Type: "logs", Ref: "q3"}}, Actor: investigator}); !errors.Is(err, ErrRunFinished) {
+			t.Fatalf("new finding after the run %s: %v", status, err)
+		}
+	}
+	s, _ = newInvDB(&invDB{run: runRow(RunSucceeded, carl), same: []any{stored, t0}})
+	if _, _, err := s.AddFinding(context.Background(), NewFinding{Ref: testRef, RunID: "inv-1", Kind: "cause", Text: "oom", Evidence: stored, Actor: investigator}); !errors.Is(err, ErrRunOwner) {
+		t.Fatalf("repeat under someone else's run: %v", err)
 	}
 
 	s, d = newInvDB(&invDB{run: runRow(RunRunning, investigator), same: []any{stored, t0}})

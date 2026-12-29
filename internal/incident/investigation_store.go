@@ -91,20 +91,27 @@ func scanRun(row pgx.Row) (int64, Run, error) {
 	return pk, r, nil
 }
 
-// openRun finds the run a finding or recommendation is written under: it must exist, belong to the actor and still be open.
-func openRun(ctx context.Context, tx pgx.Tx, incidentID int64, runID string, a auth.Actor) (int64, error) {
+// ownedRun finds the run a finding or recommendation is written under: it must exist and belong to the actor.
+func ownedRun(ctx context.Context, tx pgx.Tx, incidentID int64, runID string, a auth.Actor) (int64, Run, error) {
 	pk, r, err := scanRun(tx.QueryRow(ctx, runByIDSQL, incidentID, runID))
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		return 0, ErrRunNotFound
+		return 0, Run{}, ErrRunNotFound
 	case err != nil:
-		return 0, err
+		return 0, Run{}, err
 	case !OwnsRun(r, a):
-		return 0, ErrRunOwner
-	case RunFinished(r.Status):
+		return 0, Run{}, ErrRunOwner
+	}
+	return pk, r, nil
+}
+
+// openRun is ownedRun for a new write, so the run must also still be open.
+func openRun(ctx context.Context, tx pgx.Tx, incidentID int64, runID string, a auth.Actor) (int64, error) {
+	pk, r, err := ownedRun(ctx, tx, incidentID, runID, a)
+	if err == nil && RunFinished(r.Status) {
 		return 0, ErrRunFinished
 	}
-	return pk, nil
+	return pk, err
 }
 
 func note(ctx context.Context, tx pgx.Tx, inc lockedIncident, a auth.Actor, kind, reason string) error {
@@ -115,7 +122,7 @@ func note(ctx context.Context, tx pgx.Tx, inc lockedIncident, a auth.Actor, kind
 // RecordRun starts a run or moves its status on, recording an event for each change; a repeated status changes nothing.
 // Only the owner moves a run, except that autosre or any person may fail an open one.
 // With For set, autosre queues a new automatic run owned by that llm actor, only on an incident whose only runs are fewer
-// than MaxAutoAttempts automatic ones that never got a Job; nothing else may name For.
+// than MaxAutoAttempts automatic ones that never got a Job, and drops the incident's agent queue pin; nothing else may name For.
 func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, error) {
 	owner := u.Actor
 	if u.For != (auth.Actor{}) {
@@ -129,6 +136,11 @@ func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, er
 	var out Run
 	changed := false
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if u.For != (auth.Actor{}) {
+			if _, err := tx.Exec(ctx, shareQueueSQL); err != nil {
+				return err
+			}
+		}
 		inc, err := lockIncident(ctx, tx, u.Ref)
 		if err != nil {
 			return err
@@ -162,6 +174,11 @@ func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, er
 			if err := tx.QueryRow(ctx, insertRunSQL, inc.id, u.RunID, owner.Name, string(owner.Class), nullString(owner.Via),
 				nullString(owner.Subject), u.Status, runErr, u.For != (auth.Actor{})).Scan(&out.CreatedAt, &out.UpdatedAt); err != nil {
 				return err
+			}
+			if u.For != (auth.Actor{}) {
+				if _, err := tx.Exec(ctx, deletePinSQL, inc.id); err != nil {
+					return err
+				}
 			}
 		case err != nil:
 			return err
@@ -230,11 +247,15 @@ func (s *TriageStore) AddFinding(ctx context.Context, f NewFinding) (Finding, bo
 			return err
 		}
 		var runPK any
+		var run Run
 		if f.RunID != "" {
-			if runPK, err = openRun(ctx, tx, inc.id, f.RunID, f.Actor); err != nil {
+			var pk int64
+			if pk, run, err = ownedRun(ctx, tx, inc.id, f.RunID, f.Actor); err != nil {
 				return err
 			}
+			runPK = pk
 		}
+		// The repeat lookup comes before the open-run check, so a retry that lands after the run finished still gets its finding back.
 		err = tx.QueryRow(ctx, sameFindingSQL, inc.id, runPK, f.Kind, f.Text, f.Actor.Name, string(f.Actor.Class), nullString(f.Actor.Subject),
 			out.Evidence).Scan(&out.CreatedAt)
 		switch {
@@ -243,6 +264,9 @@ func (s *TriageStore) AddFinding(ctx context.Context, f NewFinding) (Finding, bo
 			return nil
 		case !errors.Is(err, pgx.ErrNoRows):
 			return err
+		}
+		if RunFinished(run.Status) {
+			return ErrRunFinished
 		}
 		if err := underCap(ctx, tx, countFindingsSQL, inc.id, f.Actor, MaxFindings); err != nil {
 			return err
