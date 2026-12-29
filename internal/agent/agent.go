@@ -40,6 +40,7 @@ type API interface {
 	RecordRun(ctx context.Context, ref string, req incidentapi.RunRequest) (incidentapi.RunResponse, error)
 	AddFinding(ctx context.Context, ref string, req incidentapi.FindingRequest) (incidentapi.FindingResponse, bool, error)
 	AddRecommendation(ctx context.Context, ref string, req incidentapi.RecommendationRequest) (incidentapi.RecommendationResponse, error)
+	AddTranscript(ctx context.Context, ref, runID string, req incidentapi.TranscriptRequest) (incidentapi.TranscriptResponse, bool, error)
 }
 
 // Options configures one investigation.
@@ -170,16 +171,10 @@ func investigate(ctx context.Context, o Options, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("build prompt: %w", err)
 	}
-	raw, usage, err := o.Runner.Run(ctx, llm.Request{Prompt: prompt, Schema: Schema()})
-	log.Info("model answered", "cost_usd", usage.CostUSD, "turns", usage.Turns, "duration_ms", usage.DurationMS, "subtype", usage.Subtype, "ok", err == nil)
-	if err != nil {
-		return fmt.Errorf("model: %w", err)
-	}
-	var a answer
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return fmt.Errorf("model answer: %w", err)
-	}
-	rec, err := recommendationRequest(o.RunID, o.Ref, a.Recommendation)
+	raw, sess, err := o.Runner.Run(ctx, llm.Request{Prompt: prompt, Schema: Schema()})
+	log.Info("model answered", "cost_usd", sess.CostUSD, "turns", sess.Turns, "duration_ms", sess.DurationMS, "subtype", sess.Subtype, "ok", err == nil)
+	a, rec, err := readAnswer(o.RunID, o.Ref, raw, err)
+	saveTranscript(ctx, o, log, transcript(prompt, raw, sess, err))
 	if err != nil {
 		return err
 	}
@@ -216,6 +211,62 @@ func investigate(ctx context.Context, o Options, log *slog.Logger) error {
 	}
 	log.Info("investigation succeeded", "findings", written, "recommendation", rec.State, "confidence", rec.Confidence)
 	return nil
+}
+
+// readAnswer decodes the model's answer and checks its recommendation; err is the model call's own error.
+func readAnswer(runID, ref string, raw json.RawMessage, err error) (answer, incidentapi.RecommendationRequest, error) {
+	var a answer
+	if err != nil {
+		return a, incidentapi.RecommendationRequest{}, fmt.Errorf("model: %w", err)
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return a, incidentapi.RecommendationRequest{}, fmt.Errorf("model answer: %w", err)
+	}
+	rec, err := recommendationRequest(runID, ref, a.Recommendation)
+	return a, rec, err
+}
+
+// transcript is what a model call left behind, with the error that ended its use, if any.
+func transcript(prompt string, raw json.RawMessage, s llm.Session, err error) incidentapi.TranscriptRequest {
+	c := incident.TranscriptContent{
+		Prompt: prompt, Output: s.Result, Structured: s.Structured, Subtype: s.Subtype, IsError: s.IsError || err != nil, StopReason: s.StopReason,
+		Model: s.Model, CostUSD: s.CostUSD, Turns: s.Turns, DurationMS: s.DurationMS, DurationAPIMS: s.DurationAPIMS, InputTokens: s.InputTokens,
+		OutputTokens: s.OutputTokens, CacheReadTokens: s.CacheReadInputTokens, CacheCreationTokens: s.CacheCreationInputTokens, SessionID: s.SessionID,
+	}
+	if c.Structured == "" && len(raw) > 0 {
+		c.Structured = string(raw)
+	}
+	if c.Model == "" {
+		c.Model = strings.Join(s.Models, ",")
+	}
+	errs := slices.Clone(s.Errors)
+	if err != nil {
+		errs = append([]string{err.Error()}, errs...)
+	}
+	c.Error = strings.Join(errs, "\n")
+	return incidentapi.TranscriptRequest{TranscriptContent: c}
+}
+
+// saveTranscript stores the session under the run's first free seq, best effort: a failure is logged and never changes the run.
+// It runs even once ctx is cancelled, so a timed-out session is still kept.
+func saveTranscript(ctx context.Context, o Options, log *slog.Logger, req incidentapi.TranscriptRequest) {
+	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failTimeout)
+	defer cancel()
+	for seq := 1; seq <= incident.MaxTranscripts; seq++ {
+		req.Seq = seq
+		resp, _, err := o.API.AddTranscript(tctx, o.Ref, o.RunID, req)
+		if isAPIError(err, http.StatusConflict, "seq") {
+			continue
+		}
+		if err != nil {
+			log.Warn("could not save the session transcript", "seq", seq, "err", err)
+			return
+		}
+		log.Info("session transcript saved", "seq", resp.Transcript.Seq, "bytes", resp.Transcript.Bytes, "truncated", resp.Transcript.Truncated,
+			"redactions", resp.Transcript.Redactions)
+		return
+	}
+	log.Warn("could not save the session transcript: the run holds the most it may")
 }
 
 // recommendationRequest checks the model's recommendation before anything is written; a duplicate_of the API would refuse turns the

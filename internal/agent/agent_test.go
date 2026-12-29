@@ -36,6 +36,23 @@ type fakeAPI struct {
 	findings    []incidentapi.FindingRequest
 	recs        []incidentapi.RecommendationRequest
 	failCtxDone bool
+	tsErrs      []error
+	transcripts []incidentapi.TranscriptRequest
+	tsCtxDone   bool
+}
+
+func (f *fakeAPI) AddTranscript(ctx context.Context, ref, runID string, req incidentapi.TranscriptRequest) (incidentapi.TranscriptResponse, bool, error) {
+	f.transcripts = append(f.transcripts, req)
+	f.tsCtxDone = f.tsCtxDone || ctx.Err() != nil
+	if ref != testRef || runID != testRunID {
+		return incidentapi.TranscriptResponse{}, false, &apiclient.APIError{Status: http.StatusNotFound}
+	}
+	if len(f.tsErrs) > 0 {
+		err := f.tsErrs[0]
+		f.tsErrs = f.tsErrs[1:]
+		return incidentapi.TranscriptResponse{}, false, err
+	}
+	return incidentapi.TranscriptResponse{Transcript: incidentapi.TranscriptReceipt{RunID: runID, Seq: req.Seq}}, true, nil
 }
 
 func (f *fakeAPI) Incident(ctx context.Context, ref string) (incidentapi.DetailResponse, error) {
@@ -89,6 +106,7 @@ type fakeRunner struct {
 	prompt  string
 	block   bool
 	started chan struct{}
+	sess    *llm.Session
 }
 
 func (r *fakeRunner) Run(ctx context.Context, req llm.Request) (json.RawMessage, llm.Session, error) {
@@ -103,10 +121,16 @@ func (r *fakeRunner) Run(ctx context.Context, req llm.Request) (json.RawMessage,
 		return nil, llm.Session{}, ctx.Err()
 	}
 	if r.err != nil {
+		if r.sess != nil {
+			return nil, *r.sess, r.err
+		}
 		return nil, llm.Session{}, r.err
 	}
 	if err := s.Validate([]byte(r.answer)); err != nil {
 		return nil, llm.Session{}, err
+	}
+	if r.sess != nil {
+		return json.RawMessage(r.answer), *r.sess, nil
 	}
 	return json.RawMessage(r.answer), llm.Session{Usage: llm.Usage{CostUSD: 0.01, Turns: 1}}, nil
 }
@@ -559,5 +583,98 @@ func TestPromptTrimsLargeIncidentToBudget(t *testing.T) {
 	}
 	if strings.Contains(p, "event-000") || !strings.Contains(p, "event-099") || !strings.Contains(p, "finding-049") || !strings.Contains(p, "omitted_older_events") {
 		t.Fatal("large incident was not trimmed oldest first")
+	}
+}
+
+func TestInvestigateSavesTranscriptOnSuccess(t *testing.T) {
+	api := &fakeAPI{detail: detail(incident.RunQueued)}
+	sess := llm.Session{Usage: llm.Usage{CostUSD: 0.5, Turns: 3, DurationMS: 900, SessionID: "s-1", Subtype: "success"}, Result: "done", StopReason: "end_turn",
+		Models: []string{"model-a", "model-b"}, DurationAPIMS: 800, InputTokens: 10, OutputTokens: 5, CacheReadInputTokens: 2, CacheCreationInputTokens: 1}
+	r := &fakeRunner{answer: goodAnswer, sess: &sess}
+	if err := Investigate(context.Background(), opts(api, r)); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.transcripts) != 1 {
+		t.Fatalf("transcripts = %d", len(api.transcripts))
+	}
+	got := api.transcripts[0]
+	want := incidentapi.TranscriptRequest{Seq: 1, TranscriptContent: incident.TranscriptContent{Prompt: r.prompt, Output: "done", Structured: goodAnswer,
+		Subtype: "success", StopReason: "end_turn", Model: "model-a,model-b", CostUSD: 0.5, Turns: 3, DurationMS: 900, DurationAPIMS: 800, InputTokens: 10,
+		OutputTokens: 5, CacheReadTokens: 2, CacheCreationTokens: 1, SessionID: "s-1"}}
+	if got != want {
+		t.Fatalf("transcript = %+v", got)
+	}
+}
+
+func TestInvestigateSavesTranscriptOnFailure(t *testing.T) {
+	sess := llm.Session{Usage: llm.Usage{Subtype: "error_max_budget_usd", CostUSD: 1}, IsError: true, Errors: []string{"budget"}, Result: "partial"}
+	for name, r := range map[string]*fakeRunner{
+		"model error": {err: fmt.Errorf("%w: stopped", llm.ErrOverBudget), sess: &sess},
+		"timeout":     {err: llm.ErrTimeout},
+		"bad answer":  {answer: `{"findings":[],"recommendation":{"state":"needs_info","duplicate_of":"","rationale":" ","confidence":"low"}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := &fakeAPI{detail: detail(incident.RunQueued)}
+			if err := Investigate(context.Background(), opts(api, r)); err == nil {
+				t.Fatal("investigation succeeded")
+			}
+			if len(api.transcripts) != 1 || api.statuses() != "running,failed" {
+				t.Fatalf("transcripts = %d statuses = %s", len(api.transcripts), api.statuses())
+			}
+			ts := api.transcripts[0]
+			if ts.Prompt != r.prompt || !ts.IsError || ts.Error == "" {
+				t.Fatalf("transcript = %+v", ts)
+			}
+			if r.sess != nil && (ts.Output != "partial" || !strings.HasSuffix(ts.Error, "\nbudget") || ts.Subtype != "error_max_budget_usd") {
+				t.Fatalf("transcript lost the session: %+v", ts)
+			}
+		})
+	}
+}
+
+func TestInvestigateSavesTranscriptAfterCancel(t *testing.T) {
+	api := &fakeAPI{detail: detail(incident.RunRunning)}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &fakeRunner{block: true, started: make(chan struct{})}
+	go func() {
+		<-r.started
+		cancel()
+	}()
+	if err := Investigate(ctx, opts(api, r)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(api.transcripts) != 1 || api.tsCtxDone {
+		t.Fatalf("transcripts = %d, upload had a done context: %v", len(api.transcripts), api.tsCtxDone)
+	}
+}
+
+func TestTranscriptUploadFailureKeepsOutcome(t *testing.T) {
+	api := &fakeAPI{detail: detail(incident.RunQueued), tsErrs: []error{&apiclient.APIError{Status: http.StatusServiceUnavailable}}}
+	if err := Investigate(context.Background(), opts(api, &fakeRunner{answer: goodAnswer})); err != nil || api.statuses() != "running,succeeded" {
+		t.Fatalf("err = %v statuses = %s", err, api.statuses())
+	}
+	api = &fakeAPI{detail: detail(incident.RunQueued), tsErrs: []error{errors.New("connection refused")}}
+	err := Investigate(context.Background(), opts(api, &fakeRunner{err: llm.ErrTimeout}))
+	if !errors.Is(err, llm.ErrTimeout) || api.statuses() != "running,failed" {
+		t.Fatalf("err = %v statuses = %s", err, api.statuses())
+	}
+}
+
+func TestTranscriptTakesNextFreeSeq(t *testing.T) {
+	taken := &apiclient.APIError{Status: http.StatusConflict, Field: "seq"}
+	api := &fakeAPI{detail: detail(incident.RunQueued), tsErrs: []error{taken, taken}}
+	if err := Investigate(context.Background(), opts(api, &fakeRunner{answer: goodAnswer})); err != nil {
+		t.Fatal(err)
+	}
+	var seqs []int
+	for _, ts := range api.transcripts {
+		seqs = append(seqs, ts.Seq)
+	}
+	if fmt.Sprint(seqs) != "[1 2 3]" {
+		t.Fatalf("seqs = %v", seqs)
+	}
+	api = &fakeAPI{detail: detail(incident.RunQueued), tsErrs: []error{&apiclient.APIError{Status: http.StatusConflict, Field: "run_id"}}}
+	if err := Investigate(context.Background(), opts(api, &fakeRunner{answer: goodAnswer})); err != nil || len(api.transcripts) != 1 {
+		t.Fatalf("err = %v, tries = %d", err, len(api.transcripts))
 	}
 }
