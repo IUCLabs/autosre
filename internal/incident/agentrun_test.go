@@ -31,6 +31,9 @@ func TestRecordRunQueuesForLLM(t *testing.T) {
 	if d.counted != 1 {
 		t.Fatal("a run queued for an llm must count against the llm cap")
 	}
+	if !reflect.DeepEqual(d.unpinned, []any{int64(7)}) {
+		t.Fatalf("queueing an automatic run must drop the queue pin: %v", d.unpinned)
+	}
 
 	s, _ = newInvDB(&invDB{count: MaxRuns})
 	if _, _, err := s.RecordRun(context.Background(), RunUpdate{Ref: testRef, RunID: "run-2", Status: RunQueued, Actor: auth.System, For: investigator}); !errors.Is(err, ErrTooMany) {
@@ -47,6 +50,9 @@ func TestRecordRunQueuesForLLM(t *testing.T) {
 	s, d = newInvDB(&invDB{hasRun: true})
 	if _, _, err := s.RecordRun(context.Background(), RunUpdate{Ref: testRef, RunID: "run-3", Status: RunQueued, Actor: carl}); err != nil || d.inserted[insertRunSQL] == nil {
 		t.Fatalf("a person's run must not need an empty incident: %v", err)
+	}
+	if d.unpinned != nil {
+		t.Fatal("a person's run must leave the queue pin alone")
 	}
 
 	s, d = newInvDB(&invDB{run: runRow(RunQueued, investigator), hasRun: true})
@@ -101,10 +107,10 @@ func TestOpenRunsOfAndUninvestigated(t *testing.T) {
 		t.Fatalf("open runs args = %v", args[openRunsOfSQL])
 	}
 	refs, err := s.Uninvestigated(context.Background(), time.Hour, 2)
-	if err != nil || !reflect.DeepEqual(refs, []string{testRef}) || !reflect.DeepEqual(args[uninvestigatedSQL], []any{2, 3600.0, MaxAutoAttempts}) {
+	if err != nil || !reflect.DeepEqual(refs, []string{testRef}) || !reflect.DeepEqual(args[uninvestigatedSQL], []any{3600.0, MaxAutoAttempts, 2}) {
 		t.Fatalf("uninvestigated: %v %v %v", refs, err, args[uninvestigatedSQL])
 	}
-	for _, want := range []string{"triage_state = 'new'", "state = 'open'", "NOT EXISTS (SELECT 1 FROM investigation_runs", "AND NOT " + neverStarted, ") < $3"} {
+	for _, want := range []string{"triage_state = 'new'", "state = 'open'", "NOT EXISTS (SELECT 1 FROM investigation_runs", "AND NOT " + neverStarted, ") < $2", "LEFT JOIN agent_queue_pins p", "ORDER BY p.position NULLS LAST, i.id DESC"} {
 		if !strings.Contains(uninvestigatedSQL, want) {
 			t.Errorf("uninvestigated SQL lacks %q", want)
 		}

@@ -70,6 +70,7 @@ type invDB struct {
 	notes       [][]any
 	inserted    map[string][]any
 	updated     []any
+	unpinned    []any
 }
 
 func (d *invDB) handler(sql string, a []any) ([][]any, error) {
@@ -105,6 +106,9 @@ func (d *invDB) handler(sql string, a []any) ([][]any, error) {
 			return nil, nil
 		}
 		return [][]any{{t0}}, nil
+	case deletePinSQL:
+		d.unpinned = a
+		return nil, nil
 	case updateRunSQL:
 		d.updated = a
 		return [][]any{{t0}}, nil

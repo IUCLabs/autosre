@@ -9,12 +9,13 @@ import (
 	"github.com/IUCLabs/autosre/internal/auth"
 )
 
-// Event kinds; a triage event is a transition, the rest are recorded in whatever state the incident is in.
+// Event kinds; a triage event is a transition, the rest (queue being a move in the agent queue) are recorded in whatever state the incident is in.
 const (
 	EventTriage         = "triage"
 	EventRun            = "run"
 	EventFinding        = "finding"
 	EventRecommendation = "recommendation"
+	EventQueue          = "queue"
 )
 
 // Run statuses; queued and running are open, succeeded and failed are final.
