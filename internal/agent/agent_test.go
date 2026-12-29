@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 
@@ -89,10 +90,19 @@ type fakeRunner struct {
 	prompt  string
 	block   bool
 	started chan struct{}
+	persona string
+	file    string
 }
 
 func (r *fakeRunner) Run(ctx context.Context, req llm.Request) (json.RawMessage, llm.Session, error) {
 	r.prompt = req.Prompt
+	if r.file = req.PersonaFile; r.file != "" {
+		b, err := os.ReadFile(r.file)
+		if err != nil {
+			return nil, llm.Session{}, err
+		}
+		r.persona = string(b)
+	}
 	s, err := llm.CompileSchema(req.Schema)
 	if err != nil {
 		return nil, llm.Session{}, err

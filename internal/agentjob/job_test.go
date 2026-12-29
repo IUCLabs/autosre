@@ -131,6 +131,14 @@ func TestJobSpec(t *testing.T) {
 	if _, ok := envMap(t, s.Job("run-1", "inc-00000000000000aa").Spec.Template.Spec.Containers[0])["AUTOSRE_LLM_MODEL"]; ok {
 		t.Fatal("an empty model must leave Claude Code's default")
 	}
+	if _, ok := env["AUTOSRE_AGENT_PERSONA_URL"]; ok {
+		t.Fatal("no persona url must set no persona env")
+	}
+	s = testSpec()
+	s.PersonaURL = "https://example.com/personas/sre.md"
+	if v := envMap(t, s.Job("run-1", "inc-00000000000000aa").Spec.Template.Spec.Containers[0])["AUTOSRE_AGENT_PERSONA_URL"].Value; v != s.PersonaURL {
+		t.Fatalf("persona env %q", v)
+	}
 }
 
 func TestResources(t *testing.T) {
