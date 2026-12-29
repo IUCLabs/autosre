@@ -291,6 +291,43 @@ func TestMoveInQueueConflicts(t *testing.T) {
 	}
 }
 
+// TestQueueLockOrder keeps every queue writer on one order, the queue state row before the incident row, so a move and an
+// automatic run serialise without deadlocking.
+func TestQueueLockOrder(t *testing.T) {
+	before := func(t *testing.T, log []string, first, then string) {
+		t.Helper()
+		i, j := slices.Index(log, first), slices.Index(log, then)
+		if i < 0 || j < 0 || i > j {
+			t.Fatalf("want %q before %q in %v", first, then, log)
+		}
+	}
+	m := newQueueModel(1, 2)
+	s, db := m.store()
+	if _, err := s.MoveInQueue(context.Background(), QueueMove{Ref: qref(1), Before: qref(2), MaxAge: time.Hour, Actor: queueApprover}); err != nil {
+		t.Fatal(err)
+	}
+	before(t, db.Log(), lockQueueSQL, lockIncidentSQL)
+
+	d := &invDB{}
+	d.inserted = map[string][]any{}
+	fdb := &pgfake.DB{Handler: d.handler}
+	if _, _, err := NewTriageStore(fdb).RecordRun(context.Background(), RunUpdate{Ref: testRef, RunID: "run-1", Status: RunQueued, Actor: auth.System, For: investigator}); err != nil {
+		t.Fatal(err)
+	}
+	before(t, fdb.Log(), shareQueueSQL, lockIncidentSQL)
+	if !strings.Contains(shareQueueSQL, "agent_queue_state FOR SHARE") || !strings.Contains(lockQueueSQL, "agent_queue_state FOR UPDATE") {
+		t.Fatal("an automatic run must share the lock a move takes for update")
+	}
+
+	fdb = &pgfake.DB{Handler: d.handler}
+	if _, _, err := NewTriageStore(fdb).RecordRun(context.Background(), RunUpdate{Ref: testRef, RunID: "run-2", Status: RunQueued, Actor: carl}); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(fdb.Log(), shareQueueSQL) {
+		t.Fatal("a person's run must not wait on the queue")
+	}
+}
+
 func TestQueueRead(t *testing.T) {
 	var args = map[string][]any{}
 	waiting := [][]any{

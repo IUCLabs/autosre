@@ -109,6 +109,8 @@ func (d *invDB) handler(sql string, a []any) ([][]any, error) {
 	case deletePinSQL:
 		d.unpinned = a
 		return nil, nil
+	case shareQueueSQL:
+		return nil, nil
 	case updateRunSQL:
 		d.updated = a
 		return [][]any{{t0}}, nil

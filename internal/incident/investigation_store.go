@@ -128,6 +128,11 @@ func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, er
 	var out Run
 	changed := false
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if u.For != (auth.Actor{}) {
+			if _, err := tx.Exec(ctx, shareQueueSQL); err != nil {
+				return err
+			}
+		}
 		inc, err := lockIncident(ctx, tx, u.Ref)
 		if err != nil {
 			return err

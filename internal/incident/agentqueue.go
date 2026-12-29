@@ -92,6 +92,10 @@ const queueVersionSQL = `SELECT version FROM agent_queue_state`
 
 const lockQueueSQL = `SELECT version FROM agent_queue_state FOR UPDATE`
 
+// shareQueueSQL holds off moves while an automatic run is queued, so a move never pins an incident whose run it cannot see
+// yet. Every writer takes the queue state row before any incident row.
+const shareQueueSQL = `SELECT 1 FROM agent_queue_state FOR SHARE`
+
 // queueIDsSQL is the whole waiting list a move splices, with whether each incident is pinned.
 const queueIDsSQL = `SELECT i.id, i.ref, p.position IS NOT NULL
 FROM incidents i LEFT JOIN agent_queue_pins p ON p.incident_id = i.id
@@ -187,8 +191,8 @@ type waitingEntry struct {
 	pinned bool
 }
 
-// MoveInQueue puts m.Ref in front of m.Before, or last, and pins it with every incident above it, so the order the
-// approver saw is the order stored. It returns the new version; ErrQueueChanged means m.Version is stale or either
+// MoveInQueue puts m.Ref in front of m.Before, or last, and pins it with whatever is above that slot when the move is
+// written, which can include an incident that arrived after the approver's read. It returns the new version; ErrQueueChanged means m.Version is stale or either
 // incident left the queue.
 func (s *TriageStore) MoveInQueue(ctx context.Context, m QueueMove) (int64, error) {
 	return s.changeQueue(ctx, m, func(list []waitingEntry, at int) ([]int64, string, error) {

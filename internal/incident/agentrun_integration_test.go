@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/IUCLabs/autosre/internal/auth"
 )
 
@@ -171,4 +173,93 @@ func TestIntegrationAgentQueue(t *testing.T) {
 		t.Fatalf("queue = %+v %v", q, err)
 	}
 	order(q2, q4, q3, q1)
+}
+
+// waitForLock waits until another connection is blocked on a lock while running a statement containing sql.
+func waitForLock(t *testing.T, db *pgxpool.Pool, sql string) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if scalar[int](t, db, `SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid() AND position($1 in query) > 0`, sql) > 0 {
+			return
+		}
+	}
+	t.Fatalf("nothing waited on a lock running %q", sql)
+}
+
+func TestIntegrationAgentQueueLockOrder(t *testing.T) {
+	srv := newPGServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	agent := auth.Actor{Name: "autosre-agent", Class: auth.ClassLLM}
+	ann := auth.Actor{Name: "ann", Class: auth.ClassHuman, Approver: true}
+	db := srv.db(t, pollerMigrations...)
+	s := NewTriageStore(db)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	const q1, q2, q3 = "inc-0000000000000e01", "inc-0000000000000e02", "inc-0000000000000e03"
+	id1 := seed(t, db, "fp-e1", StateOpen, now.Add(-3*time.Hour), nil, q1)
+	id2 := seed(t, db, "fp-e2", StateOpen, now.Add(-2*time.Hour), nil, q2)
+	seed(t, db, "fp-e3", StateOpen, now.Add(-time.Hour), nil, q3)
+	pinned := func() string {
+		t.Helper()
+		return scalar[string](t, db, `SELECT coalesce(string_agg(i.ref, ',' ORDER BY p.position), '') FROM agent_queue_pins p JOIN incidents i ON i.id = p.incident_id`)
+	}
+
+	move, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = move.Rollback(ctx) }()
+	var version int64
+	if err := move.QueryRow(ctx, lockQueueSQL).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := move.Exec(ctx, pinSQL, []int64{id1}, ann.Name, string(ann.Class), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	queued := make(chan error, 1)
+	go func() {
+		_, _, err := s.RecordRun(ctx, RunUpdate{Ref: q1, RunID: "run-e1", Status: RunQueued, Actor: auth.System, For: agent})
+		queued <- err
+	}()
+	waitForLock(t, db, shareQueueSQL)
+	if _, err := move.Exec(ctx, bumpQueueSQL); err != nil {
+		t.Fatal(err)
+	}
+	if err := move.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-queued; err != nil {
+		t.Fatal(err)
+	}
+	if got := pinned(); got != "" {
+		t.Fatalf("an automatic run queued during a move left the pin %q", got)
+	}
+
+	run, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = run.Rollback(ctx) }()
+	if _, err := run.Exec(ctx, shareQueueSQL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run.Exec(ctx, insertRunSQL, id2, "run-e2", agent.Name, string(agent.Class), nil, nil, RunQueued, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	version = scalar[int64](t, db, `SELECT version FROM agent_queue_state`)
+	moved := make(chan error, 1)
+	go func() {
+		_, err := s.MoveInQueue(ctx, QueueMove{Ref: q3, Version: version, MaxAge: 24 * time.Hour, Actor: ann})
+		moved <- err
+	}()
+	waitForLock(t, db, lockQueueSQL)
+	if err := run.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-moved; err != nil {
+		t.Fatal(err)
+	}
+	if got := pinned(); got != q3 {
+		t.Fatalf("a move waiting on a queued run pinned %q, want only %s", got, q3)
+	}
 }
