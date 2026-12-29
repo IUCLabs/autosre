@@ -1,4 +1,4 @@
-.PHONY: build test test-integration test-race lint vet fmt pre-commit docker ko run clean tidy check-go patch minor major vendor-bootstrap
+.PHONY: build test test-integration test-race lint vet fmt pre-commit docker docker-agent ko run clean tidy check-go patch minor major vendor-bootstrap
 
 MODULE  := github.com/IUCLabs/autosre
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "0.0.0-dev")
@@ -37,6 +37,9 @@ fmt: check-go
 
 pre-commit:
 	pre-commit run --all-files
+
+docker-agent:
+	docker build --build-arg VERSION=$(VERSION) --target agent -t autosre-agent:$(VERSION) .
 
 docker:
 	docker build --build-arg VERSION=$(VERSION) -t autosre:$(VERSION) .

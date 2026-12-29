@@ -41,3 +41,15 @@ jobs:
     with:
       push: false
       runs_on: ubuntu-latest
+
+  agent-image:
+    uses: IUCLabs/workflows/.github/workflows/container-image.yml@v0.2.0
+    # the called push job declares id-token: write; push: false never runs it
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      push: false
+      target: agent
+      test_target: agent-test
+      runs_on: ubuntu-latest
