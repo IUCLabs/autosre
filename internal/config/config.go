@@ -475,6 +475,9 @@ func applyGroupEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		if err := dec.Decode(&rules); err != nil {
 			return fmt.Errorf("invalid %sGROUP_RULES: want a JSON object of alertname to rule: %w", EnvPrefix, err)
 		}
+		if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			return fmt.Errorf("invalid %sGROUP_RULES: want a single JSON object, found trailing data", EnvPrefix)
+		}
 		cfg.GroupRules = rules
 	}
 	if err := envInt(lookup, "GROUP_MAX_SIZE", &cfg.GroupMaxSize); err != nil {
@@ -1113,8 +1116,8 @@ func (c Config) validateGroups() error {
 		return fmt.Errorf("group_rules may hold at most %d rules", maxGroupRules)
 	}
 	for _, name := range slices.Sorted(maps.Keys(c.GroupRules)) {
-		if strings.TrimSpace(name) == "" {
-			return errors.New("group_rules keys must be alertnames")
+		if name == "" || strings.TrimSpace(name) != name {
+			return fmt.Errorf("group_rules keys must be alertnames without surrounding whitespace, got %q", name)
 		}
 		if err := c.GroupRules[name].Validate(); err != nil {
 			return fmt.Errorf("group_rules[%s]: %w", name, err)
@@ -1128,6 +1131,9 @@ func (c Config) validateGroups() error {
 	}
 	if c.GroupSettle < minDuration || c.GroupSettle > maxGroupSettle {
 		return fmt.Errorf("group_settle must be between %s and %s, got %s", minDuration, maxGroupSettle, c.GroupSettle)
+	}
+	if c.GroupSettle >= c.GroupJoinWindow {
+		return fmt.Errorf("group_settle must be less than group_join_window (%s), got %s", c.GroupJoinWindow, c.GroupSettle)
 	}
 	return nil
 }

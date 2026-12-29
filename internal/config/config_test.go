@@ -977,6 +977,18 @@ func TestGroupSettings(t *testing.T) {
 	}
 }
 
+func TestGroupBoundaries(t *testing.T) {
+	cfg, err := Load(writeFile(t, "group_join_window: 1m\ngroup_settle: 59s\n"), env(map[string]string{
+		"AUTOSRE_GROUP_RULES": "{\"A\":{\"disabled\":true}}\n \t",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GroupSettle != 59*time.Second || !reflect.DeepEqual(cfg.GroupRules, map[string]incident.GroupRule{"A": {Disabled: true}}) {
+		t.Fatalf("boundaries not applied: %+v", cfg)
+	}
+}
+
 func TestGroupDefaultIgnoreNotShared(t *testing.T) {
 	cfg := Default()
 	cfg.GroupIgnoreLabels[0] = "changed"
@@ -991,29 +1003,35 @@ func TestGroupInvalid(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		"by and ignore":       {file: "group_rules:\n  X:\n    by: [a]\n    ignore: [b]\n", want: "group_rules[X]"},
-		"by and disabled":     {file: "group_rules:\n  X:\n    by: [a]\n    disabled: true\n", want: "group_rules[X]"},
-		"empty rule":          {file: "group_rules:\n  X: {}\n", want: "group_rules[X]"},
-		"disabled false only": {file: "group_rules:\n  X:\n    disabled: false\n", want: "group_rules[X]"},
-		"bad by label":        {file: "group_rules:\n  X:\n    by: [bad-name]\n", want: "group_rules[X]"},
-		"unknown rule key":    {file: "group_rules:\n  X:\n    group_by: [a]\n", want: "group_by"},
-		"blank alertname":     {file: "group_rules:\n  \" \":\n    disabled: true\n", want: "group_rules keys"},
-		"bad ignore label":    {file: "group_ignore_labels: [\"0x\"]\n", want: "group_ignore_labels[0]"},
-		"ignore alertname":    {file: "group_ignore_labels: [host, alertname]\n", want: "group_ignore_labels[1]"},
-		"bad ignore env":      {env: map[string]string{"AUTOSRE_GROUP_IGNORE_LABELS": "host,a.b"}, want: "group_ignore_labels[1]"},
-		"short join":          {file: "group_join_window: 30s\n", want: "group_join_window"},
-		"long join":           {file: "group_join_window: 200h\n", want: "group_join_window"},
-		"size one":            {file: "group_max_size: 1\n", want: "group_max_size"},
-		"huge size":           {file: "group_max_size: 100000\n", want: "group_max_size"},
-		"zero settle":         {file: "group_settle: 0s\n", want: "group_settle"},
-		"long settle":         {file: "group_settle: 2h\n", want: "group_settle"},
-		"bad enabled env":     {env: map[string]string{"AUTOSRE_GROUP_ENABLED": "maybe"}, want: "AUTOSRE_GROUP_ENABLED"},
-		"bad size env":        {env: map[string]string{"AUTOSRE_GROUP_MAX_SIZE": "lots"}, want: "AUTOSRE_GROUP_MAX_SIZE"},
-		"bad join env":        {env: map[string]string{"AUTOSRE_GROUP_JOIN_WINDOW": "soon"}, want: "AUTOSRE_GROUP_JOIN_WINDOW"},
-		"bad settle env":      {env: map[string]string{"AUTOSRE_GROUP_SETTLE": "soon"}, want: "AUTOSRE_GROUP_SETTLE"},
-		"bad rules env":       {env: map[string]string{"AUTOSRE_GROUP_RULES": "[1]"}, want: "AUTOSRE_GROUP_RULES"},
-		"unknown rules env":   {env: map[string]string{"AUTOSRE_GROUP_RULES": `{"X":{"group_by":["a"]}}`}, want: "AUTOSRE_GROUP_RULES"},
-		"invalid rules env":   {env: map[string]string{"AUTOSRE_GROUP_RULES": `{"X":{}}`}, want: "group_rules[X]"},
+		"by and ignore":        {file: "group_rules:\n  X:\n    by: [a]\n    ignore: [b]\n", want: "group_rules[X]"},
+		"by and disabled":      {file: "group_rules:\n  X:\n    by: [a]\n    disabled: true\n", want: "group_rules[X]"},
+		"empty rule":           {file: "group_rules:\n  X: {}\n", want: "group_rules[X]"},
+		"disabled false only":  {file: "group_rules:\n  X:\n    disabled: false\n", want: "group_rules[X]"},
+		"bad by label":         {file: "group_rules:\n  X:\n    by: [bad-name]\n", want: "group_rules[X]"},
+		"unknown rule key":     {file: "group_rules:\n  X:\n    group_by: [a]\n", want: "group_by"},
+		"blank alertname":      {file: "group_rules:\n  \" \":\n    disabled: true\n", want: "group_rules keys"},
+		"bad ignore label":     {file: "group_ignore_labels: [\"0x\"]\n", want: "group_ignore_labels[0]"},
+		"ignore alertname":     {file: "group_ignore_labels: [host, alertname]\n", want: "group_ignore_labels[1]"},
+		"bad ignore env":       {env: map[string]string{"AUTOSRE_GROUP_IGNORE_LABELS": "host,a.b"}, want: "group_ignore_labels[1]"},
+		"short join":           {file: "group_join_window: 30s\n", want: "group_join_window"},
+		"long join":            {file: "group_join_window: 200h\n", want: "group_join_window"},
+		"size one":             {file: "group_max_size: 1\n", want: "group_max_size"},
+		"huge size":            {file: "group_max_size: 100000\n", want: "group_max_size"},
+		"zero settle":          {file: "group_settle: 0s\n", want: "group_settle"},
+		"long settle":          {file: "group_settle: 2h\n", want: "group_settle"},
+		"bad enabled env":      {env: map[string]string{"AUTOSRE_GROUP_ENABLED": "maybe"}, want: "AUTOSRE_GROUP_ENABLED"},
+		"bad size env":         {env: map[string]string{"AUTOSRE_GROUP_MAX_SIZE": "lots"}, want: "AUTOSRE_GROUP_MAX_SIZE"},
+		"bad join env":         {env: map[string]string{"AUTOSRE_GROUP_JOIN_WINDOW": "soon"}, want: "AUTOSRE_GROUP_JOIN_WINDOW"},
+		"bad settle env":       {env: map[string]string{"AUTOSRE_GROUP_SETTLE": "soon"}, want: "AUTOSRE_GROUP_SETTLE"},
+		"bad rules env":        {env: map[string]string{"AUTOSRE_GROUP_RULES": "[1]"}, want: "AUTOSRE_GROUP_RULES"},
+		"unknown rules env":    {env: map[string]string{"AUTOSRE_GROUP_RULES": `{"X":{"group_by":["a"]}}`}, want: "AUTOSRE_GROUP_RULES"},
+		"invalid rules env":    {env: map[string]string{"AUTOSRE_GROUP_RULES": `{"X":{}}`}, want: "group_rules[X]"},
+		"padded alertname":     {file: "group_rules:\n  \" HostDown\":\n    disabled: true\n", want: "group_rules keys"},
+		"padded alertname env": {env: map[string]string{"AUTOSRE_GROUP_RULES": `{"HostDown ":{"disabled":true}}`}, want: "group_rules keys"},
+		"settle past join":     {file: "group_join_window: 1m\ngroup_settle: 1h\n", want: "group_settle must be less than group_join_window"},
+		"settle equals join":   {file: "group_join_window: 1m\ngroup_settle: 1m\n", want: "group_settle must be less than group_join_window"},
+		"trailing rules env":   {env: map[string]string{"AUTOSRE_GROUP_RULES": `{"A":{"disabled":true}} junk`}, want: "AUTOSRE_GROUP_RULES"},
+		"second object env":    {env: map[string]string{"AUTOSRE_GROUP_RULES": `{"A":{"disabled":true}}{}`}, want: "AUTOSRE_GROUP_RULES"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

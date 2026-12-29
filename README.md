@@ -60,10 +60,10 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `storm_global_limit` | `AUTOSRE_STORM_GLOBAL_LIMIT` | `20` (1 to 10000); new incidents overall in any `storm_window` |
 | `group_enabled` | `AUTOSRE_GROUP_ENABLED` | `false`; turns on [incident grouping](#incident-grouping) (not wired up yet) |
 | `group_ignore_labels` | `AUTOSRE_GROUP_IGNORE_LABELS` (comma-separated) | `instance, host, hostname, node, pod, container, endpoint`; label names left out of the default group key; never `alertname` |
-| `group_rules` | `AUTOSRE_GROUP_RULES` (JSON object) | empty; `alertname` to a rule with exactly one of `by: [labels]`, `ignore: [labels]` (added to `group_ignore_labels`) or `disabled: true` |
+| `group_rules` | `AUTOSRE_GROUP_RULES` (JSON object) | empty; exact `alertname` (no surrounding whitespace) to a rule with exactly one of `by: [labels]`, `ignore: [labels]` (added to `group_ignore_labels`) or `disabled: true` |
 | `group_join_window` | `AUTOSRE_GROUP_JOIN_WINDOW` | `24h` (`1m` to `168h`); how long a group takes new incidents |
 | `group_max_size` | `AUTOSRE_GROUP_MAX_SIZE` | `100` (2 to 10000); most incidents in one group |
-| `group_settle` | `AUTOSRE_GROUP_SETTLE` | `2m` (`1s` to `1h`); wait after a group opens so its first members land together |
+| `group_settle` | `AUTOSRE_GROUP_SETTLE` | `2m` (`1s` to `1h`, less than `group_join_window`); wait after a group opens so its first members land together |
 | `github_app_id` | `AUTOSRE_GITHUB_APP_ID` | empty (GitHub provider off; with no provider the writer and API are off); the App's numeric ID or client ID |
 | `github_installation_id` | `AUTOSRE_GITHUB_INSTALLATION_ID` | unset; required with `github_app_id` |
 | `github_private_key_file` | `AUTOSRE_GITHUB_PRIVATE_KEY_FILE` | unset; path to the App's PEM key |
