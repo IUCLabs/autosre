@@ -1,3 +1,4 @@
+{{define "head"}}{{if .Draggable}}<script src="{{asset "queue.js"}}" defer></script>{{end}}{{end}}
 {{define "main"}}
 <h1>Agent queue</h1>
 {{if .Disabled}}
@@ -12,7 +13,8 @@
 
 <h2 id="waiting">Waiting</h2>
 {{if .Rows}}
-<ol class="queue list-group list-group-numbered" aria-labelledby="waiting">
+{{if .Draggable}}<p class="muted" id="queue-drag-hint" hidden>You can drag a waiting incident to a new place in the queue; the Top, Up and Down buttons make the same moves from the keyboard or a touch screen.</p>
+{{end}}<ol class="queue list-group list-group-numbered" aria-labelledby="waiting"{{if .Draggable}} aria-describedby="queue-drag-hint" data-reorder{{if .Queue.WaitingTruncated}} data-truncated{{end}}{{end}}>
 {{range .Rows}}<li class="list-group-item queue-item" data-ref="{{.Ref}}">
 <div class="queue-info">
 <a class="text-nowrap" href="/incidents/{{.Ref}}">{{.Ref}}</a>
@@ -32,7 +34,13 @@
 </form>{{end}}
 </li>
 {{end}}</ol>
-{{if .Queue.WaitingTruncated}}<p class="muted">Only the first {{len .Rows}} waiting incidents are shown; more are waiting behind them.</p>{{end}}
+{{if .Draggable}}<form id="queue-drop" method="post" action="/queue/move" hidden>
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="expected_version" value="{{.Queue.Version}}">
+<input type="hidden" name="ref" value="">
+<input type="hidden" name="before" value="">
+</form>
+{{end}}{{if .Queue.WaitingTruncated}}<p class="muted">Only the first {{len .Rows}} waiting incidents are shown; more are waiting behind them.</p>{{end}}
 {{else}}
 <p class="empty">No incidents are waiting.</p>
 {{end}}
