@@ -13,9 +13,9 @@ main:focus { outline: none; }
   .content { padding: 1.5rem 2rem 3rem; }
 }
 
-/* Without JavaScript the toggler is a plain link to #sidebar, so the offcanvas opens on :target. */
+/* Without JavaScript the toggler is a plain link to #sidebar, so the offcanvas opens on :target; once wiki.js marks html.js, Bootstrap alone opens it. */
 @media (max-width: 767.98px) {
-  .offcanvas-md:target { visibility: visible; transform: none; }
+  html:not(.js) .offcanvas-md:target { visibility: visible; transform: none; }
 }
 
 .ref { font: .9rem var(--bs-font-monospace); color: var(--bs-secondary-color); font-weight: 400; }

@@ -59,6 +59,9 @@ BOOTSTRAP_TGZ     := bin/bootstrap-$(BOOTSTRAP_VERSION).tgz
 WIKI_VENDOR       := internal/wiki/static/vendor
 
 # Refreshes the wiki's vendored Bootstrap CSS and JS bundle from the pinned npm tarball.
+# The bundle embeds Popper, whose licence is not in Bootstrap's tarball: $(WIKI_VENDOR)/popper-LICENSE is
+# committed as package/LICENSE.md of @popperjs/core 2.11.8 (Bootstrap 5.3.9's ^2.11.8 dependency), from
+# https://registry.npmjs.org/@popperjs/core/-/core-2.11.8.tgz (sha256 8e09bdfa912035668e62cea61321bce27cbd011b85672055db25d271bd63af49).
 vendor-bootstrap:
 	@mkdir -p bin/bootstrap $(WIKI_VENDOR)
 	curl -fsSL -o $(BOOTSTRAP_TGZ) $(BOOTSTRAP_URL)

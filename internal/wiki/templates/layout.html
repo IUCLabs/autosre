@@ -9,13 +9,14 @@
 <link rel="stylesheet" href="{{asset "vendor/bootstrap-5.3.9.min.css"}}">
 <link rel="stylesheet" href="{{asset "style.css"}}">
 <script src="{{asset "vendor/bootstrap-5.3.9.bundle.min.js"}}" defer></script>
+<script src="{{asset "wiki.js"}}" defer></script>
 </head>
 <body>
 <a class="skip-link visually-hidden-focusable" href="#main">Skip to content</a>
 <header class="topbar navbar sticky-top bg-body-tertiary border-bottom d-md-none">
 <div class="container-fluid">
 <a class="navbar-brand fw-semibold" href="/incidents">autosre</a>
-<a class="navbar-toggler" href="#sidebar" role="button" data-bs-toggle="offcanvas" data-bs-target="#sidebar" aria-controls="sidebar" aria-label="Open navigation"><span class="navbar-toggler-icon"></span></a>
+<a class="navbar-toggler" href="#sidebar" data-bs-toggle="offcanvas" data-bs-target="#sidebar" aria-controls="sidebar" aria-label="Open navigation"><span class="navbar-toggler-icon"></span></a>
 </div>
 </header>
 <div class="app d-md-flex">
@@ -23,7 +24,7 @@
 <div class="offcanvas-md offcanvas-start bg-body-tertiary" tabindex="-1" id="sidebar" aria-labelledby="sidebar-title">
 <div class="offcanvas-header border-bottom">
 <p class="offcanvas-title h5 mb-0" id="sidebar-title">autosre</p>
-<a class="btn-close" href="#" role="button" data-bs-dismiss="offcanvas" data-bs-target="#sidebar" aria-label="Close navigation"></a>
+<a class="btn-close" href="#" data-bs-dismiss="offcanvas" data-bs-target="#sidebar" aria-label="Close navigation"></a>
 </div>
 <div class="offcanvas-body d-flex flex-column gap-3 p-3">
 <a class="brand d-none d-md-block fs-5 fw-semibold text-body-emphasis text-decoration-none" href="/incidents">autosre</a>
@@ -33,7 +34,7 @@
 <li class="nav-item"><a class="nav-link{{if eq .Nav "issues"}} active{{end}}" href="/issues"{{if eq .Nav "issues"}} aria-current="page"{{end}}>Issues</a></li>
 </ul>
 </nav>
-<form class="sidebar-search" method="get" action="/incidents" role="search">
+<form class="sidebar-search" method="get" action="/incidents" role="search" aria-label="Search incidents">
 <label class="form-label small text-body-secondary" for="sidebar-q">Search incidents</label>
 <div class="input-group input-group-sm">
 <input class="form-control" type="search" id="sidebar-q" name="q" maxlength="200" placeholder="ref or text">
