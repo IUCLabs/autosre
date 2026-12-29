@@ -60,6 +60,12 @@
     }
   });
 
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) {
+      choose(stored());
+    }
+  });
+
   document.addEventListener('DOMContentLoaded', () => {
     show(current);
     for (const button of document.querySelectorAll('[data-theme-value]')) {

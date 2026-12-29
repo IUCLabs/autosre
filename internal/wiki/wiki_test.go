@@ -744,6 +744,8 @@ func TestThemeScriptFollowsOSAndStoredChoice(t *testing.T) {
 		"localStorage.getItem(key)",
 		"addEventListener('click'",
 		"setAttribute('aria-pressed'",
+		"addEventListener('pageshow'",
+		"event.persisted",
 	} {
 		if !strings.Contains(js, s) {
 			t.Errorf("theme.js lacks %q", s)
@@ -756,8 +758,10 @@ func TestThemeScriptFollowsOSAndStoredChoice(t *testing.T) {
 	}
 }
 
-// Bootstrap 5.3's .btn-outline-secondary and .link-secondary keep #6c757d in dark mode (2.84:1 on the sidebar), so
-// style.css must swap them to theme-aware colours under data-bs-theme=dark only. Triage move buttons put tone text
+// Bootstrap 5.3's .btn-outline-secondary and .link-secondary use #6c757d: 2.84:1 on the dark sidebar and 4.45:1 on
+// the light one, so style.css darkens them to gray-700 (7.76:1) and swaps them to theme-aware colours under
+// data-bs-theme=dark. Bootstrap's translucent focus rings fall under 3:1 in both themes, so every focusable control
+// gets an opaque primary-text-emphasis outline instead (12.81:1 light, 5.51:1 dark on the sidebar). Triage move buttons put tone text
 // on the tone border colour when hovered, focused or pressed (3.19:1 for warning), so dark mode keeps the tone
 // background there and marks the state with the border and a focus outline instead.
 func TestDarkModeSecondaryControlsUseThemeColours(t *testing.T) {
@@ -768,14 +772,18 @@ func TestDarkModeSecondaryControlsUseThemeColours(t *testing.T) {
 		"[data-bs-theme=dark] .moves .btn { --bs-btn-hover-color: var(--bs-emphasis-color); --bs-btn-hover-bg: var(--tone-bg, var(--bs-tertiary-bg));",
 		"--bs-btn-active-color: var(--bs-emphasis-color); --bs-btn-active-bg: var(--tone-bg, var(--bs-tertiary-bg));",
 		"[data-bs-theme=dark] .moves .btn:focus-visible { outline: 2px solid var(--tone-fg, var(--bs-emphasis-color));",
+		".btn-outline-secondary { --bs-btn-color: var(--bs-gray-700); }",
+		".link-secondary { color: var(--bs-gray-700) !important;",
+		"a:focus-visible, .btn:focus-visible, .btn-close:focus-visible, .nav-link:focus-visible, .navbar-toggler:focus-visible, .form-control:focus-visible, .form-select:focus-visible, .form-check-input:focus-visible { outline: 2px solid var(--bs-primary-text-emphasis); outline-offset: 2px; box-shadow: none; }",
+		".table thead th {",
 	} {
 		if !strings.Contains(css, s) {
 			t.Errorf("style.css lacks dark-mode override %q", s)
 		}
 	}
 	for _, line := range strings.Split(css, "\n") {
-		if (strings.Contains(line, ".btn-outline-secondary") || strings.Contains(line, ".link-secondary")) && !strings.HasPrefix(line, "[data-bs-theme=dark] ") {
-			t.Errorf("secondary override not scoped to dark mode: %s", line)
+		if strings.Contains(line, "--bs-secondary-color") && (strings.Contains(line, ".btn-outline-secondary") || strings.Contains(line, ".link-secondary")) && !strings.HasPrefix(line, "[data-bs-theme=dark] ") {
+			t.Errorf("secondary-colour override not scoped to dark mode: %s", line)
 		}
 		if strings.HasPrefix(line, "[data-bs-theme=dark] .moves") && strings.Contains(line, "bg: var(--tone-border") {
 			t.Errorf("dark-mode move button state uses the tone border as background: %s", line)
