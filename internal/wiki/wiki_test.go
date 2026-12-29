@@ -137,8 +137,50 @@ func checkHeaders(t *testing.T, w *httptest.ResponseRecorder, cache string) {
 			t.Errorf("%s = %q, want %q", k, got, v)
 		}
 	}
-	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors 'none'") || strings.Contains(csp, "script-src") {
+	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors 'none'") || !strings.Contains(csp, "script-src 'self';") || strings.Contains(csp, "unsafe") {
 		t.Errorf("csp = %q", csp)
+	}
+}
+
+// The only script the wiki may run is its own files: no inline script, eval, other origins or data: URLs.
+func TestCSPAllowsOnlySelfScripts(t *testing.T) {
+	var found []string
+	for _, d := range strings.Split(SecurityHeaders["Content-Security-Policy"], ";") {
+		d = strings.TrimSpace(d)
+		if name, _, _ := strings.Cut(d, " "); name == "script-src" || strings.HasPrefix(name, "script-src-") {
+			found = append(found, d)
+		}
+	}
+	if !slices.Equal(found, []string{"script-src 'self'"}) {
+		t.Fatalf("script directives = %q", found)
+	}
+	if !strings.HasPrefix(SecurityHeaders["Content-Security-Policy"], "default-src 'none';") {
+		t.Fatal("default-src is no longer 'none'")
+	}
+}
+
+// scriptTag is the deferred script tag for an embedded script at its current version.
+func scriptTag(t *testing.T, name string) string {
+	t.Helper()
+	sum := sha256.Sum256(mustRead(t, "static/"+name))
+	return `<script src="/static/` + name + `?v=` + hex.EncodeToString(sum[:6]) + `" defer></script>`
+}
+
+// checkOwnScripts asserts a page carries only the vendored Bootstrap bundle and wiki.js after it, each once.
+func checkOwnScripts(t *testing.T, body string) {
+	t.Helper()
+	rest := body
+	for _, name := range []string{"vendor/bootstrap-5.3.9.bundle.min.js", "wiki.js"} {
+		tag := scriptTag(t, name)
+		before, after, ok := strings.Cut(rest, tag)
+		if !ok || strings.Contains(after, tag) || strings.Contains(before, "<script") {
+			t.Errorf("page lacks %s once, in order, with no other script before it", tag)
+			return
+		}
+		rest = after
+	}
+	if strings.Contains(rest, "<script") {
+		t.Error("page carries a script other than the bundle and wiki.js")
 	}
 }
 
@@ -157,8 +199,11 @@ func TestCSPAllowsDataOnlyForImages(t *testing.T) {
 	}
 }
 
-// vendoredCSS pins the file make vendor-bootstrap extracts; refresh it only with that target.
-const vendoredCSS = "9caac977a0af0c2229abd397eee3345899c4020da2a1a0b711c1cc543fe3719d"
+// vendoredCSS and vendoredJS pin the files make vendor-bootstrap extracts; refresh them only with that target.
+const (
+	vendoredCSS = "9caac977a0af0c2229abd397eee3345899c4020da2a1a0b711c1cc543fe3719d"
+	vendoredJS  = "4ad2ad30a7df1fa0a615c4cfeb1aeffbe92019a8dff0262c99464acbd56dca5c"
+)
 
 func TestVendoredBootstrapIsPinned(t *testing.T) {
 	b, err := staticFS.ReadFile("static/vendor/bootstrap-5.3.9.min.css")
@@ -168,8 +213,18 @@ func TestVendoredBootstrapIsPinned(t *testing.T) {
 	if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != vendoredCSS {
 		t.Fatalf("vendored bootstrap css sha256 = %x", sum)
 	}
+	b, err = staticFS.ReadFile("static/vendor/bootstrap-5.3.9.bundle.min.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != vendoredJS {
+		t.Fatalf("vendored bootstrap js sha256 = %x", sum)
+	}
 	if l, err := staticFS.ReadFile("static/vendor/bootstrap-LICENSE"); err != nil || !bytes.Contains(l, []byte("The MIT License")) {
 		t.Fatalf("bootstrap license missing: %v", err)
+	}
+	if l, err := staticFS.ReadFile("static/vendor/popper-LICENSE"); err != nil || !bytes.Contains(l, []byte("The MIT License")) || !bytes.Contains(l, []byte("Copyright (c) 2019 Federico Zivolo")) {
+		t.Fatalf("popper license missing: %v", err)
 	}
 }
 
@@ -177,12 +232,17 @@ func TestStaticAssetsAreVersionedAndCached(t *testing.T) {
 	f := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.ListResponse{}))
 	page := f.get(t, "/incidents", userTok)
 	checkSecurityHeaders(t, page)
-	for _, name := range []string{"style.css", "vendor/bootstrap-5.3.9.min.css"} {
+	for name, ctype := range map[string]string{
+		"style.css":                            "text/css; charset=utf-8",
+		"vendor/bootstrap-5.3.9.min.css":       "text/css; charset=utf-8",
+		"vendor/bootstrap-5.3.9.bundle.min.js": "text/javascript; charset=utf-8",
+		"wiki.js":                              "text/javascript; charset=utf-8",
+	} {
 		want := mustRead(t, "static/"+name)
 		sum := sha256.Sum256(want)
 		versioned := "/static/" + name + "?v=" + hex.EncodeToString(sum[:6])
 		w := f.get(t, versioned, "")
-		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/css; charset=utf-8" || !bytes.Equal(w.Body.Bytes(), want) {
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != ctype || !bytes.Equal(w.Body.Bytes(), want) {
 			t.Fatalf("%s: %d %q", versioned, w.Code, w.Header().Get("Content-Type"))
 		}
 		checkHeaders(t, w, "public, max-age=31536000, immutable")
@@ -194,10 +254,17 @@ func TestStaticAssetsAreVersionedAndCached(t *testing.T) {
 			checkSecurityHeaders(t, w)
 		}
 	}
-	sum := sha256.Sum256(mustRead(t, "static/style.css"))
-	if link := `<link rel="stylesheet" href="/static/style.css?v=` + hex.EncodeToString(sum[:6]) + `">`; !strings.Contains(page.Body.String(), link) {
-		t.Fatalf("page lacks %s", link)
+	body := page.Body.String()
+	for _, name := range []string{"vendor/bootstrap-5.3.9.min.css", "style.css"} {
+		sum := sha256.Sum256(mustRead(t, "static/"+name))
+		if link := `<link rel="stylesheet" href="/static/` + name + `?v=` + hex.EncodeToString(sum[:6]) + `">`; !strings.Contains(body, link) {
+			t.Fatalf("page lacks %s", link)
+		}
 	}
+	if strings.Index(body, "bootstrap-5.3.9.min.css") > strings.Index(body, "style.css") {
+		t.Fatal("style.css must load after bootstrap to override it")
+	}
+	checkOwnScripts(t, body)
 }
 
 func TestAssetURLRefusesUnknownAssets(t *testing.T) {
@@ -209,7 +276,7 @@ func TestAssetURLRefusesUnknownAssets(t *testing.T) {
 	if _, err := h.assetURL("vendor/bootstrap-LICENSE"); err == nil {
 		t.Fatal("named an asset outside the allowlist")
 	}
-	for _, name := range []string{"style.css", "vendor/bootstrap-5.3.9.min.css"} {
+	for _, name := range []string{"style.css", "vendor/bootstrap-5.3.9.min.css", "vendor/bootstrap-5.3.9.bundle.min.js", "wiki.js"} {
 		sum := sha256.Sum256(mustRead(t, "static/"+name))
 		got, err := h.assetURL(name)
 		if want := "/static/" + name + "?v=" + hex.EncodeToString(sum[:6]); err != nil || got != want {
@@ -529,7 +596,7 @@ func TestStaticRootAndUnknownPaths(t *testing.T) {
 	if w := f.get(t, "/", userTok); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/incidents" {
 		t.Fatalf("root: %d %q", w.Code, w.Header().Get("Location"))
 	}
-	for _, p := range []string{"/static/", "/static/x.css", "/static/style.css/", "/static/vendor/", "/static/vendor/bootstrap-LICENSE", "/static/vendor/bootstrap.min.css"} {
+	for _, p := range []string{"/static/", "/static/x.css", "/static/style.css/", "/static/vendor/", "/static/vendor/bootstrap-LICENSE", "/static/vendor/popper-LICENSE", "/static/wiki.js/", "/static/vendor/bootstrap.min.css", "/static/vendor/bootstrap.bundle.min.js"} {
 		if w := f.get(t, p, ""); w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), `href="style.css"`) {
 			t.Fatalf("%s: %d\n%s", p, w.Code, w.Body)
 		}
@@ -546,9 +613,11 @@ func TestStaticRootAndUnknownPaths(t *testing.T) {
 	if w.Code != http.StatusMethodNotAllowed || f.api.count() != 0 {
 		t.Fatalf("post: %d, api calls %d", w.Code, f.api.count())
 	}
-	if w := f.get(t, "/incidents", userTok); strings.Contains(w.Body.String(), "<script") || strings.Contains(w.Body.String(), "method=\"post\"") {
-		t.Fatal("page carries script or a mutating form")
+	w = f.get(t, "/incidents", userTok)
+	if strings.Contains(w.Body.String(), "method=\"post\"") {
+		t.Fatal("page carries a mutating form")
 	}
+	checkOwnScripts(t, w.Body.String())
 }
 
 func TestNewClientRejectsBadSettings(t *testing.T) {
@@ -575,5 +644,90 @@ func TestErrorMessageShapes(t *testing.T) {
 	}
 	if got := errorMessage([]byte(`{"error":"` + strings.Repeat("é", 600) + `","field":"q"}`)); len([]rune(got)) != 500 {
 		t.Errorf("long message not cut to 500 runes: %d", len([]rune(got)))
+	}
+}
+
+// Every page shares the sidebar layout: one main nav marking the current section, an offcanvas for narrow
+// screens whose toggler still works as a link without JavaScript, a skip link and responsive tables.
+func TestLayoutSidebarAndMobileNav(t *testing.T) {
+	incidents := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.ListResponse{Incidents: []incident.View{view(ref)}}))
+	detail := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.DetailResponse{Incident: view(ref)}))
+	issues := newFixture(t, time.Second, jsonReply(http.StatusOK, issueapi.ListResponse{Issues: []issue.Summary{
+		{Ref: "iss-00000000000000a1", State: "held", Target: "github:IUCLabs/autosre", Title: "t", IncidentRef: ref, CreatedAt: t0, UpdatedAt: t0},
+	}}))
+	for _, tc := range []struct {
+		name, body, active string
+	}{
+		{"incidents", incidents.get(t, "/incidents", userTok).Body.String(), "incidents"},
+		{"incident", detail.get(t, "/incidents/"+ref, userTok).Body.String(), "incidents"},
+		{"issues", issues.get(t, "/issues", userTok).Body.String(), "issues"},
+		{"error", incidents.get(t, "/nope", userTok).Body.String(), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := tc.body
+			for _, s := range []string{
+				`<meta name="viewport" content="width=device-width, initial-scale=1">`,
+				`<a class="skip-link visually-hidden-focusable" href="#main">Skip to content</a>`,
+				`<main id="main" class="content flex-grow-1" tabindex="-1">`,
+				`<nav aria-label="Main">`,
+				`<div class="offcanvas-md offcanvas-start bg-body-tertiary" tabindex="-1" id="sidebar" aria-labelledby="sidebar-title">`,
+				`<a class="navbar-toggler" href="#sidebar" data-bs-toggle="offcanvas" data-bs-target="#sidebar" aria-controls="sidebar" aria-label="Open navigation">`,
+				`<a class="btn-close" href="#" data-bs-dismiss="offcanvas" data-bs-target="#sidebar" aria-label="Close navigation"></a>`,
+				`<form class="sidebar-search" method="get" action="/incidents" role="search" aria-label="Search incidents">`,
+				`href="/oauth2/sign_out?rd=/">Sign out</a>`,
+			} {
+				if n := strings.Count(body, s); n != 1 {
+					t.Errorf("page has %d of %q", n, s)
+				}
+			}
+			for _, sec := range []struct{ name, text string }{{"incidents", "Incidents"}, {"issues", "Issues"}} {
+				active := `<a class="nav-link active" href="/` + sec.name + `" aria-current="page">` + sec.text + `</a>`
+				plain := `<a class="nav-link" href="/` + sec.name + `">` + sec.text + `</a>`
+				want, other := plain, active
+				if sec.name == tc.active {
+					want, other = active, plain
+				}
+				if !strings.Contains(body, want) || strings.Contains(body, other) {
+					t.Errorf("nav lacks %q", want)
+				}
+			}
+			if n := strings.Count(body, "aria-current="); (tc.active == "" && n != 0) || (tc.active != "" && n != 1) {
+				t.Errorf("aria-current appears %d times", n)
+			}
+			if tables := strings.Count(body, "<table"); tables == 0 && tc.active != "" || tables != strings.Count(body, `<div class="table-responsive">`) {
+				t.Errorf("%d tables, not each wrapped in .table-responsive", tables)
+			}
+			if strings.Contains(body, `role="button"`) {
+				t.Error("a link claims role=button, which Space would not activate")
+			}
+			if n, labelled := strings.Count(body, `role="search"`), strings.Count(body, `role="search" aria-label="`); n != labelled {
+				t.Errorf("%d search landmarks, %d labelled", n, labelled)
+			}
+			if tc.name == "incidents" && !strings.Contains(body, `role="search" aria-label="Filter incidents">`) {
+				t.Error("incident filters lack their landmark label")
+			}
+			checkOwnScripts(t, body)
+		})
+	}
+}
+
+// With JavaScript, Bootstrap owns the offcanvas: wiki.js marks html.js and drops a #sidebar hash, and the
+// no-JavaScript :target fallback applies only without html.js, so a stale #sidebar cannot pin the menu open.
+func TestSidebarTargetFallbackOnlyWithoutJS(t *testing.T) {
+	css := string(mustRead(t, "static/style.css"))
+	if n := strings.Count(css, ":target {"); n != 1 || !strings.Contains(css, "html:not(.js) .offcanvas-md:target {") {
+		t.Fatalf("style.css :target rule not scoped to html:not(.js) (%d :target rules)", n)
+	}
+	js := string(mustRead(t, "static/wiki.js"))
+	for _, s := range []string{`if (window.bootstrap) {`, `document.documentElement.classList.add("js")`, `location.hash === "#sidebar"`, `history.replaceState(`} {
+		if !strings.Contains(js, s) {
+			t.Errorf("wiki.js lacks %s", s)
+		}
+	}
+	guard := strings.Index(js, `if (window.bootstrap) {`)
+	for _, s := range []string{`classList.add("js")`, `location.hash === "#sidebar"`} {
+		if i := strings.Index(js, s); guard < 0 || i < guard {
+			t.Errorf("wiki.js runs %s outside the window.bootstrap guard", s)
+		}
 	}
 }
