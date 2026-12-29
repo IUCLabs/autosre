@@ -68,7 +68,7 @@
 {{with .Evidence}}<ul class="evidence">{{range .}}<li><span class="note">{{.Type}}</span> <code>{{.Ref}}</code></li>{{end}}</ul>{{end}}
 </li>{{end}}</ul>{{end}}
 {{with .Runs}}<h3>Runs</h3>
-<ul class="runs">{{range .}}<li>{{.RunID}} <span class="badge">{{.Status}}</span> <span class="who">{{.Actor}} ({{.ActorClass}}{{with .Via}} via {{.}}{{end}}) · {{ts .UpdatedAt}}</span>{{with .Error}}<p class="text">{{.}}</p>{{end}}</li>{{end}}</ul>{{end}}
+<ul class="runs">{{range .}}<li>{{.RunID}} <span class="badge">{{.Status}}</span> <span class="who">{{.Actor}} ({{.ActorClass}}{{with .Via}} via {{.}}{{end}}) · {{ts .UpdatedAt}}</span> · {{if .HasTranscript}}<a href="/incidents/{{$.Incident.Ref}}/runs/{{.RunID}}">session output</a>{{else}}<span class="muted">no session output saved</span>{{end}}{{with .Error}}<p class="text">{{.}}</p>{{end}}</li>{{end}}</ul>{{end}}
 {{else}}
 <p class="empty">No investigation results.</p>
 {{end}}

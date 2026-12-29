@@ -25,6 +25,7 @@ import (
 	"github.com/IUCLabs/autosre/internal/incident"
 	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
 	"github.com/IUCLabs/autosre/internal/issue"
+	"github.com/IUCLabs/autosre/internal/redact"
 )
 
 //go:embed templates/*.html
@@ -111,9 +112,10 @@ type Options struct {
 
 // Handler serves the wiki pages.
 type Handler struct {
-	o      Options
-	pages  map[string]*template.Template
-	assets map[string]asset
+	o          Options
+	pages      map[string]*template.Template
+	assets     map[string]asset
+	runRenders chan struct{}
 }
 
 type asset struct {
@@ -168,8 +170,8 @@ func NewHandler(o Options) (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &Handler{o: o, pages: map[string]*template.Template{}, assets: assets}
-	for _, p := range []string{"incidents", "incident", "issues", "queue", "error"} {
+	h := &Handler{o: o, pages: map[string]*template.Template{}, assets: assets, runRenders: make(chan struct{}, maxRunRenders)}
+	for _, p := range []string{"incidents", "incident", "issues", "queue", "run", "error"} {
 		t, err := template.New("layout.html").Funcs(funcs).Funcs(template.FuncMap{"asset": h.assetURL}).ParseFS(templateFS, "templates/layout.html", "templates/"+p+".html")
 		if err != nil {
 			return nil, err
@@ -187,6 +189,8 @@ func (h *Handler) Register(handle func(pattern string, handler http.Handler)) {
 	}
 	handle("GET /incidents", secure(http.HandlerFunc(h.incidents)))
 	handle("GET /incidents/{ref}", secure(http.HandlerFunc(h.incident)))
+	handle("GET /incidents/{ref}/runs/{run_id}", secure(http.HandlerFunc(h.run)))
+	handle("GET /incidents/{ref}/runs/{run_id}/transcript.txt", secure(http.HandlerFunc(h.transcriptText)))
 	handle("POST /incidents/{ref}/triage", secure(http.HandlerFunc(h.triageAction)))
 	handle("POST /incidents/{ref}/issues", secure(http.HandlerFunc(h.issueAction)))
 	handle("GET /issues", secure(http.HandlerFunc(h.issues)))
@@ -224,12 +228,18 @@ var funcs = template.FuncMap{
 	"runClass":   runClass,
 	"has":        func(s []string, v string) bool { return slices.Contains(s, v) },
 	"severities": func() []string { return severities },
-	"title": func(labels map[string]string) string {
-		if n := labels["alertname"]; n != "" {
-			return n
-		}
-		return "(no alertname)"
-	},
+	"title":      alertTitle,
+	"shown":      redact.Escape,
+	"ms":         ms,
+	"usd":        usd,
+	"tokens":     tokens,
+}
+
+func alertTitle(labels map[string]string) string {
+	if n := labels["alertname"]; n != "" {
+		return n
+	}
+	return "(no alertname)"
 }
 
 // userToken is the person's Authentik ID token, which oauth2-proxy's --pass-authorization-header puts in Authorization.
@@ -547,4 +557,63 @@ func (h *Handler) render(w http.ResponseWriter, page string, status int, data an
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write(buf.Bytes())
+}
+
+// streamHead is how much of a streamed page is held back, so an error early in it still gets a clean 500.
+const streamHead = 64 << 10
+
+// renderStreamed writes a page as it executes once past its first streamHead bytes, so a large page is never held
+// whole; a template error after that aborts the response, so no client takes half a page for a whole one.
+func (h *Handler) renderStreamed(w http.ResponseWriter, page string, status int, data any) {
+	sw := &headWriter{w: w, status: status, head: make([]byte, 0, streamHead)}
+	if err := h.pages[page].Execute(sw, data); err != nil {
+		if sw.err != nil {
+			h.o.Log.Debug("wiki page cut short", "page", page, "err", sw.err)
+			return
+		}
+		h.o.Log.Error("wiki template failed", "page", page, "err", err)
+		if !sw.started {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		panic(http.ErrAbortHandler)
+	}
+	_ = sw.start()
+}
+
+// headWriter holds back the first streamHead bytes of a page, then sends the headers and passes writes straight on.
+type headWriter struct {
+	w       http.ResponseWriter
+	status  int
+	head    []byte
+	started bool
+	// err is the first failed write to the client, as against a failure of the template.
+	err error
+}
+
+func (s *headWriter) Write(p []byte) (int, error) {
+	if !s.started && len(s.head)+len(p) <= streamHead {
+		s.head = append(s.head, p...)
+		return len(p), nil
+	}
+	if err := s.start(); err != nil {
+		return 0, err
+	}
+	n, err := s.w.Write(p)
+	if err != nil {
+		s.err = err
+	}
+	return n, err
+}
+
+func (s *headWriter) start() error {
+	if s.started {
+		return s.err
+	}
+	s.started = true
+	s.w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	s.w.WriteHeader(s.status)
+	_, s.err = s.w.Write(s.head)
+	s.head = nil
+	return s.err
 }

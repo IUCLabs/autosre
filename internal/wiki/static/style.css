@@ -93,3 +93,10 @@ form.action .draft-row label:nth-child(2) { flex: 3 1 14rem; }
 .link-secondary:hover, .link-secondary:focus { color: var(--bs-emphasis-color) !important; text-decoration-color: var(--bs-emphasis-color) !important; }
 
 a:focus-visible, .btn:focus-visible, .btn-close:focus-visible, .nav-link:focus-visible, .navbar-toggler:focus-visible, .form-control:focus-visible, .form-select:focus-visible, .form-check-input:focus-visible, .btn.active:focus-visible, .btn:first-child:active:focus-visible, :not(.btn-check)+.btn:active:focus-visible { outline: 2px solid var(--bs-primary-text-emphasis); outline-offset: 2px; box-shadow: none; }
+
+.crumb { margin: .5rem 0 0; overflow-wrap: anywhere; }
+section.session { margin-top: 2rem; padding-top: .5rem; border-top: 1px solid var(--bs-border-color); }
+pre.transcript { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40rem; overflow-y: auto; margin: 0 0 1rem; padding: .75rem; font-size: .85rem; color: var(--bs-body-color); background: var(--bs-tertiary-bg); border: 1px solid var(--bs-border-color); border-radius: var(--bs-border-radius); }
+pre.error-text { color: var(--bs-danger-text-emphasis); background: var(--bs-danger-bg-subtle); border-color: var(--bs-danger-border-subtle); }
+details.prompt { margin: 1rem 0; }
+details.prompt summary { color: var(--bs-secondary-color); margin-bottom: .5rem; }

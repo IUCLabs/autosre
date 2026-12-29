@@ -207,7 +207,7 @@ func Escape(s string) string {
 		return s
 	}
 	var b strings.Builder
-	b.Grow(len(s))
+	b.Grow(escapedLen(s))
 	for _, r := range s {
 		if Hidden(r) {
 			fmt.Fprintf(&b, `\u{%04X}`, r)
@@ -216,6 +216,24 @@ func Escape(s string) string {
 		b.WriteRune(r)
 	}
 	return b.String()
+}
+
+// escapedLen is Escape's output size, so the builder is sized once rather than regrown as escapes widen the text.
+func escapedLen(s string) int {
+	n := len(s)
+	for i := 0; i < len(s); {
+		r, w := utf8.DecodeRuneInString(s[i:])
+		i += w
+		if !Hidden(r) {
+			continue
+		}
+		digits := 4
+		for v := r >> 16; v > 0; v >>= 4 {
+			digits++
+		}
+		n += len(`\u{}`) + digits - w
+	}
+	return n
 }
 
 // Text redacts credentials, then escapes hidden characters, and returns how many credentials it replaced.

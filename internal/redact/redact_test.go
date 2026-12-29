@@ -301,6 +301,9 @@ func TestEscapeShowsHiddenCharacters(t *testing.T) {
 		if got := Escape(in); got != want {
 			t.Errorf("Escape(%q) = %q, want %q", in, got, want)
 		}
+		if n := escapedLen(in); n != len(want) {
+			t.Errorf("escapedLen(%q) = %d, want %d", in, n, len(want))
+		}
 	}
 }
 
