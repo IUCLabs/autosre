@@ -18,6 +18,21 @@ incident_cooldown: 1h
 storm_window: 10m
 storm_rule_limit: 5
 storm_global_limit: 20
+# Incident grouping (off until group_enabled; nothing groups yet). An alert's group is its alertname plus, first match wins:
+# group_rules[alertname] (exactly one of by, ignore or disabled), the rule's sre_group_by annotation (comma-separated
+# label names, or none), else every label but group_ignore_labels.
+group_enabled: false
+group_ignore_labels: [instance, host, hostname, node, pod, container, endpoint]
+group_rules: {}
+#  DnsUpdaterZoneUpdateFailing:
+#    ignore: [zone]
+#  HostDown:
+#    by: [job]
+#  Watchdog:
+#    disabled: true
+group_join_window: 24h
+group_max_size: 100
+group_settle: 2m
 # Issue writer and API: the GitHub provider is off until github_app_id is set; the key comes from a file or AUTOSRE_GITHUB_PRIVATE_KEY.
 # The issue and triage APIs need at least one api_actors entry (token in AUTOSRE_API_TOKEN_<NAME>).
 github_app_id: ""

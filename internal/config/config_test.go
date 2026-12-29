@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/IUCLabs/autosre/internal/auth"
+	"github.com/IUCLabs/autosre/internal/incident"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 )
 
@@ -928,5 +929,120 @@ func TestAgentInvalid(t *testing.T) {
 	}
 	if _, err := Load("", env(map[string]string{"AUTOSRE_AGENT_TIMEOUT": "15"})); err == nil {
 		t.Error("bad env duration accepted")
+	}
+}
+
+func TestGroupSettings(t *testing.T) {
+	cfg, err := Load("", env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GroupEnabled || cfg.GroupJoinWindow != 24*time.Hour || cfg.GroupMaxSize != 100 || cfg.GroupSettle != 2*time.Minute || cfg.GroupRules != nil {
+		t.Fatalf("defaults = %+v", cfg)
+	}
+	if want := []string{"instance", "host", "hostname", "node", "pod", "container", "endpoint"}; !reflect.DeepEqual(cfg.GroupIgnoreLabels, want) {
+		t.Fatalf("group_ignore_labels = %v, want %v", cfg.GroupIgnoreLabels, want)
+	}
+	file := "group_enabled: true\ngroup_ignore_labels: [instance]\ngroup_join_window: 1h\ngroup_max_size: 10\ngroup_settle: 30s\n" +
+		"group_rules:\n  DnsUpdaterZoneUpdateFailing:\n    ignore: [zone]\n  Watchdog:\n    disabled: true\n  HostDown:\n    by: [job]\n"
+	cfg, err = Load(writeFile(t, file), env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRules := map[string]incident.GroupRule{
+		"DnsUpdaterZoneUpdateFailing": {Ignore: []string{"zone"}},
+		"Watchdog":                    {Disabled: true},
+		"HostDown":                    {By: []string{"job"}},
+	}
+	if !cfg.GroupEnabled || !reflect.DeepEqual(cfg.GroupIgnoreLabels, []string{"instance"}) || cfg.GroupJoinWindow != time.Hour || cfg.GroupMaxSize != 10 || cfg.GroupSettle != 30*time.Second || !reflect.DeepEqual(cfg.GroupRules, wantRules) {
+		t.Fatalf("file not applied: %+v", cfg)
+	}
+	if gc := cfg.GroupConfig(); !reflect.DeepEqual(gc.Rules, wantRules) || !reflect.DeepEqual(gc.IgnoreLabels, []string{"instance"}) {
+		t.Fatalf("GroupConfig = %+v", gc)
+	}
+	cfg, err = Load(writeFile(t, file), env(map[string]string{
+		"AUTOSRE_GROUP_ENABLED":       "false",
+		"AUTOSRE_GROUP_IGNORE_LABELS": "host, pod",
+		"AUTOSRE_GROUP_RULES":         `{"Watchdog":{"disabled":true}}`,
+		"AUTOSRE_GROUP_JOIN_WINDOW":   "2h",
+		"AUTOSRE_GROUP_MAX_SIZE":      " 50 ",
+		"AUTOSRE_GROUP_SETTLE":        "5m",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GroupEnabled || !reflect.DeepEqual(cfg.GroupIgnoreLabels, []string{"host", "pod"}) || cfg.GroupJoinWindow != 2*time.Hour || cfg.GroupMaxSize != 50 || cfg.GroupSettle != 5*time.Minute ||
+		!reflect.DeepEqual(cfg.GroupRules, map[string]incident.GroupRule{"Watchdog": {Disabled: true}}) {
+		t.Fatalf("env not applied: %+v", cfg)
+	}
+}
+
+func TestGroupBoundaries(t *testing.T) {
+	cfg, err := Load(writeFile(t, "group_join_window: 1m\ngroup_settle: 59s\n"), env(map[string]string{
+		"AUTOSRE_GROUP_RULES": "{\"A\":{\"disabled\":true}}\n \t",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GroupSettle != 59*time.Second || !reflect.DeepEqual(cfg.GroupRules, map[string]incident.GroupRule{"A": {Disabled: true}}) {
+		t.Fatalf("boundaries not applied: %+v", cfg)
+	}
+}
+
+func TestGroupDefaultIgnoreNotShared(t *testing.T) {
+	cfg := Default()
+	cfg.GroupIgnoreLabels[0] = "changed"
+	if incident.DefaultGroupIgnoreLabels[0] != "instance" || Default().GroupIgnoreLabels[0] != "instance" {
+		t.Fatal("Default shares the package ignore list")
+	}
+}
+
+func TestGroupInvalid(t *testing.T) {
+	cases := map[string]struct {
+		file string
+		env  map[string]string
+		want string
+	}{
+		"by and ignore":        {file: "group_rules:\n  X:\n    by: [a]\n    ignore: [b]\n", want: "group_rules[X]"},
+		"by and disabled":      {file: "group_rules:\n  X:\n    by: [a]\n    disabled: true\n", want: "group_rules[X]"},
+		"empty rule":           {file: "group_rules:\n  X: {}\n", want: "group_rules[X]"},
+		"disabled false only":  {file: "group_rules:\n  X:\n    disabled: false\n", want: "group_rules[X]"},
+		"bad by label":         {file: "group_rules:\n  X:\n    by: [bad-name]\n", want: "group_rules[X]"},
+		"unknown rule key":     {file: "group_rules:\n  X:\n    group_by: [a]\n", want: "group_by"},
+		"blank alertname":      {file: "group_rules:\n  \" \":\n    disabled: true\n", want: "group_rules keys"},
+		"bad ignore label":     {file: "group_ignore_labels: [\"0x\"]\n", want: "group_ignore_labels[0]"},
+		"ignore alertname":     {file: "group_ignore_labels: [host, alertname]\n", want: "group_ignore_labels[1]"},
+		"bad ignore env":       {env: map[string]string{"AUTOSRE_GROUP_IGNORE_LABELS": "host,a.b"}, want: "group_ignore_labels[1]"},
+		"short join":           {file: "group_join_window: 30s\n", want: "group_join_window"},
+		"long join":            {file: "group_join_window: 200h\n", want: "group_join_window"},
+		"size one":             {file: "group_max_size: 1\n", want: "group_max_size"},
+		"huge size":            {file: "group_max_size: 100000\n", want: "group_max_size"},
+		"zero settle":          {file: "group_settle: 0s\n", want: "group_settle"},
+		"long settle":          {file: "group_settle: 2h\n", want: "group_settle"},
+		"bad enabled env":      {env: map[string]string{"AUTOSRE_GROUP_ENABLED": "maybe"}, want: "AUTOSRE_GROUP_ENABLED"},
+		"bad size env":         {env: map[string]string{"AUTOSRE_GROUP_MAX_SIZE": "lots"}, want: "AUTOSRE_GROUP_MAX_SIZE"},
+		"bad join env":         {env: map[string]string{"AUTOSRE_GROUP_JOIN_WINDOW": "soon"}, want: "AUTOSRE_GROUP_JOIN_WINDOW"},
+		"bad settle env":       {env: map[string]string{"AUTOSRE_GROUP_SETTLE": "soon"}, want: "AUTOSRE_GROUP_SETTLE"},
+		"bad rules env":        {env: map[string]string{"AUTOSRE_GROUP_RULES": "[1]"}, want: "AUTOSRE_GROUP_RULES"},
+		"unknown rules env":    {env: map[string]string{"AUTOSRE_GROUP_RULES": `{"X":{"group_by":["a"]}}`}, want: "AUTOSRE_GROUP_RULES"},
+		"invalid rules env":    {env: map[string]string{"AUTOSRE_GROUP_RULES": `{"X":{}}`}, want: "group_rules[X]"},
+		"padded alertname":     {file: "group_rules:\n  \" HostDown\":\n    disabled: true\n", want: "group_rules keys"},
+		"padded alertname env": {env: map[string]string{"AUTOSRE_GROUP_RULES": `{"HostDown ":{"disabled":true}}`}, want: "group_rules keys"},
+		"settle past join":     {file: "group_join_window: 1m\ngroup_settle: 1h\n", want: "group_settle must be less than group_join_window"},
+		"settle equals join":   {file: "group_join_window: 1m\ngroup_settle: 1m\n", want: "group_settle must be less than group_join_window"},
+		"trailing rules env":   {env: map[string]string{"AUTOSRE_GROUP_RULES": `{"A":{"disabled":true}} junk`}, want: "AUTOSRE_GROUP_RULES"},
+		"second object env":    {env: map[string]string{"AUTOSRE_GROUP_RULES": `{"A":{"disabled":true}}{}`}, want: "AUTOSRE_GROUP_RULES"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := ""
+			if c.file != "" {
+				path = writeFile(t, c.file)
+			}
+			_, err := Load(path, env(c.env))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want it to mention %q", err, c.want)
+			}
+		})
 	}
 }
