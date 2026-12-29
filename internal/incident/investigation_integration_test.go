@@ -67,6 +67,9 @@ func TestIntegrationInvestigation(t *testing.T) {
 		if _, _, err := s.AddFinding(ctx, NewFinding{Ref: ref, RunID: "inv-1", Kind: "impact", Text: "late", Actor: llm}); !errors.Is(err, ErrRunFinished) {
 			t.Fatalf("finished run: %v", err)
 		}
+		if _, created, err := s.AddFinding(ctx, NewFinding{Ref: ref, RunID: "inv-1", Kind: "cause", Text: "oom kills", Evidence: ev, Actor: llm}); err != nil || created {
+			t.Fatalf("retry after the run finished: %v %v", created, err)
+		}
 
 		d, err := s.Get(ctx, ref, nil)
 		if err != nil {

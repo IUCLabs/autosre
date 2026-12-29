@@ -142,7 +142,7 @@ func decodeObject(body io.Reader, v any) (string, string) {
 // trailingData reports whether anything but whitespace follows the value dec just decoded.
 func trailingData(dec *json.Decoder) bool { return !errors.Is(dec.Decode(&struct{}{}), io.EOF) }
 
-// storeFailed maps an investigation store error to a response; it reports whether err was nil.
+// storeFailed writes the response for a non-nil investigation store error; it reports whether it wrote one.
 func (h *Handler) storeFailed(w http.ResponseWriter, endpoint string, a auth.Actor, ref string, err error) bool {
 	switch {
 	case err == nil:

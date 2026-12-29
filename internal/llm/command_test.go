@@ -100,3 +100,16 @@ func TestValidateCommandRejects(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateModel(t *testing.T) {
+	for _, m := range []string{"", "sonnet", "claude-opus-5-5", "us.anthropic.claude-sonnet-5-5:0", "opus[1m]"} {
+		if err := ValidateModel(m); err != nil {
+			t.Errorf("%q: %v", m, err)
+		}
+	}
+	for _, m := range []string{"-p", "--model", " sonnet", "a b", "x\n", strings.Repeat("a", 201)} {
+		if err := ValidateModel(m); err == nil {
+			t.Errorf("%q accepted", m)
+		}
+	}
+}

@@ -49,7 +49,7 @@ type Exec struct {
 	MaxTurns       int
 	MaxBudgetUSD   float64
 	MaxOutputBytes int64
-	// Env replaces the filtered process environment when non-nil.
+	// Env replaces the process environment when non-nil; AUTOSRE_* variables are dropped from either.
 	Env []string
 	// TempDir is where the per-call working directory is made; empty means os.TempDir().
 	TempDir string
@@ -73,6 +73,9 @@ type envelope struct {
 func (e *Exec) Run(ctx context.Context, req Request) (json.RawMessage, Usage, error) {
 	if err := ValidateCommand(e.Command); err != nil {
 		return nil, Usage{}, fmt.Errorf("%w: command: %v", ErrInvalidRequest, err)
+	}
+	if err := ValidateModel(e.Model); err != nil {
+		return nil, Usage{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 	if e.Timeout <= 0 || e.MaxTurns < 1 || !(e.MaxBudgetUSD > 0) || math.IsInf(e.MaxBudgetUSD, 1) {
 		return nil, Usage{}, fmt.Errorf("%w: timeout, max turns and max budget must be positive", ErrInvalidRequest)
@@ -152,10 +155,11 @@ func (e *Exec) exec(ctx context.Context, args []string, prompt string) ([]byte, 
 	stdout := &capWriter{max: limit}
 	cmd.Stdout = stdout
 	// A nil Stderr is /dev/null: no pipe for a lingering grandchild to hold, and stderr never reaches an error.
-	cmd.Env = e.Env
-	if cmd.Env == nil {
-		cmd.Env = childEnv(os.Environ())
+	env := e.Env
+	if env == nil {
+		env = os.Environ()
 	}
+	cmd.Env = childEnv(env)
 	setProcessGroup(cmd)
 	cmd.Cancel = func() error { return killProcessGroup(cmd) }
 	cmd.WaitDelay = waitDelay
