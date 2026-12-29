@@ -9,7 +9,7 @@ import (
 
 // Runner asks the model one question and returns its answer only once it matches Request.Schema.
 type Runner interface {
-	Run(ctx context.Context, req Request) (json.RawMessage, Usage, error)
+	Run(ctx context.Context, req Request) (json.RawMessage, Session, error)
 }
 
 // Request is one model call; Prompt carries untrusted evidence, so nothing in it is trusted to shape the result.
@@ -26,6 +26,26 @@ type Usage struct {
 	DurationMS int64
 	SessionID  string
 	Subtype    string
+}
+
+// Session is everything the command's result envelope reported, kept so a run can be reviewed later; Run returns it
+// whenever an envelope was read, including on failure. Zero values mean the envelope did not say.
+type Session struct {
+	Usage
+	// Result is the envelope's final text; Structured is its structured_output JSON as sent, empty when absent.
+	Result     string
+	Structured string
+	IsError    bool
+	Errors     []string
+	StopReason string
+	// Model is the configured model, empty for the command's default; Models are the models the run used, sorted.
+	Model                    string
+	Models                   []string
+	DurationAPIMS            int64
+	InputTokens              int64
+	OutputTokens             int64
+	CacheReadInputTokens     int64
+	CacheCreationInputTokens int64
 }
 
 var (

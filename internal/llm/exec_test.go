@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -282,6 +283,103 @@ func TestRunReportsUsageOnFailure(t *testing.T) {
 	_, usage, err := runner(cmd).Run(context.Background(), req("p"))
 	if !errors.Is(err, ErrOverBudget) || usage.CostUSD != 0.9 {
 		t.Fatalf("err = %v, usage = %+v", err, usage)
+	}
+}
+
+func TestRunReturnsSession(t *testing.T) {
+	cmd, _ := fakeClaude(t, "cat '"+mustAbs(t, fixture)+"'")
+	_, s, err := runner(cmd).Run(context.Background(), req("p"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Session{
+		Usage:      Usage{CostUSD: 0.0421, Turns: 2, DurationMS: 8123, SessionID: "5b3e2f8c-1d2a-4e6f-8a9b-0c1d2e3f4a5b", Subtype: "success"},
+		Result:     "The alert cleared after the pod restarted.",
+		Structured: `{"verdict":"resolved","confidence":0.8,"summary":"pod restarted"}`,
+		StopReason: "end_turn", Model: "sonnet", Models: []string{"claude-sonnet-5-5"},
+		DurationAPIMS: 7410, InputTokens: 1840, OutputTokens: 212,
+	}
+	if !reflect.DeepEqual(s, want) {
+		t.Fatalf("session =\n%+v\nwant\n%+v", s, want)
+	}
+}
+
+func TestRunReturnsSessionOnErrorResult(t *testing.T) {
+	cmd, _ := fakeClaude(t, "cat '"+mustAbs(t, "testdata/result_error_max_turns.json")+"'")
+	r := runner(cmd)
+	r.Model = ""
+	got, s, err := r.Run(context.Background(), req("p"))
+	if !errors.Is(err, ErrMaxTurns) || got != nil {
+		t.Fatalf("answer = %s, err = %v", got, err)
+	}
+	want := Session{
+		Usage:   Usage{CostUSD: 0.1834, Turns: 5, DurationMS: 15230, SessionID: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d", Subtype: "error_max_turns"},
+		IsError: true, Errors: []string{"Reached maximum number of turns (5)"},
+		Models:        []string{"claude-haiku-5-5", "claude-sonnet-5-5"},
+		DurationAPIMS: 14002, InputTokens: 9120, OutputTokens: 1301, CacheReadInputTokens: 6144, CacheCreationInputTokens: 2048,
+	}
+	if !reflect.DeepEqual(s, want) {
+		t.Fatalf("session =\n%+v\nwant\n%+v", s, want)
+	}
+}
+
+func TestRunSessionOnFailures(t *testing.T) {
+	cases := map[string]struct {
+		env  map[string]any
+		exit bool
+		want error
+	}{
+		"is_error":        {env: map[string]any{"is_error": true}, want: ErrModel},
+		"schema mismatch": {env: map[string]any{"structured_output": map[string]any{"verdict": "fixed"}}, want: ErrSchemaMismatch},
+		"exit nonzero":    {exit: true, want: ErrCommand},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			body := emit(t, envelopeWith(t, tc.env))
+			if tc.exit {
+				body += "; exit 1"
+			}
+			cmd, _ := fakeClaude(t, body)
+			_, s, err := runner(cmd).Run(context.Background(), req("p"))
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			if s.SessionID == "" || s.Result == "" || s.Structured == "" || s.InputTokens != 1840 || s.Model != "sonnet" {
+				t.Fatalf("session = %+v", s)
+			}
+		})
+	}
+}
+
+func TestRunSessionToleratesMissingOrOddOptionalFields(t *testing.T) {
+	cases := map[string]struct {
+		overrides map[string]any
+		in, out   int64
+		stop      string
+	}{
+		"missing": {overrides: map[string]any{"usage": nil, "modelUsage": nil, "stop_reason": nil, "duration_api_ms": nil,
+			"permission_denials": nil}},
+		"odd shapes": {overrides: map[string]any{"usage": "n/a", "modelUsage": []any{1}, "stop_reason": 7,
+			"duration_api_ms": 12.5, "permission_denials": "x"}},
+		"null stop reason": {overrides: map[string]any{"stop_reason": json.RawMessage("null")}, in: 1840, out: 212},
+		"null cache tokens": {overrides: map[string]any{"usage": map[string]any{"input_tokens": 3, "output_tokens": 4,
+			"cache_read_input_tokens": nil, "cache_creation_input_tokens": nil}}, in: 3, out: 4, stop: "end_turn"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cmd, _ := fakeClaude(t, emit(t, envelopeWith(t, tc.overrides)))
+			got, s, err := runner(cmd).Run(context.Background(), req("p"))
+			if err != nil || len(got) == 0 {
+				t.Fatalf("answer = %s, err = %v", got, err)
+			}
+			if s.SessionID == "" || s.Subtype != "success" || s.StopReason != tc.stop || s.InputTokens != tc.in ||
+				s.OutputTokens != tc.out || s.CacheReadInputTokens != 0 || s.CacheCreationInputTokens != 0 {
+				t.Fatalf("session = %+v", s)
+			}
+			if name != "null stop reason" && name != "null cache tokens" && (s.DurationAPIMS != 0 || s.Models != nil) {
+				t.Fatalf("session = %+v", s)
+			}
+		})
 	}
 }
 

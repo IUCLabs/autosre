@@ -67,43 +67,48 @@ type envelope struct {
 	DurationMS       int64           `json:"duration_ms"`
 	SessionID        string          `json:"session_id"`
 	Errors           []string        `json:"errors"`
+	// The fields below only feed Session, so they stay raw: an unexpected shape never rejects the envelope.
+	DurationAPIMS json.RawMessage `json:"duration_api_ms"`
+	StopReason    json.RawMessage `json:"stop_reason"`
+	Usage         json.RawMessage `json:"usage"`
+	ModelUsage    json.RawMessage `json:"modelUsage"`
 }
 
 // Run executes one model call and returns the answer only if every check passes.
-func (e *Exec) Run(ctx context.Context, req Request) (json.RawMessage, Usage, error) {
+func (e *Exec) Run(ctx context.Context, req Request) (json.RawMessage, Session, error) {
 	if err := ValidateCommand(e.Command); err != nil {
-		return nil, Usage{}, fmt.Errorf("%w: command: %v", ErrInvalidRequest, err)
+		return nil, Session{}, fmt.Errorf("%w: command: %v", ErrInvalidRequest, err)
 	}
 	if err := ValidateModel(e.Model); err != nil {
-		return nil, Usage{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+		return nil, Session{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 	if e.Timeout <= 0 || e.MaxTurns < 1 || !(e.MaxBudgetUSD > 0) || math.IsInf(e.MaxBudgetUSD, 1) {
-		return nil, Usage{}, fmt.Errorf("%w: timeout, max turns and max budget must be positive", ErrInvalidRequest)
+		return nil, Session{}, fmt.Errorf("%w: timeout, max turns and max budget must be positive", ErrInvalidRequest)
 	}
 	if strings.TrimSpace(req.Prompt) == "" || len(req.Prompt) > MaxPromptBytes {
-		return nil, Usage{}, fmt.Errorf("%w: prompt must be 1 to %d bytes", ErrInvalidRequest, MaxPromptBytes)
+		return nil, Session{}, fmt.Errorf("%w: prompt must be 1 to %d bytes", ErrInvalidRequest, MaxPromptBytes)
 	}
 	schema, err := CompileSchema(req.Schema)
 	if err != nil {
-		return nil, Usage{}, err
+		return nil, Session{}, err
 	}
 	var compact bytes.Buffer
 	if err := json.Compact(&compact, req.Schema); err != nil {
-		return nil, Usage{}, fmt.Errorf("%w: %v", ErrInvalidSchema, err)
+		return nil, Session{}, fmt.Errorf("%w: %v", ErrInvalidSchema, err)
 	}
 
 	stdout, exitErr, err := e.exec(ctx, e.args(compact.String()), req.Prompt)
 	if err != nil {
-		return nil, Usage{}, err
+		return nil, Session{}, err
 	}
 	env, perr := parseEnvelope(stdout)
 	if perr != nil {
 		if exitErr != nil {
-			return nil, Usage{}, fmt.Errorf("%w: %s", ErrCommand, exitStatus(exitErr))
+			return nil, Session{}, fmt.Errorf("%w: %s", ErrCommand, exitStatus(exitErr))
 		}
-		return nil, Usage{}, perr
+		return nil, Session{}, perr
 	}
-	usage := Usage{CostUSD: env.TotalCostUSD, Turns: env.NumTurns, DurationMS: env.DurationMS, SessionID: env.SessionID, Subtype: env.Subtype}
+	usage := e.session(env)
 	if err := e.checkEnvelope(env); err != nil {
 		return nil, usage, err
 	}
@@ -122,6 +127,47 @@ func (e *Exec) Run(ctx context.Context, req Request) (json.RawMessage, Usage, er
 		return nil, usage, fmt.Errorf("%w: %v", ErrInvalidOutput, err)
 	}
 	return out.Bytes(), usage, nil
+}
+
+// session copies what the envelope reported; optional fields of the wrong shape are left zero.
+func (e *Exec) session(env envelope) Session {
+	s := Session{
+		Usage:      Usage{CostUSD: env.TotalCostUSD, Turns: env.NumTurns, DurationMS: env.DurationMS, SessionID: env.SessionID, Subtype: env.Subtype},
+		Result:     env.Result,
+		IsError:    *env.IsError,
+		Errors:     env.Errors,
+		Model:      e.Model,
+		Structured: string(bytes.TrimSpace(env.StructuredOutput)),
+	}
+	if s.Structured == "null" {
+		s.Structured = ""
+	}
+	lenient(env.StopReason, &s.StopReason)
+	lenient(env.DurationAPIMS, &s.DurationAPIMS)
+	var u struct {
+		InputTokens              int64 `json:"input_tokens"`
+		OutputTokens             int64 `json:"output_tokens"`
+		CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	}
+	lenient(env.Usage, &u)
+	s.InputTokens, s.OutputTokens = u.InputTokens, u.OutputTokens
+	s.CacheReadInputTokens, s.CacheCreationInputTokens = u.CacheReadInputTokens, u.CacheCreationInputTokens
+	var models map[string]json.RawMessage
+	lenient(env.ModelUsage, &models)
+	for m := range models {
+		s.Models = append(s.Models, m)
+	}
+	slices.Sort(s.Models)
+	return s
+}
+
+// lenient decodes raw into v, leaving v unchanged when raw is missing or of another shape.
+func lenient[T any](raw json.RawMessage, v *T) {
+	var tmp T
+	if len(raw) > 0 && json.Unmarshal(raw, &tmp) == nil {
+		*v = tmp
+	}
 }
 
 func (e *Exec) args(schema string) []string {

@@ -91,24 +91,24 @@ type fakeRunner struct {
 	started chan struct{}
 }
 
-func (r *fakeRunner) Run(ctx context.Context, req llm.Request) (json.RawMessage, llm.Usage, error) {
+func (r *fakeRunner) Run(ctx context.Context, req llm.Request) (json.RawMessage, llm.Session, error) {
 	r.prompt = req.Prompt
 	s, err := llm.CompileSchema(req.Schema)
 	if err != nil {
-		return nil, llm.Usage{}, err
+		return nil, llm.Session{}, err
 	}
 	if r.block {
 		close(r.started)
 		<-ctx.Done()
-		return nil, llm.Usage{}, ctx.Err()
+		return nil, llm.Session{}, ctx.Err()
 	}
 	if r.err != nil {
-		return nil, llm.Usage{}, r.err
+		return nil, llm.Session{}, r.err
 	}
 	if err := s.Validate([]byte(r.answer)); err != nil {
-		return nil, llm.Usage{}, err
+		return nil, llm.Session{}, err
 	}
-	return json.RawMessage(r.answer), llm.Usage{CostUSD: 0.01, Turns: 1}, nil
+	return json.RawMessage(r.answer), llm.Session{Usage: llm.Usage{CostUSD: 0.01, Turns: 1}}, nil
 }
 
 func detail(runStatus string) incidentapi.DetailResponse {
