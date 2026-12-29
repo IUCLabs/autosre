@@ -756,6 +756,25 @@ func TestThemeScriptFollowsOSAndStoredChoice(t *testing.T) {
 	}
 }
 
+// Bootstrap 5.3's .btn-outline-secondary and .link-secondary keep #6c757d in dark mode (2.84:1 on the sidebar), so
+// style.css must swap them to theme-aware colours under data-bs-theme=dark only.
+func TestDarkModeSecondaryControlsUseThemeColours(t *testing.T) {
+	css := string(mustRead(t, "static/style.css"))
+	for _, s := range []string{
+		"[data-bs-theme=dark] .btn-outline-secondary { --bs-btn-color: var(--bs-secondary-color); --bs-btn-border-color: var(--bs-border-color);",
+		"[data-bs-theme=dark] .link-secondary { color: var(--bs-secondary-color) !important;",
+	} {
+		if !strings.Contains(css, s) {
+			t.Errorf("style.css lacks dark-mode override %q", s)
+		}
+	}
+	for _, line := range strings.Split(css, "\n") {
+		if (strings.Contains(line, ".btn-outline-secondary") || strings.Contains(line, ".link-secondary")) && !strings.HasPrefix(line, "[data-bs-theme=dark] ") {
+			t.Errorf("secondary override not scoped to dark mode: %s", line)
+		}
+	}
+}
+
 // With JavaScript, Bootstrap owns the offcanvas: wiki.js marks html.js and drops a #sidebar hash, and the
 // no-JavaScript :target fallback applies only without html.js, so a stale #sidebar cannot pin the menu open.
 func TestSidebarTargetFallbackOnlyWithoutJS(t *testing.T) {
