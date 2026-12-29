@@ -15,12 +15,16 @@ import (
 	"time"
 
 	"github.com/IUCLabs/autosre/internal/auth"
+	"github.com/IUCLabs/autosre/internal/incident"
 	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
 	issueapi "github.com/IUCLabs/autosre/internal/issue/api"
 )
 
 // maxResponse bounds what one API answer may cost the wiki in memory.
 const maxResponse = 8 << 20
+
+// maxTranscriptResponse fits a run's every session at its cap however the API escapes it.
+const maxTranscriptResponse = incident.MaxTranscripts * incidentapi.MaxTranscriptBody
 
 // APIError is an answer from autosre other than 200.
 type APIError struct {
@@ -87,6 +91,14 @@ func (c *Client) Incident(ctx context.Context, userToken, ref string) (incidenta
 	return out, c.get(ctx, userToken, incidentapi.ListPath+"/"+url.PathEscape(ref), nil, &out)
 }
 
+// Transcripts is GET /api/v1/incidents/{ref}/runs/{run_id}/transcript: the run's saved LLM sessions in seq order.
+func (c *Client) Transcripts(ctx context.Context, userToken, ref, runID string) (incidentapi.TranscriptsResponse, error) {
+	var out incidentapi.TranscriptsResponse
+	path := incidentapi.ListPath + "/" + url.PathEscape(ref) + "/runs/" + url.PathEscape(runID) + "/transcript"
+	_, err := c.doMax(ctx, http.MethodGet, userToken, path, nil, nil, &out, maxTranscriptResponse, http.StatusOK)
+	return out, err
+}
+
 // ListIssues is GET /api/v1/issues with q as given.
 func (c *Client) ListIssues(ctx context.Context, userToken string, q url.Values) (issueapi.ListResponse, error) {
 	var out issueapi.ListResponse
@@ -113,6 +125,10 @@ func (c *Client) get(ctx context.Context, userToken, path string, q url.Values, 
 }
 
 func (c *Client) do(ctx context.Context, method, userToken, path string, q url.Values, in, out any, ok ...int) (int, error) {
+	return c.doMax(ctx, method, userToken, path, q, in, out, maxResponse, ok...)
+}
+
+func (c *Client) doMax(ctx context.Context, method, userToken, path string, q url.Values, in, out any, limit int, ok ...int) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	u := *c.base
@@ -147,14 +163,14 @@ func (c *Client) do(ctx context.Context, method, userToken, path string, q url.V
 		return 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return 0, ErrTimeout
 		}
 		return 0, err
 	}
-	if len(b) > maxResponse {
+	if len(b) > limit {
 		return 0, errors.New("autosre api answer too large")
 	}
 	if !slices.Contains(ok, resp.StatusCode) {

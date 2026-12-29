@@ -25,6 +25,7 @@ import (
 	"github.com/IUCLabs/autosre/internal/incident"
 	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
 	"github.com/IUCLabs/autosre/internal/issue"
+	"github.com/IUCLabs/autosre/internal/redact"
 )
 
 //go:embed templates/*.html
@@ -168,7 +169,7 @@ func NewHandler(o Options) (*Handler, error) {
 		return nil, err
 	}
 	h := &Handler{o: o, pages: map[string]*template.Template{}, assets: assets}
-	for _, p := range []string{"incidents", "incident", "issues", "error"} {
+	for _, p := range []string{"incidents", "incident", "issues", "run", "error"} {
 		t, err := template.New("layout.html").Funcs(funcs).Funcs(template.FuncMap{"asset": h.assetURL}).ParseFS(templateFS, "templates/layout.html", "templates/"+p+".html")
 		if err != nil {
 			return nil, err
@@ -186,6 +187,8 @@ func (h *Handler) Register(handle func(pattern string, handler http.Handler)) {
 	}
 	handle("GET /incidents", secure(http.HandlerFunc(h.incidents)))
 	handle("GET /incidents/{ref}", secure(http.HandlerFunc(h.incident)))
+	handle("GET /incidents/{ref}/runs/{run_id}", secure(http.HandlerFunc(h.run)))
+	handle("GET /incidents/{ref}/runs/{run_id}/transcript.txt", secure(http.HandlerFunc(h.transcriptText)))
 	handle("POST /incidents/{ref}/triage", secure(http.HandlerFunc(h.triageAction)))
 	handle("POST /incidents/{ref}/issues", secure(http.HandlerFunc(h.issueAction)))
 	handle("GET /issues", secure(http.HandlerFunc(h.issues)))
@@ -217,12 +220,19 @@ var funcs = template.FuncMap{
 	"signOut":    func() string { return signOutPath },
 	"has":        func(s []string, v string) bool { return slices.Contains(s, v) },
 	"severities": func() []string { return severities },
-	"title": func(labels map[string]string) string {
-		if n := labels["alertname"]; n != "" {
-			return n
-		}
-		return "(no alertname)"
-	},
+	"title":      alertTitle,
+	"shown":      redact.Escape,
+	"pretty":     pretty,
+	"ms":         ms,
+	"usd":        usd,
+	"tokens":     tokens,
+}
+
+func alertTitle(labels map[string]string) string {
+	if n := labels["alertname"]; n != "" {
+		return n
+	}
+	return "(no alertname)"
 }
 
 // userToken is the person's Authentik ID token, which oauth2-proxy's --pass-authorization-header puts in Authorization.

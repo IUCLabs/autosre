@@ -1,0 +1,36 @@
+{{define "main"}}
+<p class="crumb"><a href="/incidents/{{.Ref}}#investigation">{{shown .Alert}} <span class="ref">{{.Ref}}</span></a></p>
+<h1>Run {{.Run.RunID}}</h1>
+<dl class="facts">
+<dt>Status</dt><dd><span class="badge">{{.Run.Status}}</span></dd>
+<dt>Investigator</dt><dd>{{.Run.Actor}} ({{.Run.ActorClass}}{{with .Run.Via}} via {{.}}{{end}})</dd>
+<dt>Started</dt><dd>{{ts .Run.CreatedAt}}</dd>
+<dt>Updated</dt><dd>{{ts .Run.UpdatedAt}}</dd>
+{{with .Run.Error}}<dt>Run error</dt><dd class="text">{{shown .}}</dd>{{end}}
+</dl>
+{{if .Transcripts}}
+<p class="pager"><a href="{{.Download}}" download>Download as text</a></p>
+{{range .Transcripts}}
+<section class="session" id="session-{{.Seq}}">
+<h2>Session {{.Seq}}{{if .Truncated}} <span class="badge warn">truncated</span>{{end}}{{if .Redactions}} <span class="badge">{{.Redactions}} redacted</span>{{end}}{{if .IsError}} <span class="badge warn">error</span>{{end}}</h2>
+<dl class="facts">
+<dt>Model</dt><dd>{{with .Model}}{{shown .}}{{else}}<span class="muted">unknown</span>{{end}}</dd>
+<dt>Stop</dt><dd>{{with .StopReason}}{{shown .}}{{else}}<span class="muted">none</span>{{end}}{{with .Subtype}} · {{shown .}}{{end}}</dd>
+<dt>Cost</dt><dd>{{usd .CostUSD}}</dd>
+<dt>Turns</dt><dd>{{.Turns}}</dd>
+<dt>Duration</dt><dd>{{ms .DurationMS}} ({{ms .DurationAPIMS}} in the API)</dd>
+<dt>Tokens</dt><dd>{{tokens .}}</dd>
+{{with .SessionID}}<dt>Session</dt><dd><code>{{shown .}}</code></dd>{{end}}
+<dt>Saved</dt><dd>{{ts .CreatedAt}}</dd>
+</dl>
+<details class="prompt"><summary>Prompt</summary><pre class="transcript">{{shown .Prompt}}</pre></details>
+<h3>Output</h3>
+{{with .Output}}<pre class="transcript">{{shown .}}</pre>{{else}}<p class="empty">No output.</p>{{end}}
+{{with .Structured}}<h3>Structured output</h3><pre class="transcript">{{shown (pretty .)}}</pre>{{end}}
+{{with .Error}}<h3>Error</h3><pre class="transcript error-text">{{shown .}}</pre>{{end}}
+</section>
+{{end}}
+{{else}}
+<p class="empty">No session output saved for this run.</p>
+{{end}}
+{{end}}
