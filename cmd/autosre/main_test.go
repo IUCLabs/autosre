@@ -348,3 +348,49 @@ func TestNewElectorModes(t *testing.T) {
 		t.Fatalf("disabled: err=%v", err)
 	}
 }
+
+func TestAgentArgs(t *testing.T) {
+	if code, _, stderr := runArgs(t, "agent", "--help"); code != 0 || !strings.Contains(stderr, "agent investigate") {
+		t.Fatalf("help: code=%d stderr=%q", code, stderr)
+	}
+	for _, args := range [][]string{{"agent"}, {"agent", "summarise"}} {
+		if code, _, stderr := runArgs(t, args...); code != 1 || !strings.Contains(stderr, "needs a task") {
+			t.Fatalf("%v: code=%d stderr=%q", args, code, stderr)
+		}
+	}
+	if code, _, stderr := runArgs(t, "agent", "investigate", "extra"); code != 1 || !strings.Contains(stderr, "takes no arguments") {
+		t.Fatalf("positional: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestAgentInvestigateRequiresAPISettings(t *testing.T) {
+	t.Setenv("AUTOSRE_TOKEN", "")
+	t.Setenv("AUTOSRE_API_URL", "")
+	code, _, stderr := runArgs(t, "agent", "investigate", "--run-id", "inv-1", "--incident", "inc-0000000000000001")
+	if code != 1 || !strings.Contains(stderr, "AUTOSRE_API_URL") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	t.Setenv("AUTOSRE_API_URL", "https://autosre.example")
+	code, _, stderr = runArgs(t, "agent", "investigate", "--run-id", "inv-1", "--incident", "inc-0000000000000001")
+	if code != 1 || !strings.Contains(stderr, "token is empty") {
+		t.Fatalf("no token: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestAgentInvestigateRefusesBadLLMConfig(t *testing.T) {
+	t.Setenv("AUTOSRE_LLM_COMMAND", `["sh","-c","true"]`)
+	code, _, stderr := runArgs(t, "agent", "investigate")
+	if code != 1 || !strings.Contains(stderr, "llm_command") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestNewLLMUsesConfig(t *testing.T) {
+	cfg := config.Default()
+	cfg.LLMModel = "sonnet"
+	cfg.LLMMaxTurns = 3
+	e := newLLM(cfg)
+	if e.Model != "sonnet" || e.MaxTurns != 3 || e.Timeout != cfg.LLMTimeout || e.MaxBudgetUSD != cfg.LLMMaxBudgetUSD || e.Env != nil {
+		t.Fatalf("%+v", e)
+	}
+}

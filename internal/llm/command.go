@@ -4,8 +4,20 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
+
+// modelRE is a model alias or name; it starts with a letter or digit so a model can never be read as a flag.
+var modelRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,199}$`)
+
+// ValidateModel accepts an empty model (the command's default) or a model alias or name.
+func ValidateModel(m string) error {
+	if m != "" && !modelRE.MatchString(m) {
+		return fmt.Errorf("model must be a model alias or name, got %q", m)
+	}
+	return nil
+}
 
 // claudeFlags is the allowlist for arguments after `claude`; true means the flag takes a value.
 var claudeFlags = map[string]bool{

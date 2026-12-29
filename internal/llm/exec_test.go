@@ -489,3 +489,30 @@ func TestRunKillsBackgroundDescendantsAfterExit(t *testing.T) {
 		t.Fatalf("background descendant outlived the call: %v", err)
 	}
 }
+
+func TestRunFiltersExplicitEnv(t *testing.T) {
+	cmd, dir := fakeClaude(t, "cat '"+mustAbs(t, fixture)+"'")
+	r := runner(cmd)
+	r.Env = []string{"PATH=/usr/bin:/bin", "AUTOSRE_TOKEN=secret", "CCPROXY_URL=z"}
+	if _, _, err := r.Run(context.Background(), req("p")); err != nil {
+		t.Fatal(err)
+	}
+	env := readFile(t, filepath.Join(dir, "env"))
+	if strings.Contains(env, "AUTOSRE_") || !strings.Contains(env, "CCPROXY_URL=z") {
+		t.Fatalf("child env = %q", env)
+	}
+}
+
+func TestRunRefusesBadModelWithoutExecuting(t *testing.T) {
+	cmd, dir := fakeClaude(t, "cat '"+mustAbs(t, fixture)+"'")
+	for _, m := range []string{"--dangerously-skip-permissions", "sonnet; rm", "-p", "a b"} {
+		r := runner(cmd)
+		r.Model = m
+		if _, _, err := r.Run(context.Background(), req("p")); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("model %q: err = %v", m, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "stdin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("command ran: %v", err)
+	}
+}

@@ -1,0 +1,278 @@
+// Package agent runs one investigation of one incident: it reads the incident from the autosre API, asks the model, and writes the
+// findings and recommendation back under the run the Job was started for.
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/IUCLabs/autosre/internal/apiclient"
+	"github.com/IUCLabs/autosre/internal/incident"
+	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
+	"github.com/IUCLabs/autosre/internal/llm"
+)
+
+// MaxFindings caps what one run writes, well under the per-incident llm cap.
+const MaxFindings = 20
+
+// failTimeout bounds the best-effort call that marks the run failed, which runs even once ctx is cancelled.
+const failTimeout = 15 * time.Second
+
+// ErrRunFinished means the run was already failed before this attempt, so there is nothing to do and nothing to mark.
+var ErrRunFinished = errors.New("run has already finished")
+
+// API is the part of the autosre API an investigation uses.
+type API interface {
+	Incident(ctx context.Context, ref string) (incidentapi.DetailResponse, error)
+	RecordRun(ctx context.Context, ref string, req incidentapi.RunRequest) (incidentapi.RunResponse, error)
+	AddFinding(ctx context.Context, ref string, req incidentapi.FindingRequest) (incidentapi.FindingResponse, bool, error)
+	AddRecommendation(ctx context.Context, ref string, req incidentapi.RecommendationRequest) (incidentapi.RecommendationResponse, error)
+}
+
+// Options configures one investigation.
+type Options struct {
+	API    API
+	Runner llm.Runner
+	RunID  string
+	Ref    string
+	Log    *slog.Logger
+}
+
+// answer is what the model returns; Schema describes it.
+type answer struct {
+	Findings       []answerFinding      `json:"findings"`
+	Recommendation answerRecommendation `json:"recommendation"`
+}
+
+type answerFinding struct {
+	Kind     string              `json:"kind"`
+	Text     string              `json:"text"`
+	Evidence []incident.Evidence `json:"evidence"`
+}
+
+type answerRecommendation struct {
+	State       string `json:"state"`
+	DuplicateOf string `json:"duplicate_of"`
+	Rationale   string `json:"rationale"`
+	Confidence  string `json:"confidence"`
+}
+
+// Schema is the JSON Schema the model's answer must match. It keeps to keywords every structured-output path accepts; lengths and
+// counts are enforced when the answer is written.
+func Schema() json.RawMessage {
+	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
+	enum := func(vals []string) map[string]any { return map[string]any{"type": "string", "enum": vals} }
+	obj := func(props map[string]any) map[string]any {
+		req := make([]string, 0, len(props))
+		for k := range props {
+			req = append(req, k)
+		}
+		slices.Sort(req)
+		return map[string]any{"type": "object", "properties": props, "required": req, "additionalProperties": false}
+	}
+	evidence := obj(map[string]any{"type": enum(incident.EvidenceTypes), "ref": str("the query, object, incident ref or URL")})
+	finding := obj(map[string]any{
+		"kind":     enum(incident.FindingKinds),
+		"text":     str(fmt.Sprintf("at most %d characters", incidentapi.MaxFindingText)),
+		"evidence": map[string]any{"type": "array", "items": evidence, "description": fmt.Sprintf("at most %d items", incidentapi.MaxEvidence)},
+	})
+	rec := obj(map[string]any{
+		"state":        enum(incident.RecommendableStates),
+		"duplicate_of": str(`another incident's ref when state is duplicate, otherwise ""`),
+		"rationale":    str(fmt.Sprintf("at most %d characters", incidentapi.MaxRationale)),
+		"confidence":   enum(incident.Confidences),
+	})
+	s := obj(map[string]any{
+		"findings":       map[string]any{"type": "array", "items": finding, "description": fmt.Sprintf("at most %d items", MaxFindings)},
+		"recommendation": rec,
+	})
+	b, _ := json.Marshal(s)
+	return b
+}
+
+// Investigate runs the investigation; after the run has started, any failure is also recorded on the run, best effort.
+func Investigate(ctx context.Context, o Options) error {
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+	if !incident.RunIDRE.MatchString(o.RunID) {
+		return errors.New("run id must be a Kubernetes object name")
+	}
+	if !incident.RefRE.MatchString(o.Ref) {
+		return errors.New("incident ref must look like inc-<16 hex digits>")
+	}
+	if o.API == nil || o.Runner == nil {
+		return errors.New("agent needs an api client and an llm runner")
+	}
+	log := o.Log.With("ref", o.Ref, "run_id", o.RunID)
+	err := investigate(ctx, o, log)
+	if err == nil || errors.Is(err, ErrRunFinished) {
+		return err
+	}
+	log.Error("investigation failed", "err", err)
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failTimeout)
+	defer cancel()
+	if _, ferr := o.API.RecordRun(fctx, o.Ref, incidentapi.RunRequest{RunID: o.RunID, Status: incident.RunFailed, Error: runError(err)}); ferr != nil {
+		log.Warn("could not mark the run failed", "err", ferr)
+	}
+	return err
+}
+
+func investigate(ctx context.Context, o Options, log *slog.Logger) error {
+	d, err := o.API.Incident(ctx, o.Ref)
+	if err != nil {
+		return fmt.Errorf("read incident: %w", err)
+	}
+	for _, r := range d.Runs {
+		if r.RunID != o.RunID {
+			continue
+		}
+		switch r.Status {
+		case incident.RunSucceeded:
+			log.Info("run already succeeded; nothing to do")
+			return nil
+		case incident.RunFailed:
+			return fmt.Errorf("%w: status %s", ErrRunFinished, r.Status)
+		}
+	}
+	if _, err := o.API.RecordRun(ctx, o.Ref, incidentapi.RunRequest{RunID: o.RunID, Status: incident.RunRunning}); err != nil {
+		if apiclient.IsStatus(err, http.StatusConflict) {
+			return fmt.Errorf("%w: %v", ErrRunFinished, err)
+		}
+		return fmt.Errorf("start run: %w", err)
+	}
+	log.Info("investigation started")
+
+	prompt, err := buildPrompt(d)
+	if err != nil {
+		return fmt.Errorf("build prompt: %w", err)
+	}
+	raw, usage, err := o.Runner.Run(ctx, llm.Request{Prompt: prompt, Schema: Schema()})
+	log.Info("model answered", "cost_usd", usage.CostUSD, "turns", usage.Turns, "duration_ms", usage.DurationMS, "subtype", usage.Subtype, "ok", err == nil)
+	if err != nil {
+		return fmt.Errorf("model: %w", err)
+	}
+	var a answer
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return fmt.Errorf("model answer: %w", err)
+	}
+
+	written := 0
+	for i, f := range a.Findings {
+		if written == MaxFindings {
+			log.Warn("model returned more findings than one run may write", "dropped", len(a.Findings)-i)
+			break
+		}
+		req, ok := findingRequest(o.RunID, o.Ref, f)
+		if !ok {
+			log.Warn("dropped an empty or invalid finding", "index", i)
+			continue
+		}
+		if _, _, err := o.API.AddFinding(ctx, o.Ref, req); err != nil {
+			return fmt.Errorf("write finding %d: %w", i, err)
+		}
+		written++
+	}
+	if err := recommend(ctx, o, d.Incident.Ref, a.Recommendation); err != nil {
+		return err
+	}
+	if _, err := o.API.RecordRun(ctx, o.Ref, incidentapi.RunRequest{RunID: o.RunID, Status: incident.RunSucceeded}); err != nil {
+		return fmt.Errorf("finish run: %w", err)
+	}
+	log.Info("investigation succeeded", "findings", written, "recommendation", a.Recommendation.State, "confidence", a.Recommendation.Confidence)
+	return nil
+}
+
+// recommend writes the run's one recommendation; a conflict is accepted when a retried earlier attempt already stored it.
+func recommend(ctx context.Context, o Options, ref string, r answerRecommendation) error {
+	req := incidentapi.RecommendationRequest{RunID: o.RunID, State: strings.TrimSpace(r.State), Confidence: strings.TrimSpace(r.Confidence),
+		Rationale: clean(r.Rationale, incidentapi.MaxRationale, true)}
+	if req.State == incident.TriageDuplicate {
+		req.DuplicateOf = strings.TrimSpace(r.DuplicateOf)
+	}
+	if req.Rationale == "" {
+		return errors.New("model gave a recommendation without a rationale")
+	}
+	_, err := o.API.AddRecommendation(ctx, o.Ref, req)
+	if err == nil || !apiclient.IsStatus(err, http.StatusConflict) {
+		if err != nil {
+			return fmt.Errorf("write recommendation: %w", err)
+		}
+		return nil
+	}
+	d, gerr := o.API.Incident(ctx, ref)
+	if gerr == nil && slices.ContainsFunc(d.Recommendations, func(c incident.Recommendation) bool { return c.RunID == o.RunID }) {
+		return nil
+	}
+	return fmt.Errorf("write recommendation: %w", err)
+}
+
+// findingRequest cleans a model finding to what the API accepts, dropping evidence it would refuse; ok is false when nothing is left.
+func findingRequest(runID, ref string, f answerFinding) (incidentapi.FindingRequest, bool) {
+	req := incidentapi.FindingRequest{RunID: runID, Kind: strings.TrimSpace(f.Kind), Text: clean(f.Text, incidentapi.MaxFindingText, true)}
+	if req.Text == "" || !slices.Contains(incident.FindingKinds, req.Kind) {
+		return req, false
+	}
+	for _, e := range f.Evidence {
+		if len(req.Evidence) == incidentapi.MaxEvidence {
+			break
+		}
+		e.Type, e.Ref = strings.TrimSpace(e.Type), strings.TrimSpace(e.Ref)
+		if !slices.Contains(incident.EvidenceTypes, e.Type) || e.Ref == "" || utf8.RuneCountInString(e.Ref) > incidentapi.MaxEvidenceRef ||
+			clean(e.Ref, incidentapi.MaxEvidenceRef, false) != e.Ref {
+			continue
+		}
+		switch e.Type {
+		case "incident":
+			if !incident.RefRE.MatchString(e.Ref) || e.Ref == ref {
+				continue
+			}
+		case "link":
+			if u, err := url.Parse(e.Ref); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
+				continue
+			}
+		}
+		req.Evidence = append(req.Evidence, e)
+	}
+	return req, true
+}
+
+// clean drops the control and invisible characters the API refuses, keeps newlines and tabs only when multiline, and clips to max characters.
+func clean(s string, max int, multiline bool) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n == max {
+			break
+		}
+		if (r == '\n' || r == '\t') && multiline {
+			b.WriteRune(r)
+			n++
+			continue
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == utf8.RuneError {
+			continue
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// runError is the error text stored on a failed run.
+func runError(err error) string {
+	if s := clean(err.Error(), incidentapi.MaxRunError, true); s != "" {
+		return s
+	}
+	return "investigation failed"
+}

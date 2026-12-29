@@ -553,8 +553,6 @@ const (
 	maxLLMCommandArgSz = 4096
 )
 
-var llmModelRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,199}$`)
-
 func (c Config) validateLLM() error {
 	if len(c.LLMCommand) == 0 || len(c.LLMCommand) > maxLLMCommandArgs {
 		return fmt.Errorf("llm_command must hold 1 to %d arguments", maxLLMCommandArgs)
@@ -567,8 +565,8 @@ func (c Config) validateLLM() error {
 	if err := llm.ValidateCommand(c.LLMCommand); err != nil {
 		return fmt.Errorf("llm_command: %w", err)
 	}
-	if c.LLMModel != "" && !llmModelRE.MatchString(c.LLMModel) {
-		return fmt.Errorf("llm_model must be a model alias or name, got %q", c.LLMModel)
+	if err := llm.ValidateModel(c.LLMModel); err != nil {
+		return fmt.Errorf("llm_model: %w", err)
 	}
 	if c.LLMTimeout < minLLMTimeout || c.LLMTimeout > maxLLMTimeout {
 		return fmt.Errorf("llm_timeout must be between %s and %s, got %s", minLLMTimeout, maxLLMTimeout, c.LLMTimeout)

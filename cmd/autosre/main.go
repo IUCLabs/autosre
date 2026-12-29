@@ -11,14 +11,19 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/IUCLabs/golib/pg"
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 
+	"github.com/IUCLabs/autosre/internal/agent"
+	"github.com/IUCLabs/autosre/internal/apiclient"
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/config"
 	"github.com/IUCLabs/autosre/internal/dbread"
@@ -31,6 +36,7 @@ import (
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/issue/provider/github"
 	"github.com/IUCLabs/autosre/internal/leader"
+	"github.com/IUCLabs/autosre/internal/llm"
 	"github.com/IUCLabs/autosre/internal/oidc"
 	"github.com/IUCLabs/autosre/internal/server"
 	"github.com/IUCLabs/autosre/internal/wiki"
@@ -44,6 +50,7 @@ const usage = `usage: autosre <command> [flags]
 commands:
   serve     run the HTTP server (probes, metrics, alert intake, incident and issue apis) after migrating the database
   wiki      run the web UI, an autosre API client behind oauth2-proxy
+  agent     run one LLM task as a short-lived Job (agent investigate)
   version   print the version
 `
 
@@ -73,6 +80,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "wiki":
 		if err := wikiCmd(ctx, args[1:], stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			_, _ = fmt.Fprintln(stderr, "autosre:", err)
+			return 1
+		}
+		return 0
+	case "agent":
+		if err := agentCmd(ctx, args[1:], stderr); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return 0
 			}
@@ -450,4 +466,68 @@ func newWiki(cfg config.Config, token string, csrfKey []byte, log *slog.Logger) 
 	}
 	h.Register(srv.Handle)
 	return srv, nil
+}
+
+const agentUsage = `usage: autosre agent investigate [flags]
+
+investigate reads one incident, asks the model about it and writes findings and a recommendation under the given run.
+The API token is read from ` + config.EnvPrefix + `TOKEN only.
+`
+
+// agentAPITimeout bounds each API call an agent makes.
+const agentAPITimeout = 30 * time.Second
+
+// agentCmd runs one LLM task; it holds only its own actor's API token and drops every AUTOSRE_* variable from the model's environment.
+func agentCmd(ctx context.Context, args []string, stderr io.Writer) error {
+	switch {
+	case len(args) > 0 && slices.Contains([]string{"-h", "--help", "help"}, args[0]):
+		_, _ = fmt.Fprint(stderr, agentUsage)
+		return flag.ErrHelp
+	case len(args) == 0 || args[0] != "investigate":
+		_, _ = fmt.Fprint(stderr, agentUsage)
+		return errors.New("agent needs a task: investigate")
+	}
+	fs := flag.NewFlagSet("agent investigate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	env := func(name string) string { return os.Getenv(config.EnvPrefix + name) }
+	configPath := fs.String("config", env("CONFIG"), "YAML config file (env "+config.EnvPrefix+"CONFIG)")
+	runID := fs.String("run-id", env("RUN_ID"), "investigation run to write under (env "+config.EnvPrefix+"RUN_ID)")
+	ref := fs.String("incident", env("INCIDENT_REF"), "incident ref (env "+config.EnvPrefix+"INCIDENT_REF)")
+	apiURL := fs.String("api-url", env("API_URL"), "autosre API base URL (env "+config.EnvPrefix+"API_URL)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("agent investigate takes no arguments, got %q", fs.Arg(0))
+	}
+	cfg, err := config.Load(*configPath, os.LookupEnv)
+	if err != nil {
+		return err
+	}
+	log, err := cfg.Logger(os.Stdout)
+	if err != nil {
+		return err
+	}
+	client, err := apiclient.New(*apiURL, env("TOKEN"), agentAPITimeout)
+	if err != nil {
+		return fmt.Errorf("%w (set %sAPI_URL and %sTOKEN)", err, config.EnvPrefix, config.EnvPrefix)
+	}
+	log.Info("starting autosre agent", "version", version, "task", "investigate")
+	return agent.Investigate(ctx, agent.Options{
+		API:    client,
+		Runner: newLLM(cfg),
+		RunID:  strings.TrimSpace(*runID),
+		Ref:    strings.TrimSpace(*ref),
+		Log:    log,
+	})
+}
+
+func newLLM(cfg config.Config) *llm.Exec {
+	return &llm.Exec{
+		Command:      cfg.LLMCommand,
+		Model:        cfg.LLMModel,
+		Timeout:      cfg.LLMTimeout,
+		MaxTurns:     cfg.LLMMaxTurns,
+		MaxBudgetUSD: cfg.LLMMaxBudgetUSD,
+	}
 }

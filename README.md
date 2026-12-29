@@ -32,7 +32,7 @@ AUTOSRE_DATABASE_URL=postgres://autosre:...@localhost:5432/autosre?sslmode=disab
 
 On SIGTERM the server fails readiness but keeps serving for `shutdown_delay`, so probes see the 503 and the Service drops the pod before the listener closes; it then drains in-flight requests for up to `shutdown_timeout`. A second SIGTERM or SIGINT exits immediately. Set the pod's `terminationGracePeriodSeconds` above `shutdown_delay` + `shutdown_timeout`.
 
-The image's entrypoint is the `autosre` binary with no default command (it prints usage and exits 2), matching the ko-built release image; the Deployment must pass `args: ["serve"]` (or `["wiki"]` for the [wiki](#wiki)).
+The image's entrypoint is the `autosre` binary with no default command (it prints usage and exits 2), matching the ko-built release image; the Deployment must pass `args: ["serve"]` (or `["wiki"]` for the [wiki](#wiki)), and an investigation Job `args: ["agent", "investigate"]` ([Investigation jobs](#investigation-jobs)).
 
 ## Configure
 
@@ -98,13 +98,27 @@ Durations need a unit (`30s`); bare numbers and sub-second values are rejected.
 
 ### LLM calls
 
-`internal/llm` asks the model questions with a headless Claude Code run, reached only through [ccproxy](https://github.com/IUCLabs/ccproxy): `ccproxy key exec --` sets the credentials in the command's environment, so autosre never holds a key. It is not wired into `serve` yet. Each call:
+`internal/llm` asks the model questions with a headless Claude Code run, reached only through [ccproxy](https://github.com/IUCLabs/ccproxy): `ccproxy key exec --` sets the credentials in the command's environment, so autosre never holds a key. `serve` does not call it; [`autosre agent investigate`](#investigation-jobs) does. Each call:
 
-- runs `llm_command` plus `--model`, `--max-turns`, `--max-budget-usd` and `--json-schema`, with the prompt on stdin only (never in argv), and drops every `AUTOSRE_*` variable from the command's environment;
+- runs `llm_command` plus `--model`, `--max-turns`, `--max-budget-usd` and `--json-schema`, with the prompt on stdin only (never in argv), and drops every `AUTOSRE_*` variable from the command's environment (also when a caller passes its own environment); refuses an `llm_model` that is not an alias or model name before building any arguments;
 - always adds `--tools "" --strict-mcp-config --setting-sources "" --permission-mode dontAsk --no-session-persistence`, so the model has no built-in tools or MCP servers to read files such as the mounted secrets with, and no user, project or local settings, hooks or `CLAUDE.md` load, and runs the command in a fresh empty temporary directory that is removed afterwards. Confirm on the first in-pod run that `--json-schema` still fills `structured_output` with no tools; if not, the `result`-text fallback below applies;
 - kills the command's process group at `llm_timeout`, and again once the command exits so nothing it backgrounded keeps running, and refuses more than 4 MiB of stdout;
 - reads the `--output-format json` result and fails on a non-`success` subtype, `is_error`, a `total_cost_usd` above `llm_max_budget_usd` or a `num_turns` above `llm_max_turns`;
-- takes the answer from `structured_output`, or else from `result` only when the whole trimmed text is exactly one JSON object, or exactly one ` ``` ` or ` ```json ` fence whose body is exactly one JSON object and nothing else (an object inside prose, several objects or fences, an array, or trailing text is an error, so an object quoted from the evidence never becomes the answer), and validates it against the caller's schema, rejecting duplicate keys. The validator supports `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `minItems` and `maxItems`; any other keyword fails the schema, and an object schema without `additionalProperties` rejects extra properties.
+- takes the answer from `structured_output`, or else from `result` only when the whole trimmed text is exactly one JSON object, or exactly one ` ``` ` or ` ```json ` fence whose body is exactly one JSON object and nothing else (an object inside prose, several objects or fences, an array, or trailing text is an error, so an object quoted from the evidence never becomes the answer), and validates it against the caller's schema, rejecting duplicate keys. The validator supports `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `minItems` and `maxItems`; any other keyword fails the schema, and an object schema (`type` `object`, or `properties` declared) without `additionalProperties` rejects extra properties; an untyped `{}` accepts any value.
+
+### Investigation jobs
+
+`autosre agent investigate` is what a short-lived Kubernetes Job runs to investigate one incident. It reads the incident from the API, asks the model (no tools; it sees only the incident's labels, annotations, links, recent events and earlier findings and recommendations, marked as untrusted data), and writes the answer back through the [Investigation API](#investigation-api) under the run it was started for: the run moves to `running`, each finding is posted (at most 20 per run; text is clipped to the API's limits and evidence the API would refuse is dropped), then the run's one recommendation, then `succeeded`. On any failure it moves the run to `failed` with the error, best effort, also after SIGTERM, and exits non-zero. A run that already `succeeded` exits 0 without writing; one that already `failed` exits non-zero without writing.
+
+| Flag | Env | Meaning |
+| --- | --- | --- |
+| `--run-id` | `AUTOSRE_RUN_ID` | the run to write under; normally created `queued` by the caller for the same `llm` actor |
+| `--incident` | `AUTOSRE_INCIDENT_REF` | the incident's `inc-` ref |
+| `--api-url` | `AUTOSRE_API_URL` | the autosre API base URL |
+| - | `AUTOSRE_TOKEN` | the `llm` actor's API token; env only, never passed to the model |
+| `--config` | `AUTOSRE_CONFIG` | optional; the `llm_*` keys and their `AUTOSRE_LLM_*` overrides apply as above |
+
+The command needs a writable `HOME` and temporary directory (for a read-only root filesystem, mount an `emptyDir` at `/tmp` and set `HOME=/tmp`). With ccproxy copied into the pod, set `AUTOSRE_LLM_COMMAND` as a JSON array, e.g. `["/ccproxy/ccproxy","key","exec","--","claude","-p","--output-format","json"]`.
 
 ### Upgrading from the alert issue writer
 
@@ -331,7 +345,7 @@ An investigator (an `llm` [API actor](#api-actors)) or a person (a `human` token
 {"run_id": "inv-7f3a", "kind": "cause", "text": "The node's root disk filled at 02:10.", "evidence": [{"type": "metrics", "ref": "node_filesystem_avail_bytes{mountpoint=\"/\"}"}, {"type": "incident", "ref": "inc-4f1c09a2b7d3e816"}]}
 ```
 
-`kind` is `observation`, `hypothesis`, `cause`, `impact` or `mitigation`; `text` is required, at most 4000 characters, line breaks allowed. `run_id` is required for an `llm` actor and optional for a person (who may add a finding outside any run); when set it must name an open run of this incident started by the caller. `evidence` is at most 20 items of `type` `metrics`, `logs`, `kube`, `incident` or `link` and a one-line `ref` of at most 1000 characters: an `incident` ref must be another `inc-` ref and a `link` an `http`/`https` URL with no credentials. Evidence is shown as text, never followed. An `llm` may add at most 200 findings per incident, counted over `llm` findings only; people are not capped. The response is `201` `{"finding": {...}}`. A write is safe to retry: repeating a finding the same actor already made (same `run_id`, `kind`, `text` and `evidence`) adds nothing and no event, and returns the stored finding with `200`; the same text with other evidence is a new finding (`201`).
+`kind` is `observation`, `hypothesis`, `cause`, `impact` or `mitigation`; `text` is required, at most 4000 characters, line breaks allowed. `run_id` is required for an `llm` actor and optional for a person (who may add a finding outside any run); when set it must name an open run of this incident started by the caller. `evidence` is at most 20 items of `type` `metrics`, `logs`, `kube`, `incident` or `link` and a one-line `ref` of at most 1000 characters: an `incident` ref must be another `inc-` ref and a `link` an `http`/`https` URL with no credentials. Evidence is shown as text, never followed. An `llm` may add at most 200 findings per incident, counted over `llm` findings only; people are not capped. The response is `201` `{"finding": {...}}`. A write is safe to retry: repeating a finding the same actor already made (same `run_id`, `kind`, `text` and `evidence`) adds nothing and no event, and returns the stored finding with `200`; the same text with other evidence is a new finding (`201`). The repeat check comes before the open-run check, so a retry that lands after its run finished still gets `200`; a new finding under a finished run is `409`.
 
 `POST /api/v1/incidents/{ref}/recommendations` records a run's recommendation:
 
