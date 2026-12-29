@@ -1,7 +1,8 @@
 // Package api serves incidents and their triage over HTTP: a list with
 // filters and search, a detail read, a triage endpoint whose transitions
 // are checked against the caller's actor class and audited, and investigation
-// writes: run status, findings and a per-run triage recommendation.
+// writes: run status, findings and a per-run triage recommendation; and the
+// agent queue, which a human approver reorders.
 package api
 
 import (
@@ -84,6 +85,7 @@ type Metrics struct {
 	transitions     *prometheus.CounterVec
 	investigation   *prometheus.CounterVec
 	transcriptReads *prometheus.CounterVec
+	queue           *prometheus.CounterVec
 }
 
 // NewMetrics registers the incident API collectors on reg.
@@ -105,8 +107,12 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "autosre_transcript_reads_total",
 			Help: "Transcript read requests, by outcome (read, forbidden, not_found, unauthorized, error).",
 		}, []string{"outcome"}),
+		queue: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "autosre_agent_queue_requests_total",
+			Help: "Agent queue API requests, by endpoint (read, move, unpin) and outcome.",
+		}, []string{"endpoint", "outcome"}),
 	}
-	reg.MustRegister(m.requests, m.transitions, m.investigation, m.transcriptReads)
+	reg.MustRegister(m.requests, m.transitions, m.investigation, m.transcriptReads, m.queue)
 	for _, o := range outcomes {
 		m.requests.WithLabelValues(o)
 	}
@@ -117,6 +123,14 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	}
 	for _, o := range []string{OutcomeRead, OutcomeForbidden, OutcomeNotFound, OutcomeUnauthorized, OutcomeError} {
 		m.transcriptReads.WithLabelValues(o)
+	}
+	for _, o := range []string{OutcomeOK, OutcomeNotFound, OutcomeForbidden, OutcomeUnauthorized, OutcomeError} {
+		m.queue.WithLabelValues(endpointQueueRead, o)
+	}
+	for _, e := range []string{endpointQueueMove, endpointQueueUnpin} {
+		for _, o := range outcomes {
+			m.queue.WithLabelValues(e, o)
+		}
 	}
 	return m
 }
@@ -146,10 +160,15 @@ type Options struct {
 	// Targets, when set, says whether a suggested target is in the issue allowlist; nil when no provider is configured.
 	Targets *issue.Targets
 	// Reads bounds the list and detail reads; share one gate with every other API read.
-	Reads   *dbread.Gate
-	Metrics *Metrics
-	Log     *slog.Logger
-	Now     func() time.Time
+	Reads *dbread.Gate
+	// Queue serves the agent queue; nil when investigation Jobs are off, and the queue endpoints answer 404.
+	Queue QueueStore
+	// AgentMaxIncidentAge and AgentMaxConcurrent are the Job controller's agent_max_incident_age and agent_max_concurrent.
+	AgentMaxIncidentAge time.Duration
+	AgentMaxConcurrent  int
+	Metrics             *Metrics
+	Log                 *slog.Logger
+	Now                 func() time.Time
 }
 
 // Handler serves the incident API.
@@ -162,6 +181,9 @@ func NewHandler(o Options) (*Handler, error) {
 	}
 	if o.Store == nil || o.Issues == nil || o.Metrics == nil {
 		return nil, errors.New("incident api needs a store, issues and metrics")
+	}
+	if o.Queue != nil && (o.AgentMaxIncidentAge <= 0 || o.AgentMaxConcurrent < 1) {
+		return nil, errors.New("incident api agent queue needs a max incident age and max concurrency")
 	}
 	if o.Log == nil {
 		o.Log = slog.Default()
@@ -185,6 +207,8 @@ func (h *Handler) Register(handle func(pattern string, handler http.Handler)) {
 	handle("POST "+RecommendationsPath, http.HandlerFunc(h.recommendation))
 	handle("POST "+TranscriptPath, http.HandlerFunc(h.transcript))
 	handle("GET "+TranscriptPath, http.HandlerFunc(h.transcripts))
+	handle("GET "+QueuePath, http.HandlerFunc(h.queue))
+	handle("POST "+QueueMovesPath, http.HandlerFunc(h.queueMove))
 }
 
 type errorBody struct {

@@ -139,3 +139,39 @@ func TestSchemaRejectsHugeNumbersFast(t *testing.T) {
 		t.Fatalf("rejecting %d bytes of huge numbers took %s", len(answer), d)
 	}
 }
+
+func TestStrictDefaultOnlyForObjectSchemas(t *testing.T) {
+	s, err := CompileSchema(json.RawMessage(`{
+		"type": "object",
+		"properties": {
+			"any": {},
+			"described": {"description": "free-form"},
+			"strings": {"type": ["string", "null"]},
+			"closed": {"type": "object"},
+			"shaped": {"properties": {"a": {"type": "string"}}}
+		}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{
+		`{"any":{"x":1,"y":[1]}}`,
+		`{"any":3}`,
+		`{"described":{"nested":{"deep":true}}}`,
+		`{"closed":{}}`,
+		`{"shaped":{"a":"b"}}`,
+	} {
+		if err := s.Validate([]byte(v)); err != nil {
+			t.Errorf("%s: %v", v, err)
+		}
+	}
+	for _, v := range []string{
+		`{"extra":1}`,
+		`{"closed":{"x":1}}`,
+		`{"shaped":{"a":"b","c":1}}`,
+	} {
+		if err := s.Validate([]byte(v)); !errors.Is(err, ErrSchemaMismatch) {
+			t.Errorf("%s: err = %v, want ErrSchemaMismatch", v, err)
+		}
+	}
+}

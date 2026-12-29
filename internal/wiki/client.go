@@ -107,6 +107,19 @@ func (c *Client) SubmitIssue(ctx context.Context, userToken string, req issueapi
 	return out, code == http.StatusAccepted, err
 }
 
+// AgentQueue is GET /api/v1/agent/queue; an APIError with status 404 means autosre runs no investigation agent.
+func (c *Client) AgentQueue(ctx context.Context, userToken string) (incidentapi.QueueResponse, error) {
+	var out incidentapi.QueueResponse
+	return out, c.get(ctx, userToken, incidentapi.QueuePath, nil, &out)
+}
+
+// MoveInQueue is POST /api/v1/agent/queue/moves.
+func (c *Client) MoveInQueue(ctx context.Context, userToken string, req incidentapi.QueueMoveRequest) (incidentapi.QueueMoveResponse, error) {
+	var out incidentapi.QueueMoveResponse
+	_, err := c.do(ctx, http.MethodPost, userToken, incidentapi.QueueMovesPath, nil, req, &out, http.StatusOK)
+	return out, err
+}
+
 func (c *Client) get(ctx context.Context, userToken, path string, q url.Values, out any) error {
 	_, err := c.do(ctx, http.MethodGet, userToken, path, q, nil, out, http.StatusOK)
 	return err

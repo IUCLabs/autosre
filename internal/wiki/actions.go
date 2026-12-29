@@ -129,26 +129,35 @@ func cleanText(s string) bool {
 	return true
 }
 
-// beginAction checks the user token, the ref and the form's CSRF token, refusing with no API call; it returns the ID token.
+// beginAction checks the ref, then the form as beginForm does; it returns the ID token and the ref.
 func (h *Handler) beginAction(w http.ResponseWriter, r *http.Request) (string, string, bool) {
-	tok, ok := h.requireUser(w, r)
-	if !ok {
-		return "", "", false
-	}
 	ref := r.PathValue("ref")
 	if !incident.RefRE.MatchString(ref) {
-		h.fail(w, http.StatusNotFound, "Not found", "There is no incident with that reference.", "", 0)
+		if _, ok := h.requireUser(w, r); ok {
+			h.fail(w, http.StatusNotFound, "Not found", "There is no incident with that reference.", "", 0)
+		}
 		return "", "", false
+	}
+	tok, ok := h.beginForm(w, r, "/incidents/"+ref, "incident")
+	return tok, ref, ok
+}
+
+// beginForm checks the user token, the form's size and its CSRF token, refusing with no API call; back is the page the
+// form came from, named what in the refusal. It returns the ID token.
+func (h *Handler) beginForm(w http.ResponseWriter, r *http.Request, back, what string) (string, bool) {
+	tok, ok := h.requireUser(w, r)
+	if !ok {
+		return "", false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxForm)
 	if err := r.ParseForm(); err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
 			h.fail(w, http.StatusRequestEntityTooLarge, "Form too large", "The form was larger than the wiki accepts.", "", 0)
-			return "", "", false
+			return "", false
 		}
 		h.fail(w, http.StatusBadRequest, "Bad form", "The form could not be read.", "", 0)
-		return "", "", false
+		return "", false
 	}
 	if err := h.o.CSRF.Check(r, subject(tok), r.PostForm.Get("csrf")); err != nil {
 		var ce *csrfError
@@ -158,15 +167,15 @@ func (h *Handler) beginAction(w http.ResponseWriter, r *http.Request) (string, s
 		}
 		h.o.Metrics.csrf.WithLabelValues(reason).Inc()
 		h.o.Log.Warn("wiki form rejected", "path", r.URL.Path, "reason", reason)
-		msg := "The form could not be verified as one the wiki gave you. Reload the incident and submit it again."
+		msg := "The form could not be verified as one the wiki gave you. Reload the " + what + " and submit it again."
 		if reason == csrfExpired {
-			msg = "The form is too old. Reload the incident and submit it again."
+			msg = "The form is too old. Reload the " + what + " and submit it again."
 		}
 		h.render(w, "error", http.StatusForbidden, errorPage{Title: "Form rejected", Status: http.StatusForbidden, Heading: "Form rejected",
-			Message: msg, Back: "/incidents/" + ref})
-		return "", "", false
+			Message: msg, Back: back})
+		return "", false
 	}
-	return tok, ref, true
+	return tok, true
 }
 
 func (h *Handler) triageAction(w http.ResponseWriter, r *http.Request) {
