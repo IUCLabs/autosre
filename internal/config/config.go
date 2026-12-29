@@ -139,6 +139,8 @@ type Config struct {
 	AgentMemoryRequest string `yaml:"agent_memory_request"`
 	AgentCPULimit      string `yaml:"agent_cpu_limit"`
 	AgentMemoryLimit   string `yaml:"agent_memory_limit"`
+	// AgentPersonaURL is fetched by the agent at start and appended to the model's system prompt; empty means no persona.
+	AgentPersonaURL string `yaml:"agent_persona_url"`
 	// CCProxy* configure the agent pod's ccproxy: the init container's image and what `ccproxy key exec` logs in with.
 	CCProxyImage         string `yaml:"ccproxy_image"`
 	CCProxyURL           string `yaml:"ccproxy_url"`
@@ -429,6 +431,7 @@ func applyAgentEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		"AGENT_MEMORY_REQUEST":    &cfg.AgentMemoryRequest,
 		"AGENT_CPU_LIMIT":         &cfg.AgentCPULimit,
 		"AGENT_MEMORY_LIMIT":      &cfg.AgentMemoryLimit,
+		"AGENT_PERSONA_URL":       &cfg.AgentPersonaURL,
 		"CCPROXY_IMAGE":           &cfg.CCProxyImage,
 		"CCPROXY_URL":             &cfg.CCProxyURL,
 		"CCPROXY_ROLE":            &cfg.CCProxyRole,
@@ -757,6 +760,17 @@ func httpBase(raw string, httpsOnly bool) bool {
 	return u.Scheme == "https" || (u.Scheme == "http" && !httpsOnly)
 }
 
+// maxPersonaURL bounds agent_persona_url, which is passed to every Job as env.
+const maxPersonaURL = 2048
+
+func validPersonaURL(raw string) bool {
+	if len(raw) > maxPersonaURL {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.Fragment == "" && u.User == nil
+}
+
 func (c Config) validateAgent() error {
 	if c.AgentInterval < minDuration {
 		return fmt.Errorf("agent_interval must be at least %s, got %s", minDuration, c.AgentInterval)
@@ -780,6 +794,9 @@ func (c Config) validateAgent() error {
 	}
 	if _, err := agentjob.Resources(c.AgentCPURequest, c.AgentMemoryRequest, c.AgentCPULimit, c.AgentMemoryLimit); err != nil {
 		return err
+	}
+	if c.AgentPersonaURL != "" && !validPersonaURL(c.AgentPersonaURL) {
+		return fmt.Errorf("agent_persona_url must be an http(s) URL of at most %d characters without fragment or credentials", maxPersonaURL)
 	}
 	if !c.AgentEnabled() {
 		return nil
@@ -845,6 +862,7 @@ func (c Config) AgentSpec(namespace string) (agentjob.Spec, error) {
 		LLMTimeout:      c.LLMTimeout,
 		LLMMaxTurns:     c.LLMMaxTurns,
 		LLMMaxBudgetUSD: c.LLMMaxBudgetUSD,
+		PersonaURL:      c.AgentPersonaURL,
 	}, nil
 }
 

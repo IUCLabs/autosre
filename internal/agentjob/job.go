@@ -70,6 +70,7 @@ type Spec struct {
 	LLMTimeout      time.Duration
 	LLMMaxTurns     int
 	LLMMaxBudgetUSD float64
+	PersonaURL      string
 }
 
 // JobName is the Job a run id names; run ids are DNS labels short enough to take the prefix.
@@ -112,6 +113,9 @@ func (s Spec) Job(runID, ref string) *batchv1.Job {
 	}
 	if s.LLMModel != "" {
 		env = append(env, corev1.EnvVar{Name: "AUTOSRE_LLM_MODEL", Value: s.LLMModel})
+	}
+	if s.PersonaURL != "" {
+		env = append(env, corev1.EnvVar{Name: "AUTOSRE_AGENT_PERSONA_URL", Value: s.PersonaURL})
 	}
 	env = append(env,
 		corev1.EnvVar{Name: "VAULT_ADDR", Value: s.VaultAddr},

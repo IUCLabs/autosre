@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,7 +42,7 @@ var HardeningFlags = []string{
 }
 
 // Exec runs Command, which must pass ValidateCommand, with the prompt on stdin, in a fresh empty working directory,
-// and appends HardeningFlags, --model, --max-turns, --max-budget-usd and --json-schema.
+// and appends HardeningFlags, --append-system-prompt-file when the request has a persona, --model, --max-turns, --max-budget-usd and --json-schema.
 type Exec struct {
 	Command        []string
 	Model          string
@@ -88,6 +89,9 @@ func (e *Exec) Run(ctx context.Context, req Request) (json.RawMessage, Session, 
 	if strings.TrimSpace(req.Prompt) == "" || len(req.Prompt) > MaxPromptBytes {
 		return nil, Session{}, fmt.Errorf("%w: prompt must be 1 to %d bytes", ErrInvalidRequest, MaxPromptBytes)
 	}
+	if req.PersonaFile != "" && (!filepath.IsAbs(req.PersonaFile) || strings.ContainsRune(req.PersonaFile, 0)) {
+		return nil, Session{}, fmt.Errorf("%w: persona file must be an absolute path", ErrInvalidRequest)
+	}
 	schema, err := CompileSchema(req.Schema)
 	if err != nil {
 		return nil, Session{}, err
@@ -97,7 +101,7 @@ func (e *Exec) Run(ctx context.Context, req Request) (json.RawMessage, Session, 
 		return nil, Session{}, fmt.Errorf("%w: %v", ErrInvalidSchema, err)
 	}
 
-	stdout, exitErr, err := e.exec(ctx, e.args(compact.String()), req.Prompt)
+	stdout, exitErr, err := e.exec(ctx, e.args(compact.String(), req.PersonaFile), req.Prompt)
 	if err != nil {
 		return nil, Session{}, err
 	}
@@ -170,8 +174,11 @@ func lenient[T any](raw json.RawMessage, v *T) {
 	}
 }
 
-func (e *Exec) args(schema string) []string {
+func (e *Exec) args(schema, personaFile string) []string {
 	args := append(slices.Clone(e.Command[1:]), HardeningFlags...)
+	if personaFile != "" {
+		args = append(args, "--append-system-prompt-file", personaFile)
+	}
 	if e.Model != "" {
 		args = append(args, "--model", e.Model)
 	}

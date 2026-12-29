@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -49,6 +50,11 @@ type Options struct {
 	RunID  string
 	Ref    string
 	Log    *slog.Logger
+	// PersonaURL, when set, is fetched at start and appended to the model's system prompt; a failed fetch fails the run.
+	PersonaURL string
+	HTTPClient *http.Client
+	// TempDir is where the persona file is written; empty means os.TempDir().
+	TempDir string
 }
 
 // answer is what the model returns; Schema describes it.
@@ -166,11 +172,19 @@ func investigate(ctx context.Context, o Options, log *slog.Logger) error {
 	}
 	log.Info("investigation started")
 
-	prompt, err := buildPrompt(d)
-	if err != nil {
+	req := llm.Request{Schema: Schema()}
+	if o.PersonaURL != "" {
+		path, err := writePersona(ctx, o.HTTPClient, o.PersonaURL, o.TempDir)
+		if err != nil {
+			return fmt.Errorf("persona: %w", err)
+		}
+		defer func() { _ = os.Remove(path) }()
+		req.PersonaFile = path
+	}
+	if req.Prompt, err = buildPrompt(d); err != nil {
 		return fmt.Errorf("build prompt: %w", err)
 	}
-	raw, usage, err := o.Runner.Run(ctx, llm.Request{Prompt: prompt, Schema: Schema()})
+	raw, usage, err := o.Runner.Run(ctx, req)
 	log.Info("model answered", "cost_usd", usage.CostUSD, "turns", usage.Turns, "duration_ms", usage.DurationMS, "subtype", usage.Subtype, "ok", err == nil)
 	if err != nil {
 		return fmt.Errorf("model: %w", err)

@@ -17,6 +17,8 @@ type Request struct {
 	Prompt string
 	// Schema is the JSON Schema the answer must match; see CompileSchema for the supported subset.
 	Schema json.RawMessage
+	// PersonaFile is an absolute path whose contents are appended to the system prompt; empty means none.
+	PersonaFile string
 }
 
 // Usage is what the command reported about the run; zero values mean it did not say.

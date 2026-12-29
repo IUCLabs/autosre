@@ -884,6 +884,40 @@ func TestAgentSettings(t *testing.T) {
 	}
 }
 
+func TestAgentPersonaURL(t *testing.T) {
+	cfg, err := Load("", env(nil))
+	if err != nil || cfg.AgentPersonaURL != "" {
+		t.Fatalf("default persona url %q: %v", cfg.AgentPersonaURL, err)
+	}
+	cfg, err = Load(writeFile(t, agentYAML+"agent_persona_url: https://example.com/personas/sre.md\n"), agentEnv(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := cfg.AgentSpec("autosre")
+	if err != nil || spec.PersonaURL != "https://example.com/personas/sre.md" {
+		t.Fatalf("spec persona %q: %v", spec.PersonaURL, err)
+	}
+	for _, u := range []string{"https://example.com/p.md", "http://persona.example.svc/p.md?ref=main"} {
+		cfg, err := Load("", env(map[string]string{"AUTOSRE_AGENT_PERSONA_URL": u}))
+		if err != nil || cfg.AgentPersonaURL != u {
+			t.Errorf("%s: %q %v", u, cfg.AgentPersonaURL, err)
+		}
+	}
+	for name, u := range map[string]string{
+		"relative":    "/personas/p.md",
+		"ftp":         "ftp://example.com/p.md",
+		"file":        "file:///etc/passwd",
+		"no host":     "https:///p.md",
+		"credentials": "https://user:pass@example.com/p.md",
+		"fragment":    "https://example.com/p.md#x",
+		"too long":    "https://example.com/" + strings.Repeat("a", 2048),
+	} {
+		if _, err := Load("", env(map[string]string{"AUTOSRE_AGENT_PERSONA_URL": u})); err == nil || !strings.Contains(err.Error(), "agent_persona_url") {
+			t.Errorf("%s accepted: %v", name, err)
+		}
+	}
+}
+
 func TestAgentInvalid(t *testing.T) {
 	if _, err := Load(writeFile(t, agentYAML), agentEnv(nil)); err != nil {
 		t.Fatalf("base config: %v", err)
