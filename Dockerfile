@@ -1,6 +1,7 @@
 ARG BASE_IMAGE=docker.io/library/almalinux:9
+ARG GO_IMAGE=docker.io/library/golang:1.25-alpine
 
-FROM golang:1.25-alpine AS builder
+FROM ${GO_IMAGE} AS builder
 
 WORKDIR /build
 
@@ -28,7 +29,9 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # hadolint ignore=DL3041
 RUN set -eux; \
     curl -fsSL -o /tmp/claude-code.asc "${CLAUDE_CODE_GPG_KEY_URL}"; \
-    fpr=$(gpg --batch --with-colons --show-keys /tmp/claude-code.asc | awk -F: '$1 == "fpr" { print $10; exit }'); \
+    keys=$(gpg --batch --with-colons --show-keys /tmp/claude-code.asc); \
+    test "$(awk -F: '$1 == "pub"' <<<"${keys}" | wc -l)" -eq 1; \
+    fpr=$(awk -F: '$1 == "fpr" { print $10; exit }' <<<"${keys}"); \
     test "${fpr}" = "${CLAUDE_CODE_GPG_FINGERPRINT}"; \
     rpm --import /tmp/claude-code.asc; \
     rm -f /tmp/claude-code.asc; \

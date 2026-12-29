@@ -14,7 +14,7 @@ jobs:
       contents: read
       packages: write
 
-  # docker-internal/autosre-agent:<version> (distros/alma9)
+  # autosre-agent:<version> (distros/alma9)
   agent-image:
     uses: IUCLabs/workflows/.github/workflows/container-image.yml@v0.2.0
     permissions:
