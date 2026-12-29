@@ -31,6 +31,9 @@ const failTimeout = 15 * time.Second
 // ErrRunFinished means the run was already failed before this attempt, so there is nothing to do and nothing to mark.
 var ErrRunFinished = errors.New("run has already finished")
 
+// ErrInterrupted means an earlier attempt wrote findings but no recommendation; asking the model again would write a second set.
+var ErrInterrupted = errors.New("an earlier attempt was interrupted after writing findings")
+
 // API is the part of the autosre API an investigation uses.
 type API interface {
 	Incident(ctx context.Context, ref string) (incidentapi.DetailResponse, error)
@@ -151,6 +154,9 @@ func investigate(ctx context.Context, o Options, log *slog.Logger) error {
 			return fmt.Errorf("finish run: %w", err)
 		}
 		return nil
+	}
+	if slices.ContainsFunc(d.Findings, func(f incident.Finding) bool { return f.RunID == o.RunID }) {
+		return ErrInterrupted
 	}
 	if _, err := o.API.RecordRun(ctx, o.Ref, incidentapi.RunRequest{RunID: o.RunID, Status: incident.RunRunning}); err != nil {
 		if isAPIError(err, http.StatusConflict, "run_id") {

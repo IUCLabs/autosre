@@ -13,18 +13,19 @@ import (
 )
 
 // Prompt bounds: the newest items are kept, every free-text value is clipped, and older items are dropped until the data fits in
-// maxPromptData bytes, well under llm.MaxPromptBytes.
+// maxPromptData bytes (about 60-70k tokens), leaving the model's context room for the instructions and its answer.
 const (
 	promptEvents   = 100
 	promptFindings = 50
 	promptRecs     = 10
 	promptEvidence = 5
 	maxPromptValue = 2000
-	maxPromptData  = 1 << 20
+	maxPromptData  = 256 << 10
 )
 
-// markerRE matches the data block's BEGIN/END markers in any case and spacing, so the data cannot open or close a block.
-var markerRE = regexp.MustCompile(`(?i)\b(begin|end)[\s\p{Zs}\p{Cf}_-]*incident[\s\p{Zs}\p{Cf}_-]*data`)
+// markerRE matches the data block's BEGIN/END markers in any case and spacing, so the data cannot open or close a block. It has no
+// word-boundary anchor: in encoded JSON a newline before a marker is the escape \n, whose n is a word character.
+var markerRE = regexp.MustCompile(`(?i)(begin|end)[\s\p{Z}\p{Cf}_-]*incident[\s\p{Z}\p{Cf}_-]*data`)
 
 // investigatePrompt is the only instruction the model gets; everything between the markers is untrusted data.
 const investigatePrompt = `You are autosre's incident investigator. You are reviewing one alerting incident and must report what you can
@@ -164,7 +165,7 @@ func renderPrompt(d incidentapi.DetailResponse, budget int) (string, error) {
 		"MaxFindingText": incidentapi.MaxFindingText,
 		"MaxEvidence":    incidentapi.MaxEvidence,
 		"MaxRationale":   incidentapi.MaxRationale,
-		"Data":           markerRE.ReplaceAllString(string(data), "${1}_INCIDENT_DATA"),
+		"Data":           defuse(string(data)),
 	})
 	return b.String(), err
 }
@@ -231,7 +232,11 @@ func clipMap(m map[string]string) map[string]string {
 func clipText(s string) string {
 	r := []rune(s)
 	if len(r) <= maxPromptValue {
-		return s
+		return defuse(s)
 	}
-	return string(r[:maxPromptValue]) + "..."
+	return defuse(string(r[:maxPromptValue])) + "..."
 }
+
+// defuse rewrites any BEGIN/END INCIDENT DATA marker; it runs on each raw value, where whitespace is still real, and again on the
+// encoded data.
+func defuse(s string) string { return markerRE.ReplaceAllString(s, "${1}_INCIDENT_DATA") }
