@@ -1,0 +1,80 @@
+{{define "main"}}
+<h1>Agent queue</h1>
+{{if .Disabled}}
+<section class="error">
+<p>The investigation agent is not enabled, so autosre queues no investigations.</p>
+<p class="muted">Once the agent is enabled, incidents waiting for an investigation, the runs in progress and the ones that finished recently show here.</p>
+</section>
+{{else}}
+{{with .Flash}}<p class="flash" role="status">{{.}}</p>{{end}}
+{{with .Problem}}<div class="problem" role="alert"><strong>{{.Heading}}</strong> {{.Message}}{{with .Detail}}<p class="detail">{{.}}</p>{{end}}</div>{{end}}
+<p class="muted">At most {{.Queue.MaxConcurrent}} investigation(s) run at once. Incidents start in the order below; an approver's moves pin an incident to its place, and unpinned incidents follow in the automatic order.</p>
+
+<h2 id="waiting">Waiting</h2>
+{{if .Rows}}
+<ol class="queue list-group list-group-numbered" aria-labelledby="waiting">
+{{range .Rows}}<li class="list-group-item queue-item" data-ref="{{.Ref}}">
+<div class="queue-info">
+<a class="text-nowrap" href="/incidents/{{.Ref}}">{{.Ref}}</a>
+<bdi class="alertname">{{if .Alertname}}{{.Alertname}}{{else}}(no alertname){{end}}</bdi>
+{{with .Severity}}<span class="badge {{sevClass .}}"><bdi>{{.}}</bdi></span>{{end}}
+{{if .Pinned}}<span class="badge pinned">pinned</span>{{end}}
+<span class="muted text-nowrap">waiting <time datetime="{{.CreatedAt.UTC.Format "2006-01-02T15:04:05Z"}}" title="{{ts .CreatedAt}}">{{ago $.Now .CreatedAt}}</time></span>
+</div>
+{{if $.Queue.CanReorder}}<form class="queue-move" method="post" action="/queue/move">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="expected_version" value="{{$.Queue.Version}}">
+<input type="hidden" name="ref" value="{{.Ref}}">
+{{if .HasTop}}<button class="btn btn-outline-secondary btn-sm" type="submit" name="before" value="{{.Top}}" aria-label="Move {{.Ref}} to the top">Top</button>{{end}}
+{{if .HasUp}}<button class="btn btn-outline-secondary btn-sm" type="submit" name="before" value="{{.Up}}" aria-label="Move {{.Ref}} up">Up</button>{{end}}
+{{if .HasDown}}<button class="btn btn-outline-secondary btn-sm" type="submit" name="before" value="{{.Down}}" aria-label="Move {{.Ref}} down">Down</button>{{end}}
+{{if .Pinned}}<button class="btn btn-outline-secondary btn-sm" type="submit" name="unpin" value="1" aria-label="Unpin {{.Ref}}">Unpin</button>{{end}}
+</form>{{end}}
+</li>
+{{end}}</ol>
+{{if .Queue.WaitingTruncated}}<p class="muted">Only the first {{len .Rows}} waiting incidents are shown; more are waiting behind them.</p>{{end}}
+{{else}}
+<p class="empty">No incidents are waiting.</p>
+{{end}}
+
+<h2>Running</h2>
+{{if .Queue.Running}}
+<div class="table-responsive">
+<table class="table table-sm">
+<thead><tr><th>Incident</th><th>Run</th><th>Status</th><th>Job</th><th>Queued</th></tr></thead>
+<tbody>
+{{range .Queue.Running}}<tr>
+<td class="text-nowrap"><a href="/incidents/{{.Ref}}">{{.Ref}}</a></td>
+<td class="text-nowrap"><a href="/incidents/{{.Ref}}#investigation">{{.RunID}}</a></td>
+<td><span class="badge {{runClass .Status}}">{{.Status}}</span></td>
+<td>{{if .JobStarted}}Job running{{with .Job}} <span class="ref">{{.}}</span>{{end}}{{else}}Job starting{{end}}</td>
+<td class="text-nowrap"><time datetime="{{.CreatedAt.UTC.Format "2006-01-02T15:04:05Z"}}" title="{{ts .CreatedAt}}">{{ago $.Now .CreatedAt}} ago</time></td>
+</tr>{{end}}
+</tbody>
+</table>
+</div>
+{{else}}
+<p class="empty">No investigations are running.</p>
+{{end}}
+
+<h2>Recently finished</h2>
+{{if .Queue.Recent}}
+<div class="table-responsive">
+<table class="table table-sm">
+<thead><tr><th>Incident</th><th>Run</th><th>Status</th><th>Error</th><th>Finished</th></tr></thead>
+<tbody>
+{{range .Queue.Recent}}<tr>
+<td class="text-nowrap"><a href="/incidents/{{.Ref}}">{{.Ref}}</a></td>
+<td class="text-nowrap"><a href="/incidents/{{.Ref}}#investigation">{{.RunID}}</a></td>
+<td><span class="badge {{runClass .Status}}">{{.Status}}</span></td>
+<td>{{with .Error}}<bdi class="text">{{.}}</bdi>{{end}}</td>
+<td class="text-nowrap"><time datetime="{{.UpdatedAt.UTC.Format "2006-01-02T15:04:05Z"}}" title="{{ts .UpdatedAt}}">{{ago $.Now .UpdatedAt}} ago</time></td>
+</tr>{{end}}
+</tbody>
+</table>
+</div>
+{{else}}
+<p class="empty">No investigations finished in the last day.</p>
+{{end}}
+{{end}}
+{{end}}

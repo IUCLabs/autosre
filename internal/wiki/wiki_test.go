@@ -673,9 +673,12 @@ func TestLayoutSidebarAndMobileNav(t *testing.T) {
 	issues := newFixture(t, time.Second, jsonReply(http.StatusOK, issueapi.ListResponse{Issues: []issue.Summary{
 		{Ref: "iss-00000000000000a1", State: "held", Target: "github:IUCLabs/autosre", Title: "t", IncidentRef: ref, CreatedAt: t0, UpdatedAt: t0},
 	}}))
+	queue := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.QueueResponse{Waiting: []incidentapi.QueueWaiting{{Ref: ref, CreatedAt: t0}},
+		Running: []incidentapi.QueueRunning{{Ref: otherRef, RunID: "run-1", Status: "running", CreatedAt: t0}}}))
 	for _, tc := range []struct {
 		name, body, active string
 	}{
+		{"queue", queue.get(t, "/queue", userTok).Body.String(), "queue"},
 		{"incidents", incidents.get(t, "/incidents", userTok).Body.String(), "incidents"},
 		{"incident", detail.get(t, "/incidents/"+ref, userTok).Body.String(), "incidents"},
 		{"issues", issues.get(t, "/issues", userTok).Body.String(), "issues"},
@@ -703,7 +706,7 @@ func TestLayoutSidebarAndMobileNav(t *testing.T) {
 					t.Errorf("page has %d of %q", n, s)
 				}
 			}
-			for _, sec := range []struct{ name, text string }{{"incidents", "Incidents"}, {"issues", "Issues"}} {
+			for _, sec := range []struct{ name, text string }{{"incidents", "Incidents"}, {"issues", "Issues"}, {"queue", "Agent queue"}} {
 				active := `<a class="nav-link active" href="/` + sec.name + `" aria-current="page">` + sec.text + `</a>`
 				plain := `<a class="nav-link" href="/` + sec.name + `">` + sec.text + `</a>`
 				want, other := plain, active
