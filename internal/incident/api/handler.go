@@ -1,6 +1,7 @@
 // Package api serves incidents and their triage over HTTP: a list with
-// filters and search, a detail read, and a triage endpoint whose transitions
-// are checked against the caller's actor class and audited.
+// filters and search, a detail read, a triage endpoint whose transitions
+// are checked against the caller's actor class and audited, and investigation
+// writes: run status, findings and a per-run triage recommendation.
 package api
 
 import (
@@ -77,8 +78,9 @@ var outcomes = []string{OutcomeChanged, OutcomeUnchanged, OutcomeInvalid, Outcom
 
 // Metrics are the incident API's collectors.
 type Metrics struct {
-	requests    *prometheus.CounterVec
-	transitions *prometheus.CounterVec
+	requests      *prometheus.CounterVec
+	transitions   *prometheus.CounterVec
+	investigation *prometheus.CounterVec
 }
 
 // NewMetrics registers the incident API collectors on reg.
@@ -92,10 +94,19 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "autosre_incident_transitions_total",
 			Help: "Triage transitions made through the API, by target state and actor class.",
 		}, []string{"to", "actor_class"}),
+		investigation: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "autosre_investigation_requests_total",
+			Help: "Investigation write requests, by endpoint (run, finding, recommendation) and outcome.",
+		}, []string{"endpoint", "outcome"}),
 	}
-	reg.MustRegister(m.requests, m.transitions)
+	reg.MustRegister(m.requests, m.transitions, m.investigation)
 	for _, o := range outcomes {
 		m.requests.WithLabelValues(o)
+	}
+	for _, e := range []string{endpointRun, endpointFinding, endpointRecommendation} {
+		for _, o := range append([]string{OutcomeCreated}, outcomes...) {
+			m.investigation.WithLabelValues(e, o)
+		}
 	}
 	return m
 }
@@ -105,6 +116,9 @@ type Store interface {
 	List(ctx context.Context, f incident.Filter) ([]incident.View, error)
 	Get(ctx context.Context, ref string, also func(context.Context, pgx.Tx) error) (incident.Detail, error)
 	Triage(ctx context.Context, t incident.Transition) (incident.View, bool, error)
+	RecordRun(ctx context.Context, u incident.RunUpdate) (incident.Run, bool, error)
+	AddFinding(ctx context.Context, f incident.NewFinding) (incident.Finding, bool, error)
+	AddRecommendation(ctx context.Context, r incident.NewRecommendation) (incident.Recommendation, error)
 }
 
 // Issues lists the issues a detail read shows, inside the incident's read transaction.
@@ -154,6 +168,9 @@ func (h *Handler) Register(handle func(pattern string, handler http.Handler)) {
 	handle("GET "+ListPath, http.HandlerFunc(h.list))
 	handle("GET "+DetailPath, http.HandlerFunc(h.detail))
 	handle("POST "+TriagePath, http.HandlerFunc(h.triage))
+	handle("POST "+RunsPath, http.HandlerFunc(h.run))
+	handle("POST "+FindingsPath, http.HandlerFunc(h.finding))
+	handle("POST "+RecommendationsPath, http.HandlerFunc(h.recommendation))
 }
 
 type errorBody struct {
@@ -168,15 +185,19 @@ type ListResponse struct {
 }
 
 // DetailResponse is the body of GET /api/v1/incidents/{ref}: the incident, its timeline oldest first, its issues newest
-// first, all from one snapshot, and what its rule suggests for an issue.
+// first, its investigation runs, findings and recommendations oldest first, all from one snapshot, and what its rule
+// suggests for an issue.
 type DetailResponse struct {
-	Incident        incident.View            `json:"incident"`
-	LinksTruncated  bool                     `json:"links_truncated"`
-	Events          []incident.TimelineEvent `json:"events"`
-	EventsTruncated bool                     `json:"events_truncated"`
-	Issues          []issue.Summary          `json:"issues"`
-	IssuesTruncated bool                     `json:"issues_truncated"`
-	Suggested       Suggestion               `json:"suggested"`
+	Incident        incident.View             `json:"incident"`
+	LinksTruncated  bool                      `json:"links_truncated"`
+	Events          []incident.TimelineEvent  `json:"events"`
+	EventsTruncated bool                      `json:"events_truncated"`
+	Issues          []issue.Summary           `json:"issues"`
+	IssuesTruncated bool                      `json:"issues_truncated"`
+	Suggested       Suggestion                `json:"suggested"`
+	Runs            []incident.Run            `json:"runs"`
+	Findings        []incident.Finding        `json:"findings"`
+	Recommendations []incident.Recommendation `json:"recommendations"`
 }
 
 // Suggestion pre-fills an issue from the firing rule's annotations; the issue API still checks everything when it is submitted.
@@ -208,20 +229,20 @@ type TriageResponse struct {
 
 // actor authenticates a read; a delegate reads only as the verified person in its user token.
 func (h *Handler) actor(w http.ResponseWriter, r *http.Request) (auth.Actor, bool) {
-	return h.authenticate(w, r, h.o.Tokens.ForRead, "read", false)
+	return h.authenticate(w, r, h.o.Tokens.ForRead, "read", nil)
 }
 
 // writer authenticates a triage call; a delegate needs a verified user token and acts as that person.
 func (h *Handler) writer(w http.ResponseWriter, r *http.Request) (auth.Actor, bool) {
-	return h.authenticate(w, r, h.o.Tokens.ForWrite, "triage", true)
+	return h.authenticate(w, r, h.o.Tokens.ForWrite, "triage", func(o string) { h.o.Metrics.requests.WithLabelValues(o).Inc() })
 }
 
-// authenticate maps auth errors to 401, 403 and 503; only triage calls count in the requests metric.
-func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request, check func(*http.Request) (auth.Actor, error), op string, count bool) (auth.Actor, bool) {
+// authenticate maps auth errors to 401, 403 and 503; writes pass count to record the refusal in their metric, reads pass nil.
+func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request, check func(*http.Request) (auth.Actor, error), op string, count func(string)) (auth.Actor, bool) {
 	a, err := check(r)
 	refuse := func(code int, outcome, msg string) {
-		if count {
-			h.o.Metrics.requests.WithLabelValues(outcome).Inc()
+		if count != nil {
+			count(outcome)
 		}
 		writeJSON(w, code, errorBody{Error: msg})
 	}
@@ -402,9 +423,18 @@ func (h *Handler) detail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := DetailResponse{Incident: d.View, Events: d.Events, EventsTruncated: d.EventsTruncated, LinksTruncated: d.LinksTruncated,
-		Issues: issues, Suggested: h.suggest(d.Annotations)}
+		Issues: issues, Suggested: h.suggest(d.Annotations), Runs: d.Runs, Findings: d.Findings, Recommendations: d.Recommendations}
 	if len(issues) > DetailIssues {
 		resp.Issues, resp.IssuesTruncated = issues[:DetailIssues], true
+	}
+	if resp.Runs == nil {
+		resp.Runs = []incident.Run{}
+	}
+	if resp.Findings == nil {
+		resp.Findings = []incident.Finding{}
+	}
+	if resp.Recommendations == nil {
+		resp.Recommendations = []incident.Recommendation{}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -523,7 +553,7 @@ func decodeTriage(body io.Reader) (TriageRequest, string, string) {
 	if err := dec.Decode(&req); err != nil {
 		return req, "body", "must be one JSON object with state, reason, expected_state and duplicate_of"
 	}
-	if dec.More() {
+	if trailingData(dec) {
 		return req, "body", "has data after the JSON object"
 	}
 	req.State, req.Reason, req.ExpectedState = strings.TrimSpace(req.State), strings.TrimSpace(req.Reason), strings.TrimSpace(req.ExpectedState)

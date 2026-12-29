@@ -26,6 +26,9 @@ AUTOSRE_DATABASE_URL=postgres://autosre:...@localhost:5432/autosre?sslmode=disab
 | `GET /api/v1/incidents` | List and search incidents ([Triage API](#triage-api)); mounted when an API token is set. |
 | `GET /api/v1/incidents/{ref}` | One incident with its timeline, links, issues and suggested issue target ([Incident detail](#incident-detail)). |
 | `POST /api/v1/incidents/{ref}/triage` | Move an incident to a triage state. |
+| `POST /api/v1/incidents/{ref}/runs` | Start an investigation run or report its status ([Investigation API](#investigation-api)). |
+| `POST /api/v1/incidents/{ref}/findings` | Add a finding to an incident, under a run or not. |
+| `POST /api/v1/incidents/{ref}/recommendations` | Record a run's one triage recommendation; it never moves the incident. |
 
 On SIGTERM the server fails readiness but keeps serving for `shutdown_delay`, so probes see the 503 and the Service drops the pod before the listener closes; it then drains in-flight requests for up to `shutdown_timeout`. A second SIGTERM or SIGINT exits immediately. Set the pod's `terminationGracePeriodSeconds` above `shutdown_delay` + `shutdown_timeout`.
 
@@ -288,13 +291,17 @@ Reads are bounded so they never starve the processor, triage or the issue writer
   "events_truncated": false,
   "issues": [{"ref": "iss-91c2...", "state": "held", "title": "bug: ...", "target": "github:IUCLabs/argocd-apps", ...}],
   "issues_truncated": false,
-  "suggested": {"target": "github:IUCLabs/argocd-apps", "target_allowed": true, "summary": "Pods restart in a loop"}
+  "suggested": {"target": "github:IUCLabs/argocd-apps", "target_allowed": true, "summary": "Pods restart in a loop"},
+  "runs": [{"run_id": "inv-7f3a", "status": "succeeded", "actor": "investigator", "actor_class": "llm", "created_at": "...", "updated_at": "..."}],
+  "findings": [{"run_id": "inv-7f3a", "kind": "cause", "text": "...", "evidence": [{"type": "logs", "ref": "..."}], "actor": "investigator", "actor_class": "llm", "created_at": "..."}],
+  "recommendations": [{"run_id": "inv-7f3a", "state": "will_fix", "rationale": "...", "confidence": "high", "actor": "investigator", "actor_class": "llm", "created_at": "..."}]
 }
 ```
 
 - `incident` is the same object the list returns. Its `links` hold every outbound link and the newest 1000 inbound ones; past that `links_truncated` is `true`.
-- `events` is the `incident_events` timeline oldest first; the creation event has no `from_state`. An event made by a person through a [delegate](#delegates) also carries `via` and `subject`. Past 1000 events only the newest 1000 are returned and `events_truncated` is `true`.
+- `events` is the `incident_events` timeline oldest first; the creation event has no `from_state`. Each has a `kind`: `triage` for a transition, or `run`, `finding` or `recommendation` for an [investigation](#investigation-api) write, whose `from_state` and `to_state` are both the state it was made in and whose `reason` says what was written. An event made by a person through a [delegate](#delegates) also carries `via` and `subject`. Past 1000 events only the newest 1000 are returned and `events_truncated` is `true`.
 - `issues` are the incident's issues newest first, as in the [issue list](#issue-list), at most 100; past that `issues_truncated` is `true` and `GET /api/v1/issues?incident=<ref>` pages the rest.
+- `runs`, `findings` and `recommendations` are the incident's [investigation](#investigation-api) results, oldest first, each with its actor, class and, for a delegated person, `via`; always present, empty when there are none.
 - `suggested` comes from the firing rule's annotations: `target` is `sre_issue_repo` in `provider:path` form (a bare `owner/repo` means `github`), spelt as in `issue_allowed_repos` when listed there; `target_allowed` says whether the issue API would accept it (`false` when no provider is configured, the target is not allowlisted, or the annotation does not parse, in which case `target` is absent). `summary` is `sre_public_summary`, trimmed. Both only pre-fill: a submitted issue is checked and scrubbed like any other.
 
 | Response | When |
@@ -304,6 +311,46 @@ Reads are bounded so they never starve the processor, triage or the issue writer
 | `403` | a delegated user outside `oidc_user_group`, or one whose name is reserved or matches a static actor |
 | `404` | not an `inc-` ref, or no such incident |
 | `503` | the store failed, the read timed out (with `Retry-After`), or the OIDC issuer is unreachable for a delegate's user token |
+
+### Investigation API
+
+An investigator (an `llm` [API actor](#api-actors)) or a person (a `human` token, or a [delegate](#delegates) with a verified `X-Autosre-User-Token`; without one the write is `403`) records what it found. All three endpoints take `Content-Type: application/json`, one JSON object of at most 128 KiB with no unknown fields; strings are trimmed, and text refuses control and invisible characters (line breaks are allowed where noted). Nothing here changes `triage_state`: a recommendation is for a person to accept through [triage](#triage-api), and an `llm` still cannot set `will_fix` or `wont_fix`. Each write adds an `incident_events` row (`kind` `run`, `finding` or `recommendation`) with the actor, class and, for a delegated person, `via` and `subject`, in the same transaction, under the incident's row lock.
+
+`POST /api/v1/incidents/{ref}/runs` starts a run or reports its status:
+
+```json
+{"run_id": "inv-7f3a", "status": "running"}
+{"run_id": "inv-7f3a", "status": "failed", "error": "turn budget exhausted"}
+```
+
+`run_id` is the caller's id, a Kubernetes name (1 to 63 of `a-z 0-9 -`, starting and ending with a letter or digit), unique per incident. A run starts `queued` or `running` and moves forward to `succeeded` or `failed`, which are final; `error` (at most 2000 characters, line breaks allowed) is required with `failed` and refused otherwise. Repeating the current status changes nothing and returns `"changed": false`. Only the actor that started a run (same name and class, and for a delegated person the same OIDC `sub`) may report on it or write under it, with one exception so a run whose investigator died does not stay open forever: autosre (the `system` actor) or any person may move another actor's open run to `failed`, with an `error`, and to nothing else; the run keeps its owner and the event records who failed it. An `llm` may start at most 50 runs per incident, counted over `llm` runs only; people are not capped, so a looping investigator cannot lock them out. The response is `200` `{"run": {...}, "changed": true|false}`.
+
+`POST /api/v1/incidents/{ref}/findings` adds a finding:
+
+```json
+{"run_id": "inv-7f3a", "kind": "cause", "text": "The node's root disk filled at 02:10.", "evidence": [{"type": "metrics", "ref": "node_filesystem_avail_bytes{mountpoint=\"/\"}"}, {"type": "incident", "ref": "inc-4f1c09a2b7d3e816"}]}
+```
+
+`kind` is `observation`, `hypothesis`, `cause`, `impact` or `mitigation`; `text` is required, at most 4000 characters, line breaks allowed. `run_id` is required for an `llm` actor and optional for a person (who may add a finding outside any run); when set it must name an open run of this incident started by the caller. `evidence` is at most 20 items of `type` `metrics`, `logs`, `kube`, `incident` or `link` and a one-line `ref` of at most 1000 characters: an `incident` ref must be another `inc-` ref and a `link` an `http`/`https` URL with no credentials. Evidence is shown as text, never followed. An `llm` may add at most 200 findings per incident, counted over `llm` findings only; people are not capped. The response is `201` `{"finding": {...}}`. A write is safe to retry: repeating a finding the same actor already made (same `run_id`, `kind`, `text` and `evidence`) adds nothing and no event, and returns the stored finding with `200`; the same text with other evidence is a new finding (`201`).
+
+`POST /api/v1/incidents/{ref}/recommendations` records a run's recommendation:
+
+```json
+{"run_id": "inv-7f3a", "state": "will_fix", "rationale": "Log rotation is unbounded; cap it in the chart.", "confidence": "high"}
+{"run_id": "inv-7f3a", "state": "duplicate", "duplicate_of": "inc-4f1c09a2b7d3e816", "rationale": "Same node and disk.", "confidence": "medium"}
+```
+
+`run_id` is required and must name an open run of this incident started by the caller; a run makes one recommendation. `state` is `needs_info`, `will_fix`, `wont_fix` or `duplicate`; `duplicate_of` is required with `duplicate` and refused otherwise, and must name another existing incident. `confidence` is `low`, `medium` or `high`; `rationale` is required, at most 4000 characters, line breaks allowed. The response is `201` `{"recommendation": {...}}`.
+
+| Response | When |
+| --- | --- |
+| `400` `{"error", "field"}` | body not one JSON object of the endpoint's fields (including anything after it), a field of the wrong type, or any check above failed; an `llm` finding has no `run_id`; `run_id` names no run of this incident; `duplicate_of` names no incident |
+| `401` | missing or unknown token, or a delegate's user token failed verification |
+| `403` | a delegate sent no user token, or one for a user outside `oidc_user_group` or whose name is reserved or matches a static actor; a `system`-class actor did anything but fail an existing run; the run belongs to another actor (and the call is not a person failing it) |
+| `404` | not an `inc-` ref, or no such incident |
+| `409` | the run status would move backwards or start finished, or the run has finished; the run already has a recommendation; an `llm` hit its 50-run or 200-finding cap |
+| `415` | `Content-Type` is not `application/json` |
+| `503` | the store failed, or a delegate's user token could not be checked because the issuer is unreachable |
 
 ### Incident links
 
@@ -332,6 +379,7 @@ Every incident the API returns carries `links`, its active links in both directi
 | --- | --- |
 | `autosre_triage_requests_total` | `outcome` (`changed`, `unchanged`, `invalid`, `forbidden`, `conflict`, `not_found`, `unauthorized`, `error`) |
 | `autosre_incident_transitions_total` | `to`, `actor_class` |
+| `autosre_investigation_requests_total` | `endpoint` (`run`, `finding`, `recommendation`), `outcome` (`created`, `changed`, `unchanged`, `invalid`, `forbidden`, `conflict`, `not_found`, `unauthorized`, `error`) |
 
 ## Issue API
 
@@ -488,7 +536,7 @@ AUTOSRE_WIKI_CSRF_KEY_FILE=/var/run/secrets/autosre/wiki-csrf-key \
 | --- | --- |
 | `GET /` | redirects to `/incidents` |
 | `GET /incidents` | incident list newest first, with search (`q`), `label` (`name=value`), `alert_status`, `open` and triage `state` filters, 50 a page; empty fields are dropped and the rest passed to `GET /api/v1/incidents` |
-| `GET /incidents/{ref}` | one incident: alert and triage state, reason, the triage form, suggested issue target and summary, its issues (linked to GitHub when created), the issue draft form, links to other incidents, the timeline, labels and annotations |
+| `GET /incidents/{ref}` | one incident: alert and triage state, reason, the triage form, suggested issue target and summary, investigation recommendations, findings (evidence as text) and runs, its issues (linked to GitHub when created), the issue draft form, links to other incidents, the timeline, labels and annotations |
 | `POST /incidents/{ref}/triage` | `POST /api/v1/incidents/{ref}/triage` from the triage form, then `303` back to the incident |
 | `POST /incidents/{ref}/issues` | `POST /api/v1/issues` from the draft form, then `303` back to the incident |
 | `GET /issues` | issue list with `state`, `incident`, `provider` and `closed` filters; explains when autosre has no provider and so no issue list |
@@ -548,6 +596,8 @@ Exactly one replica should report `autosre_leader 1`; alert on `sum(autosre_lead
 `migrations/NNNN_*.sql` are embedded and applied at startup under a Postgres advisory lock, so replicas can start together. Every `CREATE` must be `IF NOT EXISTS`-guarded.
 
 Migration `0010` adds the `storms` table (one not-ended storm per scope and rule), `inbox.deferred_until` and `inbox.storm_id` with partial indexes so a claim reads lapsed holds and unheld rows without scanning held ones (dropping `inbox_unprocessed_idx`, which they supersede), and `incidents.admitted_at` with an index for the window counts. `admitted_at` has no default: incidents from before the migration, and any a replica still on the previous release inserts, have none and are not counted, so the first window after the upgrade may admit up to its limits on top of them. During a rolling deploy a replica still on the previous release ignores `deferred_until` and may process held rows early.
+
+Migration `0013` adds `investigation_runs` (one row per incident and `run_id`, `error` set exactly when `failed`), `incident_findings` (evidence as `jsonb`, a nullable run) and `incident_recommendations` (one per run), each with the writer's actor, class and delegated `via`/`subject`, and `incident_events.kind` (`triage` by default, so existing rows stay transitions; `run`, `finding` or `recommendation` otherwise).
 
 Migration `0012` adds nullable `via` and `subject` to `incident_events` and `triage_via` and `triage_subject` to `incidents`, each pair set together or not at all; existing rows keep both empty.
 

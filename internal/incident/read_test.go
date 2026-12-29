@@ -17,6 +17,12 @@ import (
 
 func readDB(t *testing.T, row []any, events [][]any, links [][]any) (*pgfake.DB, *[]any) {
 	t.Helper()
+	return readDBWith(t, row, events, links, nil)
+}
+
+// readDBWith also answers the investigation reads from inv, keyed by statement.
+func readDBWith(t *testing.T, row []any, events [][]any, links [][]any, inv map[string][][]any) (*pgfake.DB, *[]any) {
+	t.Helper()
 	var eventArgs []any
 	return &pgfake.DB{Handler: func(sql string, a []any) ([][]any, error) {
 		switch sql {
@@ -32,6 +38,11 @@ func readDB(t *testing.T, row []any, events [][]any, links [][]any) (*pgfake.DB,
 		case eventsSQL:
 			eventArgs = a
 			return events, nil
+		case runsSQL, findingsSQL, recommendationsSQL:
+			if a[0] != int64(7) {
+				t.Fatalf("%s args = %v", sql, a)
+			}
+			return inv[sql], nil
 		}
 		t.Fatalf("unexpected %s", sql)
 		return nil, nil
@@ -43,9 +54,10 @@ func TestGetReadsIncidentLinksAndTimeline(t *testing.T) {
 	later := t0.Add(time.Hour)
 	db, eventArgs := readDB(t, viewRow(StateOpen, TriageInvestigating, "looking"),
 		[][]any{
-			{TriageInvestigating, TriageNeedsInfo, "alice", "human", "logs?", "wiki", "sub-alice", later.Add(time.Minute)},
-			{TriageNew, TriageInvestigating, "sam", "human", "looking", nil, nil, later},
-			{nil, TriageNew, "autosre", "system", nil, nil, nil, t0},
+			{EventFinding, TriageNeedsInfo, TriageNeedsInfo, "investigator", "llm", "cause finding", nil, nil, later.Add(2 * time.Minute)},
+			{EventTriage, TriageInvestigating, TriageNeedsInfo, "alice", "human", "logs?", "wiki", "sub-alice", later.Add(time.Minute)},
+			{EventTriage, TriageNew, TriageInvestigating, "sam", "human", "looking", nil, nil, later},
+			{EventTriage, nil, TriageNew, "autosre", "system", nil, nil, nil, t0},
 		},
 		[][]any{{int64(9), int64(7), LinkRecurrenceOf, targetRef, testRef, "autosre", "system", t0}})
 	d, err := NewTriageStore(db).Get(context.Background(), testRef, nil)
@@ -56,9 +68,10 @@ func TestGetReadsIncidentLinksAndTimeline(t *testing.T) {
 		t.Fatalf("view = %+v", d.View)
 	}
 	wantEvents := []TimelineEvent{
-		{To: TriageNew, Actor: "autosre", ActorClass: "system", CreatedAt: t0},
-		{From: TriageNew, To: TriageInvestigating, Actor: "sam", ActorClass: "human", Reason: "looking", CreatedAt: later},
-		{From: TriageInvestigating, To: TriageNeedsInfo, Actor: "alice", ActorClass: "human", Reason: "logs?", Via: "wiki", Subject: "sub-alice", CreatedAt: later.Add(time.Minute)},
+		{Kind: EventTriage, To: TriageNew, Actor: "autosre", ActorClass: "system", CreatedAt: t0},
+		{Kind: EventTriage, From: TriageNew, To: TriageInvestigating, Actor: "sam", ActorClass: "human", Reason: "looking", CreatedAt: later},
+		{Kind: EventTriage, From: TriageInvestigating, To: TriageNeedsInfo, Actor: "alice", ActorClass: "human", Reason: "logs?", Via: "wiki", Subject: "sub-alice", CreatedAt: later.Add(time.Minute)},
+		{Kind: EventFinding, From: TriageNeedsInfo, To: TriageNeedsInfo, Actor: "investigator", ActorClass: "llm", Reason: "cause finding", CreatedAt: later.Add(2 * time.Minute)},
 	}
 	if !reflect.DeepEqual(d.Events, wantEvents) || d.EventsTruncated {
 		t.Fatalf("events = %+v truncated=%v", d.Events, d.EventsTruncated)
@@ -69,7 +82,7 @@ func TestGetReadsIncidentLinksAndTimeline(t *testing.T) {
 	if !reflect.DeepEqual(*eventArgs, []any{int64(7), MaxEvents + 1}) {
 		t.Fatalf("event args = %v", *eventArgs)
 	}
-	if want := []string{"begin", dbread.ReadOnlySQL, dbread.TimeoutSQL, getSQL, detailLinksSQL, eventsSQL, "commit"}; !reflect.DeepEqual(db.Log(), want) {
+	if want := []string{"begin", dbread.ReadOnlySQL, dbread.TimeoutSQL, getSQL, detailLinksSQL, eventsSQL, runsSQL, findingsSQL, recommendationsSQL, "commit"}; !reflect.DeepEqual(db.Log(), want) {
 		t.Fatalf("log = %q", db.Log())
 	}
 }
@@ -78,7 +91,7 @@ func TestGetReadsIncidentLinksAndTimeline(t *testing.T) {
 func TestGetTruncatesOldestEvents(t *testing.T) {
 	events := make([][]any, MaxEvents+1)
 	for i := range events {
-		events[i] = []any{TriageInvestigating, TriageNeedsInfo, "sam", "human", nil, nil, nil, now.Add(-time.Duration(i) * time.Minute)}
+		events[i] = []any{EventTriage, TriageInvestigating, TriageNeedsInfo, "sam", "human", nil, nil, nil, now.Add(-time.Duration(i) * time.Minute)}
 	}
 	db, _ := readDB(t, viewRow(StateOpen, TriageNeedsInfo, nil), events, nil)
 	d, err := NewTriageStore(db).Get(context.Background(), testRef, nil)
@@ -105,7 +118,8 @@ func TestGetNotFound(t *testing.T) {
 
 // Reads take no row lock, so a detail view never waits on or blocks triage and the processor.
 func TestReadSQLTakesNoLocks(t *testing.T) {
-	for name, sql := range map[string]string{"getSQL": getSQL, "eventsSQL": eventsSQL, "listSQL": listSQL, "detailLinksSQL": detailLinksSQL} {
+	for name, sql := range map[string]string{"getSQL": getSQL, "eventsSQL": eventsSQL, "listSQL": listSQL, "detailLinksSQL": detailLinksSQL,
+		"runsSQL": runsSQL, "findingsSQL": findingsSQL, "recommendationsSQL": recommendationsSQL} {
 		if strings.Contains(sql, " FOR ") {
 			t.Errorf("%s locks rows", name)
 		}
@@ -145,7 +159,7 @@ func TestGetTruncatesOldestInboundLinks(t *testing.T) {
 	}
 }
 
-// also runs inside the detail's read-only transaction, after the timeline, and its error rolls the read back.
+// also runs inside the detail's read-only transaction, after the timeline and investigation, and its error rolls the read back.
 func TestGetRunsAlsoInTheSnapshot(t *testing.T) {
 	db, _ := readDB(t, viewRow(StateOpen, TriageNew, nil), nil, nil)
 	var got pgx.Tx
@@ -156,7 +170,7 @@ func TestGetRunsAlsoInTheSnapshot(t *testing.T) {
 	if err == nil || got == nil {
 		t.Fatalf("err=%v tx=%v", err, got)
 	}
-	if want := []string{"begin", dbread.ReadOnlySQL, dbread.TimeoutSQL, getSQL, detailLinksSQL, eventsSQL, "rollback"}; !reflect.DeepEqual(db.Log(), want) {
+	if want := []string{"begin", dbread.ReadOnlySQL, dbread.TimeoutSQL, getSQL, detailLinksSQL, eventsSQL, runsSQL, findingsSQL, recommendationsSQL, "rollback"}; !reflect.DeepEqual(db.Log(), want) {
 		t.Fatalf("log = %q", db.Log())
 	}
 }
@@ -219,5 +233,35 @@ func TestListSearchArgs(t *testing.T) {
 	}
 	if strings.Contains(listSQL, "LIKE") {
 		t.Error("q must match literally, not as a LIKE pattern")
+	}
+}
+
+// A detail read carries the incident's runs, findings and recommendations from the same snapshot, oldest first.
+func TestGetReadsInvestigation(t *testing.T) {
+	later := t0.Add(time.Hour)
+	db, _ := readDBWith(t, viewRow(StateOpen, TriageInvestigating, nil), nil, nil, map[string][][]any{
+		runsSQL: {{int64(1), "inv-1", RunFailed, "budget", "investigator", "llm", nil, nil, t0, later}},
+		findingsSQL: {
+			{"inv-1", "cause", "disk full", []Evidence{{Type: "logs", Ref: "q"}}, "investigator", "llm", nil, t0},
+			{nil, "observation", "only canary", nil, "carl", "human", "wiki", later},
+		},
+		recommendationsSQL: {{"inv-1", TriageDuplicate, targetRef, "same disk", "high", "investigator", "llm", nil, later}},
+	})
+	d, err := NewTriageStore(db).Get(context.Background(), testRef, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRuns := []Run{{RunID: "inv-1", Status: RunFailed, Error: "budget", Actor: "investigator", ActorClass: "llm", CreatedAt: t0, UpdatedAt: later}}
+	wantFindings := []Finding{
+		{RunID: "inv-1", Kind: "cause", Text: "disk full", Evidence: []Evidence{{Type: "logs", Ref: "q"}}, Actor: "investigator", ActorClass: "llm", CreatedAt: t0},
+		{Kind: "observation", Text: "only canary", Evidence: []Evidence{}, Actor: "carl", ActorClass: "human", Via: "wiki", CreatedAt: later},
+	}
+	wantRecs := []Recommendation{{RunID: "inv-1", State: TriageDuplicate, DuplicateOf: targetRef, Rationale: "same disk", Confidence: "high", Actor: "investigator", ActorClass: "llm", CreatedAt: later}}
+	if !reflect.DeepEqual(d.Runs, wantRuns) || !reflect.DeepEqual(d.Findings, wantFindings) || !reflect.DeepEqual(d.Recommendations, wantRecs) {
+		t.Fatalf("runs=%+v findings=%+v recs=%+v", d.Runs, d.Findings, d.Recommendations)
+	}
+	db, _ = readDB(t, viewRow(StateOpen, TriageInvestigating, nil), nil, nil)
+	if d, err := NewTriageStore(db).Get(context.Background(), testRef, nil); err != nil || d.Runs == nil || d.Findings == nil || d.Recommendations == nil {
+		t.Fatalf("an incident with no investigation must show empty lists: %+v err=%v", d, err)
 	}
 }

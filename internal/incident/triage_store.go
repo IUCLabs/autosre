@@ -187,7 +187,7 @@ VALUES ($1, $2, 'duplicate_of', $3, $4, $5, $6)`
 // citing the newest event that moved it to duplicate.
 const missingDuplicateLinkSQL = `INSERT INTO incident_links (from_incident_id, to_incident_id, kind, actor, actor_class, event_id)
 SELECT $1, $2, 'duplicate_of', $3, $4,
-       (SELECT e.id FROM incident_events e WHERE e.incident_id = $1 AND e.to_state = 'duplicate' ORDER BY e.id DESC LIMIT 1)`
+       (SELECT e.id FROM incident_events e WHERE e.incident_id = $1 AND e.kind = 'triage' AND e.to_state = 'duplicate' ORDER BY e.id DESC LIMIT 1)`
 
 // retireDuplicateSQL retires an incident's duplicate_of link when it is reopened, citing the reopen event.
 const retireDuplicateSQL = `UPDATE incident_links

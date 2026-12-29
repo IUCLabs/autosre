@@ -17,8 +17,10 @@ const MaxEvents = 1000
 // MaxInboundLinks bounds the inbound links a detail read returns; the newest are kept.
 const MaxInboundLinks = 1000
 
-// TimelineEvent is one incident_events row: a triage transition, or the creation when From is empty.
+// TimelineEvent is one incident_events row: a triage transition, the creation when From is empty, or for another Kind a
+// run, finding or recommendation recorded in the state From and To both name.
 type TimelineEvent struct {
+	Kind       string `json:"kind"`
 	From       string `json:"from_state,omitempty"`
 	To         string `json:"to_state"`
 	Actor      string `json:"actor"`
@@ -37,14 +39,17 @@ type Detail struct {
 	// EventsTruncated means older events than MaxEvents were left out.
 	EventsTruncated bool
 	// LinksTruncated means older inbound links than MaxInboundLinks were left out.
-	LinksTruncated bool
+	LinksTruncated  bool
+	Runs            []Run
+	Findings        []Finding
+	Recommendations []Recommendation
 }
 
 const getSQL = `SELECT ` + viewCols + `
 FROM incidents
 WHERE ref = $1`
 
-const eventsSQL = `SELECT from_state, to_state, actor, actor_class, reason, via, subject, created_at
+const eventsSQL = `SELECT kind, from_state, to_state, actor, actor_class, reason, via, subject, created_at
 FROM incident_events
 WHERE incident_id = $1
 ORDER BY id DESC
@@ -64,7 +69,7 @@ const detailLinksSQL = `SELECT from_incident_id, to_incident_id, kind, from_ref,
 ) x
 ORDER BY id`
 
-// Get reads one incident with its links and timeline in one read-only snapshot, then runs also, when set, in that
+// Get reads one incident with its links, timeline, runs, findings and recommendations in one read-only snapshot, then runs also, when set, in that
 // snapshot; it takes no locks and writes nothing.
 func (s *TriageStore) Get(ctx context.Context, ref string, also func(context.Context, pgx.Tx) error) (Detail, error) {
 	var d Detail
@@ -91,7 +96,7 @@ func (s *TriageStore) Get(ctx context.Context, ref string, also func(context.Con
 		for rows.Next() {
 			var e TimelineEvent
 			var from, reason, via, subject *string
-			if err := rows.Scan(&from, &e.To, &e.Actor, &e.ActorClass, &reason, &via, &subject, &e.CreatedAt); err != nil {
+			if err := rows.Scan(&e.Kind, &from, &e.To, &e.Actor, &e.ActorClass, &reason, &via, &subject, &e.CreatedAt); err != nil {
 				return err
 			}
 			if from != nil {
@@ -114,6 +119,9 @@ func (s *TriageStore) Get(ctx context.Context, ref string, also func(context.Con
 		}
 		slices.Reverse(d.Events)
 		rows.Close()
+		if err := loadInvestigation(ctx, tx, &d); err != nil {
+			return err
+		}
 		if also != nil {
 			return also(ctx, tx)
 		}

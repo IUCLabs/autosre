@@ -52,6 +52,28 @@
 {{end}}
 </section>
 
+<section id="investigation">
+<h2>Investigation</h2>
+{{if or .Runs .Findings .Recommendations}}
+{{with .Recommendations}}<h3>Recommendations</h3>
+<ul class="recommendations">{{range .}}<li>
+<span class="badge triage-{{.State}}">{{.State}}</span>{{with .DuplicateOf}} of <a href="/incidents/{{.}}">{{.}}</a>{{end}} <span class="note">{{.Confidence}} confidence</span>
+<span class="who">{{.Actor}} ({{.ActorClass}}{{with .Via}} via {{.}}{{end}}) · run {{.RunID}} · {{ts .CreatedAt}}</span>
+<p class="text">{{.Rationale}}</p>
+</li>{{end}}</ul>{{end}}
+{{with .Findings}}<h3>Findings</h3>
+<ul class="findings">{{range .}}<li>
+<span class="badge">{{.Kind}}</span> <span class="who">{{.Actor}} ({{.ActorClass}}{{with .Via}} via {{.}}{{end}}){{with .RunID}} · run {{.}}{{end}} · {{ts .CreatedAt}}</span>
+<p class="text">{{.Text}}</p>
+{{with .Evidence}}<ul class="evidence">{{range .}}<li><span class="note">{{.Type}}</span> <code>{{.Ref}}</code></li>{{end}}</ul>{{end}}
+</li>{{end}}</ul>{{end}}
+{{with .Runs}}<h3>Runs</h3>
+<ul class="runs">{{range .}}<li>{{.RunID}} <span class="badge">{{.Status}}</span> <span class="who">{{.Actor}} ({{.ActorClass}}{{with .Via}} via {{.}}{{end}}) · {{ts .UpdatedAt}}</span>{{with .Error}}<p class="text">{{.}}</p>{{end}}</li>{{end}}</ul>{{end}}
+{{else}}
+<p class="empty">No investigation results.</p>
+{{end}}
+</section>
+
 <section>
 <h2>Issues</h2>
 {{if .Issues}}{{template "issuetable" .Issues}}{{else}}<p class="empty">No issues raised or held.</p>{{end}}
@@ -116,7 +138,7 @@
 <ol class="timeline">
 {{range .Events}}<li>
 <span class="when">{{ts .CreatedAt}}</span>
-{{with .From}}<span class="badge triage-{{.}}">{{.}}</span> →{{end}} <span class="badge triage-{{.To}}">{{.To}}</span>
+{{if and .Kind (ne .Kind "triage")}}<span class="badge">{{.Kind}}</span>{{else}}{{with .From}}<span class="badge triage-{{.}}">{{.}}</span> →{{end}} <span class="badge triage-{{.To}}">{{.To}}</span>{{end}}
 <span class="who">{{.Actor}} ({{.ActorClass}}{{with .Via}} via {{.}}{{end}})</span>
 {{with .Reason}}<p class="text">{{.}}</p>{{end}}
 </li>{{end}}
