@@ -13,7 +13,8 @@ import (
 // lockIncidentSQL serialises investigation writes on one incident, so the caps hold and each event records the state it was made in.
 const lockIncidentSQL = `SELECT id, triage_state FROM incidents WHERE ref = $1 FOR NO KEY UPDATE`
 
-const runCols = `id, run_id, status, error, actor, actor_class, via, subject, created_at, updated_at`
+const runCols = `id, run_id, status, error, actor, actor_class, via, subject, created_at, updated_at,
+EXISTS (SELECT 1 FROM run_transcripts t WHERE t.run_pk = investigation_runs.id)`
 
 const runByIDSQL = `SELECT ` + runCols + ` FROM investigation_runs WHERE incident_id = $1 AND run_id = $2 FOR UPDATE`
 
@@ -82,7 +83,7 @@ func scanRun(row pgx.Row) (int64, Run, error) {
 	var pk int64
 	var r Run
 	var runErr, via, subject *string
-	if err := row.Scan(&pk, &r.RunID, &r.Status, &runErr, &r.Actor, &r.ActorClass, &via, &subject, &r.CreatedAt, &r.UpdatedAt); err != nil {
+	if err := row.Scan(&pk, &r.RunID, &r.Status, &runErr, &r.Actor, &r.ActorClass, &via, &subject, &r.CreatedAt, &r.UpdatedAt, &r.HasTranscript); err != nil {
 		return 0, Run{}, err
 	}
 	r.Error, r.Via, r.Subject = deref(runErr), deref(via), deref(subject)

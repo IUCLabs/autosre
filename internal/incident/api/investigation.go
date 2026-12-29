@@ -96,6 +96,11 @@ func (h *Handler) refuse(w http.ResponseWriter, endpoint string, code int, outco
 
 // investigationBody checks the ref and content type and decodes one JSON object with no unknown fields into v.
 func (h *Handler) investigationBody(w http.ResponseWriter, r *http.Request, endpoint string, v any) (string, bool) {
+	return h.investigationBodyMax(w, r, endpoint, maxInvestigationBody, v)
+}
+
+// investigationBodyMax is investigationBody with a body cap of limit bytes.
+func (h *Handler) investigationBodyMax(w http.ResponseWriter, r *http.Request, endpoint string, limit int64, v any) (string, bool) {
 	ref := r.PathValue("ref")
 	if !incident.RefRE.MatchString(ref) {
 		h.refuse(w, endpoint, http.StatusNotFound, OutcomeNotFound, "not found", "")
@@ -105,7 +110,7 @@ func (h *Handler) investigationBody(w http.ResponseWriter, r *http.Request, endp
 		h.refuse(w, endpoint, http.StatusUnsupportedMediaType, OutcomeInvalid, "content type must be application/json", "")
 		return "", false
 	}
-	if field, msg := decodeObject(http.MaxBytesReader(w, r.Body, maxInvestigationBody), v); field != "" {
+	if field, msg := decodeObject(http.MaxBytesReader(w, r.Body, limit), v); field != "" {
 		h.refuse(w, endpoint, http.StatusBadRequest, OutcomeInvalid, msg, field)
 		return "", false
 	}

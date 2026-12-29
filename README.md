@@ -29,6 +29,8 @@ AUTOSRE_DATABASE_URL=postgres://autosre:...@localhost:5432/autosre?sslmode=disab
 | `POST /api/v1/incidents/{ref}/runs` | Start an investigation run or report its status ([Investigation API](#investigation-api)). |
 | `POST /api/v1/incidents/{ref}/findings` | Add a finding to an incident, under a run or not. |
 | `POST /api/v1/incidents/{ref}/recommendations` | Record a run's one triage recommendation; it never moves the incident. |
+| `POST /api/v1/incidents/{ref}/runs/{run_id}/transcript` | Store the text of one of a run's LLM sessions ([Run transcripts](#run-transcripts)). |
+| `GET /api/v1/incidents/{ref}/runs/{run_id}/transcript` | Read a run's stored sessions back; people only. |
 
 On SIGTERM the server fails readiness but keeps serving for `shutdown_delay`, so probes see the 503 and the Service drops the pod before the listener closes; it then drains in-flight requests for up to `shutdown_timeout`. A second SIGTERM or SIGINT exits immediately. Set the pod's `terminationGracePeriodSeconds` above `shutdown_delay` + `shutdown_timeout`.
 
@@ -321,7 +323,7 @@ Reads are bounded so they never starve the processor, triage or the issue writer
   "issues": [{"ref": "iss-91c2...", "state": "held", "title": "bug: ...", "target": "github:IUCLabs/argocd-apps", ...}],
   "issues_truncated": false,
   "suggested": {"target": "github:IUCLabs/argocd-apps", "target_allowed": true, "summary": "Pods restart in a loop"},
-  "runs": [{"run_id": "inv-7f3a", "status": "succeeded", "actor": "investigator", "actor_class": "llm", "created_at": "...", "updated_at": "..."}],
+  "runs": [{"run_id": "inv-7f3a", "status": "succeeded", "actor": "investigator", "actor_class": "llm", "created_at": "...", "updated_at": "...", "has_transcript": true}],
   "findings": [{"run_id": "inv-7f3a", "kind": "cause", "text": "...", "evidence": [{"type": "logs", "ref": "..."}], "actor": "investigator", "actor_class": "llm", "created_at": "..."}],
   "recommendations": [{"run_id": "inv-7f3a", "state": "will_fix", "rationale": "...", "confidence": "high", "actor": "investigator", "actor_class": "llm", "created_at": "..."}]
 }
@@ -330,7 +332,7 @@ Reads are bounded so they never starve the processor, triage or the issue writer
 - `incident` is the same object the list returns. Its `links` hold every outbound link and the newest 1000 inbound ones; past that `links_truncated` is `true`.
 - `events` is the `incident_events` timeline oldest first; the creation event has no `from_state`. Each has a `kind`: `triage` for a transition, or `run`, `finding` or `recommendation` for an [investigation](#investigation-api) write, whose `from_state` and `to_state` are both the state it was made in and whose `reason` says what was written. An event made by a person through a [delegate](#delegates) also carries `via` and `subject`. Past 1000 events only the newest 1000 are returned and `events_truncated` is `true`.
 - `issues` are the incident's issues newest first, as in the [issue list](#issue-list), at most 100; past that `issues_truncated` is `true` and `GET /api/v1/issues?incident=<ref>` pages the rest.
-- `runs`, `findings` and `recommendations` are the incident's [investigation](#investigation-api) results, oldest first, each with its actor, class and, for a delegated person, `via`; always present, empty when there are none.
+- `runs`, `findings` and `recommendations` are the incident's [investigation](#investigation-api) results, oldest first, each with its actor, class and, for a delegated person, `via`; always present, empty when there are none. A run's `has_transcript` says whether it stored a [transcript](#run-transcripts); the text itself is never part of the detail.
 - `suggested` comes from the firing rule's annotations: `target` is `sre_issue_repo` in `provider:path` form (a bare `owner/repo` means `github`), spelt as in `issue_allowed_repos` when listed there; `target_allowed` says whether the issue API would accept it (`false` when no provider is configured, the target is not allowlisted, or the annotation does not parse, in which case `target` is absent). `summary` is `sre_public_summary`, trimmed. Both only pre-fill: a submitted issue is checked and scrubbed like any other.
 
 | Response | When |
@@ -381,6 +383,36 @@ An investigator (an `llm` [API actor](#api-actors)) or a person (a `human` token
 | `415` | `Content-Type` is not `application/json` |
 | `503` | the store failed, or a delegate's user token could not be checked because the issuer is unreachable |
 
+### Run transcripts
+
+An investigator saves the text of each LLM session a run held, so people can review what it was asked, what it did and what it cost. Transcripts are private: they keep hosts, addresses and URLs readable, unlike the public issue scrub.
+
+`POST /api/v1/incidents/{ref}/runs/{run_id}/transcript` stores one session:
+
+```json
+{"seq": 1, "prompt": "...", "output": "...", "structured": "{...}", "error": "", "subtype": "success", "is_error": false, "stop_reason": "end_turn",
+ "model": "claude-opus-5-5", "cost_usd": 1.25, "turns": 12, "duration_ms": 60000, "duration_api_ms": 50000, "input_tokens": 1000, "output_tokens": 200,
+ "cache_read_tokens": 500, "cache_creation_tokens": 100, "session_id": "...", "truncated": false}
+```
+
+Only an `llm` actor may write, and only to an open run of this incident it started (the same ownership rule as findings). It takes `Content-Type: application/json`, one JSON object of at most 1 MiB with no unknown fields. `seq` numbers the run's sessions from 1 to 10. `prompt` is required; `prompt` may be at most 512 KiB, `output` and `structured` 256 KiB each, and `error` 16 KiB, counted in bytes of UTF-8 and stored as sent apart from the scrub below. `subtype`, `stop_reason`, `model` and `session_id` are optional, trimmed, one line of at most 200 characters with no control or invisible characters. The numbers must not be negative (`turns` at most 2147483647). `truncated` is the investigator saying it cut the session to fit.
+
+Before storing, autosre scrubs the text itself, whatever the investigator did: it replaces credentials with `[redacted:<kind>]` (`anthropic_key` for `sk-ant-…`, `bearer` for a `Bearer` value of 16 or more characters, keeping the word `Bearer`, `jwt`, `vault_token` for `hvs.`/`hvb.`, `github_token` for `gh[pousr]_…` and `github_pat_…`, `aws_access_key_id` for `AKIA…`/`ASIA…`, and `private_key` for a PEM private key block, to its end or the end of the text) and counts them in `redactions`, then writes every control, format and bidi character other than newline and tab as visible text such as `\u{202E}` instead of dropping it, so a reader sees it was there. `bytes` is the stored size of the four text fields. The scrubber is `internal/redact`.
+
+The response is `201` `{"transcript": {"run_id", "seq", "truncated", "redactions", "bytes", "created_at"}}`, without the text. A transcript is written once: repeating the same body for a stored `seq` returns `200` and the stored receipt; a different body under that `seq` is `409`. Transcripts add no timeline event.
+
+`GET /api/v1/incidents/{ref}/runs/{run_id}/transcript` returns `{"run_id": "...", "transcripts": [...]}`, every stored session of the run in `seq` order with all the fields above plus `redactions`, `bytes` and `created_at`; `[]` when the run has none. Only people may read it: a `human` token or a delegate with a verified user token; `llm` tokens are `403`. It is a read like the incident detail, bounded by the same read slots and timeout.
+
+| Response | When |
+| --- | --- |
+| `400` `{"error", "field"}` | (POST) body not one JSON object of these fields, a field of the wrong type, over 1 MiB or a field over its cap, or any check above failed |
+| `401` | missing or unknown token, or a delegate's missing (GET) or failed user token |
+| `403` | (POST) a caller other than an `llm`, or a run another actor started; (GET) a caller other than a person |
+| `404` | not an `inc-` ref or run id, or no such incident or run |
+| `409` | (POST) the run has finished, or `seq` already holds a different transcript |
+| `415` | (POST) `Content-Type` is not `application/json` |
+| `503` | the store failed, or (GET) the read timed out or ran out of read slots, with `Retry-After` |
+
 ### Incident links
 
 `incident_links` holds directed links between incidents: the `from` incident is `kind` the `to` incident.
@@ -408,7 +440,8 @@ Every incident the API returns carries `links`, its active links in both directi
 | --- | --- |
 | `autosre_triage_requests_total` | `outcome` (`changed`, `unchanged`, `invalid`, `forbidden`, `conflict`, `not_found`, `unauthorized`, `error`) |
 | `autosre_incident_transitions_total` | `to`, `actor_class` |
-| `autosre_investigation_requests_total` | `endpoint` (`run`, `finding`, `recommendation`), `outcome` (`created`, `changed`, `unchanged`, `invalid`, `forbidden`, `conflict`, `not_found`, `unauthorized`, `error`) |
+| `autosre_investigation_requests_total` | `endpoint` (`run`, `finding`, `recommendation`, `transcript`), `outcome` (`created`, `changed`, `unchanged`, `invalid`, `forbidden`, `conflict`, `not_found`, `unauthorized`, `error`) |
+| `autosre_transcript_reads_total` | `outcome` (`read`, `forbidden`, `not_found`, `unauthorized`, `error`) |
 
 ## Issue API
 
@@ -625,6 +658,8 @@ Exactly one replica should report `autosre_leader 1`; alert on `sum(autosre_lead
 `migrations/NNNN_*.sql` are embedded and applied at startup under a Postgres advisory lock, so replicas can start together. Every `CREATE` must be `IF NOT EXISTS`-guarded.
 
 Migration `0010` adds the `storms` table (one not-ended storm per scope and rule), `inbox.deferred_until` and `inbox.storm_id` with partial indexes so a claim reads lapsed holds and unheld rows without scanning held ones (dropping `inbox_unprocessed_idx`, which they supersede), and `incidents.admitted_at` with an index for the window counts. `admitted_at` has no default: incidents from before the migration, and any a replica still on the previous release inserts, have none and are not counted, so the first window after the upgrade may admit up to its limits on top of them. During a rolling deploy a replica still on the previous release ignores `deferred_until` and may process held rows early.
+
+Migration `0015` adds `run_transcripts`, keyed by run and `seq`, with the incident, the scrubbed session text, its outcome and usage, and the redaction count and stored size; rows are written once and never updated.
 
 Migration `0013` adds `investigation_runs` (one row per incident and `run_id`, `error` set exactly when `failed`), `incident_findings` (evidence as `jsonb`, a nullable run) and `incident_recommendations` (one per run), each with the writer's actor, class and delegated `via`/`subject`, and `incident_events.kind` (`triage` by default, so existing rows stay transitions; `run`, `finding` or `recommendation` otherwise).
 

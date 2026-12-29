@@ -72,15 +72,18 @@ const (
 	OutcomeNotFound     = "not_found"
 	OutcomeUnauthorized = "unauthorized"
 	OutcomeError        = "error"
+	// OutcomeRead counts a served transcript read.
+	OutcomeRead = "read"
 )
 
 var outcomes = []string{OutcomeChanged, OutcomeUnchanged, OutcomeInvalid, OutcomeForbidden, OutcomeConflict, OutcomeNotFound, OutcomeUnauthorized, OutcomeError}
 
 // Metrics are the incident API's collectors.
 type Metrics struct {
-	requests      *prometheus.CounterVec
-	transitions   *prometheus.CounterVec
-	investigation *prometheus.CounterVec
+	requests        *prometheus.CounterVec
+	transitions     *prometheus.CounterVec
+	investigation   *prometheus.CounterVec
+	transcriptReads *prometheus.CounterVec
 }
 
 // NewMetrics registers the incident API collectors on reg.
@@ -96,17 +99,24 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}, []string{"to", "actor_class"}),
 		investigation: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "autosre_investigation_requests_total",
-			Help: "Investigation write requests, by endpoint (run, finding, recommendation) and outcome.",
+			Help: "Investigation write requests, by endpoint (run, finding, recommendation, transcript) and outcome.",
 		}, []string{"endpoint", "outcome"}),
+		transcriptReads: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "autosre_transcript_reads_total",
+			Help: "Transcript read requests, by outcome (read, forbidden, not_found, unauthorized, error).",
+		}, []string{"outcome"}),
 	}
-	reg.MustRegister(m.requests, m.transitions, m.investigation)
+	reg.MustRegister(m.requests, m.transitions, m.investigation, m.transcriptReads)
 	for _, o := range outcomes {
 		m.requests.WithLabelValues(o)
 	}
-	for _, e := range []string{endpointRun, endpointFinding, endpointRecommendation} {
+	for _, e := range []string{endpointRun, endpointFinding, endpointRecommendation, endpointTranscript} {
 		for _, o := range append([]string{OutcomeCreated}, outcomes...) {
 			m.investigation.WithLabelValues(e, o)
 		}
+	}
+	for _, o := range []string{OutcomeRead, OutcomeForbidden, OutcomeNotFound, OutcomeUnauthorized, OutcomeError} {
+		m.transcriptReads.WithLabelValues(o)
 	}
 	return m
 }
@@ -119,6 +129,8 @@ type Store interface {
 	RecordRun(ctx context.Context, u incident.RunUpdate) (incident.Run, bool, error)
 	AddFinding(ctx context.Context, f incident.NewFinding) (incident.Finding, bool, error)
 	AddRecommendation(ctx context.Context, r incident.NewRecommendation) (incident.Recommendation, error)
+	AddTranscript(ctx context.Context, t incident.NewTranscript) (incident.Transcript, bool, error)
+	Transcripts(ctx context.Context, ref, runID string) ([]incident.Transcript, error)
 }
 
 // Issues lists the issues a detail read shows, inside the incident's read transaction.
@@ -171,6 +183,8 @@ func (h *Handler) Register(handle func(pattern string, handler http.Handler)) {
 	handle("POST "+RunsPath, http.HandlerFunc(h.run))
 	handle("POST "+FindingsPath, http.HandlerFunc(h.finding))
 	handle("POST "+RecommendationsPath, http.HandlerFunc(h.recommendation))
+	handle("POST "+TranscriptPath, http.HandlerFunc(h.transcript))
+	handle("GET "+TranscriptPath, http.HandlerFunc(h.transcripts))
 }
 
 type errorBody struct {
