@@ -45,7 +45,7 @@
 <tbody>
 {{range .Queue.Running}}<tr>
 <td class="text-nowrap"><a href="/incidents/{{.Ref}}">{{.Ref}}</a></td>
-<td class="text-nowrap"><a href="/incidents/{{.Ref}}/runs/{{.RunID}}">{{.RunID}}</a></td>
+<td class="text-nowrap"><a href="/incidents/{{.Ref}}#investigation">{{.RunID}}</a></td>
 <td><span class="badge {{runClass .Status}}">{{.Status}}</span></td>
 <td>{{if .JobStarted}}Job running{{with .Job}} <span class="ref">{{.}}</span>{{end}}{{else}}Job starting{{end}}</td>
 <td class="text-nowrap"><time datetime="{{.CreatedAt.UTC.Format "2006-01-02T15:04:05Z"}}" title="{{ts .CreatedAt}}">{{ago $.Now .CreatedAt}} ago</time></td>
@@ -65,7 +65,7 @@
 <tbody>
 {{range .Queue.Recent}}<tr>
 <td class="text-nowrap"><a href="/incidents/{{.Ref}}">{{.Ref}}</a></td>
-<td class="text-nowrap"><a href="/incidents/{{.Ref}}/runs/{{.RunID}}">{{.RunID}}</a></td>
+<td class="text-nowrap"><a href="/incidents/{{.Ref}}#investigation">{{.RunID}}</a></td>
 <td><span class="badge {{runClass .Status}}">{{.Status}}</span></td>
 <td>{{with .Error}}<bdi class="text">{{.}}</bdi>{{end}}</td>
 <td class="text-nowrap"><time datetime="{{.UpdatedAt.UTC.Format "2006-01-02T15:04:05Z"}}" title="{{ts .UpdatedAt}}">{{ago $.Now .UpdatedAt}} ago</time></td>

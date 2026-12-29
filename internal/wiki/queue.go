@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/incident"
 	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
 )
@@ -113,8 +114,6 @@ func queueFlash(q url.Values, resp incidentapi.QueueResponse) string {
 	switch {
 	case q.Get("done") == "move" && pinned && changed:
 		return "Moved " + ref + "."
-	case q.Get("done") == "move" && pinned:
-		return ref + " was already there; nothing changed."
 	case q.Get("done") == "unpin" && !pinned && changed:
 		return ref + " is back in the automatic order."
 	case q.Get("done") == "unpin" && !pinned:
@@ -210,13 +209,16 @@ func (h *Handler) queueMoveFailed(w http.ResponseWriter, r *http.Request, tok st
 	case ae.Status == http.StatusUnauthorized:
 		h.apiError(w, page, ae, "")
 	case ae.Status == http.StatusServiceUnavailable:
-		outcome := "error"
-		if ae.RetryAfter > 0 {
+		outcome, msg := "error", "autosre could not take the move right now, so nothing was moved. Try again shortly."
+		switch {
+		case ae.Message == auth.ErrUnavailable.Error():
+			outcome, msg = "idp_unavailable", "autosre could not reach the identity provider to check your sign-in, so nothing was moved. Try again shortly."
+		case ae.RetryAfter > 0:
 			outcome = "busy"
 		}
 		h.o.Metrics.calls.WithLabelValues(page, outcome).Inc()
 		h.o.Log.Warn("autosre api unavailable", "page", page, "outcome", outcome)
-		h.page(w, http.StatusServiceUnavailable, "autosre unavailable", "autosre could not take the move right now, so nothing was moved. Try again shortly.", "", 0, queuePath)
+		h.page(w, http.StatusServiceUnavailable, "autosre unavailable", msg, "", 0, queuePath)
 	default:
 		h.o.Metrics.calls.WithLabelValues(page, "error").Inc()
 		h.o.Log.Warn("autosre api error", "page", page, "status", ae.Status)

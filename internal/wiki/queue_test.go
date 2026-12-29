@@ -10,6 +10,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/IUCLabs/autosre/internal/auth"
 	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
 )
 
@@ -78,11 +79,11 @@ func TestQueuePageRendersSections(t *testing.T) {
 		`<span class="badge pinned">pinned</span>`,
 		`<time datetime="2026-12-25T09:00:00Z" title="2026-12-25 09:00:00 UTC">`,
 		"At most 2 investigation(s) run at once.",
-		`<a href="/incidents/` + ref + `/runs/run-1">run-1</a>`,
+		`<a href="/incidents/` + ref + `#investigation">run-1</a>`,
 		`<td>Job starting</td>`,
 		`<td>Job running <span class="ref">autosre-agent-run-2</span></td>`,
 		`<span class="badge run-running">running</span>`,
-		`<a href="/incidents/` + ref + `/runs/run-0">run-0</a>`,
+		`<a href="/incidents/` + ref + `#investigation">run-0</a>`,
 		`<span class="badge run-failed">failed</span>`,
 		`<bdi class="text">job &lt;script&gt;alert(&#34;x&#34;)&lt;/script&gt;</bdi>`,
 		`<input type="hidden" name="expected_version" value="7">`,
@@ -256,7 +257,7 @@ func TestQueueFlashOnlyQuotesWhatTheQueueShows(t *testing.T) {
 		query, want string
 	}{
 		{"done=move&changed=1&ref=" + refA, "Moved " + refA + "."},
-		{"done=move&ref=" + refA, refA + " was already there; nothing changed."},
+		{"done=move&ref=" + refA, ""},
 		{"done=move&changed=1&ref=" + refB, ""},
 		{"done=unpin&changed=1&ref=" + refB, refB + " is back in the automatic order."},
 		{"done=unpin&ref=" + refB, refB + " was already in the automatic order; nothing changed."},
@@ -334,6 +335,8 @@ func TestQueueMoveErrors(t *testing.T) {
 			http.StatusBadRequest, []string{"did not accept the move", "before: must be an incident ref"}},
 		{"store down", jsonReply(http.StatusServiceUnavailable, map[string]string{"error": "store failed"}),
 			http.StatusServiceUnavailable, []string{"nothing was moved", `<a href="/queue">Back to the queue</a>`}},
+		{"idp down", jsonReply(http.StatusServiceUnavailable, map[string]string{"error": auth.ErrUnavailable.Error()}),
+			http.StatusServiceUnavailable, []string{"could not reach the identity provider", "nothing was moved", `<a href="/queue">Back to the queue</a>`}},
 		{"signed out", jsonReply(http.StatusUnauthorized, map[string]string{"error": "unauthorized"}),
 			http.StatusUnauthorized, []string{`href="/oauth2/sign_out?rd=/"`}},
 		{"server error", jsonReply(http.StatusInternalServerError, map[string]string{"error": "boom"}),
@@ -353,6 +356,11 @@ func TestQueueMoveErrors(t *testing.T) {
 			}
 			if strings.Contains(body, `class="flash"`) {
 				t.Error("refused move shows a flash")
+			}
+			if outcome, ok := map[string]string{"store down": "error", "idp down": "idp_unavailable"}[tc.name]; ok {
+				if n := testutil.ToFloat64(f.metrics.calls.WithLabelValues("queue_move", outcome)); n != 1 {
+					t.Errorf("queue_move %s calls = %v", outcome, n)
+				}
 			}
 			checkSecurityHeaders(t, w)
 			checkOnlyOwnScripts(t, body)
