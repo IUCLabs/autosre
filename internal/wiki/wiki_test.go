@@ -761,7 +761,10 @@ func TestThemeScriptFollowsOSAndStoredChoice(t *testing.T) {
 // Bootstrap 5.3's .btn-outline-secondary and .link-secondary use #6c757d: 2.84:1 on the dark sidebar and 4.45:1 on
 // the light one, so style.css darkens them to gray-700 (7.76:1) and swaps them to theme-aware colours under
 // data-bs-theme=dark. Bootstrap's translucent focus rings fall under 3:1 in both themes, so every focusable control
-// gets an opaque primary-text-emphasis outline instead (12.81:1 light, 5.51:1 dark on the sidebar). Triage move buttons put tone text
+// gets an opaque primary-text-emphasis outline instead (12.81:1 light, 5.51:1 dark on the sidebar), also on pressed buttons where
+// Bootstrap's more specific .active/:active focus rules would otherwise bring the ring back. Inactive sidebar links use
+// link-hover-color in light mode (6.11:1; link-color is 4.27:1), and light-mode move notes fade to .85 so the warning
+// tone stays at 4.60:1 when hovered (.8 gives 4.12:1). Triage move buttons put tone text
 // on the tone border colour when hovered, focused or pressed (3.19:1 for warning), so dark mode keeps the tone
 // background there and marks the state with the border and a focus outline instead.
 func TestDarkModeSecondaryControlsUseThemeColours(t *testing.T) {
@@ -774,7 +777,11 @@ func TestDarkModeSecondaryControlsUseThemeColours(t *testing.T) {
 		"[data-bs-theme=dark] .moves .btn:focus-visible { outline: 2px solid var(--tone-fg, var(--bs-emphasis-color));",
 		".btn-outline-secondary { --bs-btn-color: var(--bs-gray-700); }",
 		".link-secondary { color: var(--bs-gray-700) !important;",
-		"a:focus-visible, .btn:focus-visible, .btn-close:focus-visible, .nav-link:focus-visible, .navbar-toggler:focus-visible, .form-control:focus-visible, .form-select:focus-visible, .form-check-input:focus-visible { outline: 2px solid var(--bs-primary-text-emphasis); outline-offset: 2px; box-shadow: none; }",
+		"a:focus-visible, .btn:focus-visible, .btn-close:focus-visible, .nav-link:focus-visible, .navbar-toggler:focus-visible, .form-control:focus-visible, .form-select:focus-visible, .form-check-input:focus-visible, .btn.active:focus-visible, .btn:first-child:active:focus-visible, :not(.btn-check)+.btn:active:focus-visible { outline: 2px solid var(--bs-primary-text-emphasis); outline-offset: 2px; box-shadow: none; }",
+		".sidebar .nav-link:not(.active) { --bs-nav-link-color: var(--bs-link-hover-color); }",
+		"[data-bs-theme=dark] .sidebar .nav-link:not(.active) { --bs-nav-link-color: var(--bs-link-color); }",
+		".moves .note { font-size: .7rem; opacity: .85; }",
+		"[data-bs-theme=dark] .moves .note { opacity: .8; }",
 		".table thead th {",
 	} {
 		if !strings.Contains(css, s) {
