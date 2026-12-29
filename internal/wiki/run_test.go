@@ -273,3 +273,51 @@ func TestRunPageOmitsEmptyPrompt(t *testing.T) {
 		t.Fatalf("prompt missing:\n%s", body)
 	}
 }
+
+func TestPrettyIndentsJSON(t *testing.T) {
+	if got, want := pretty(`{"a":[1,"]]"]}`), "{\n  \"a\": [\n    1,\n    \"]]\"\n  ]\n}"; got != want {
+		t.Fatalf("pretty = %q, want %q", got, want)
+	}
+	if got := pretty("not json"); got != "not json" {
+		t.Fatalf("non-JSON changed: %q", got)
+	}
+}
+
+func TestPrettyAllowsNestingUpToLimit(t *testing.T) {
+	s := strings.Repeat("[", maxPrettyDepth) + "1" + strings.Repeat("]", maxPrettyDepth)
+	if got := pretty(s); got == s || !strings.Contains(got, "\n"+strings.Repeat(" ", 2*maxPrettyDepth)+"1\n") {
+		t.Fatalf("depth %d not indented: %q", maxPrettyDepth, got[:min(len(got), 200)])
+	}
+	deeper := "[" + s + "]"
+	if got := pretty(deeper); got != deeper {
+		t.Fatal("nesting past the limit was indented")
+	}
+}
+
+func TestPrettyBracketsInStringsDoNotCount(t *testing.T) {
+	s := `["` + strings.Repeat("[", 10*maxPrettyDepth) + `\"["]`
+	if got := pretty(s); got == s {
+		t.Fatal("brackets inside a string counted as nesting")
+	}
+}
+
+func TestPrettyBoundsDeeplyNestedInput(t *testing.T) {
+	block := strings.Repeat("[", 9999) + strings.Repeat("]", 9999)
+	n := (256<<10 - 2) / (len(block) + 1)
+	s := "[" + strings.Repeat(block+",", n-1) + block + "]"
+	start := time.Now()
+	got := pretty(s)
+	if got != s {
+		t.Fatalf("deep input indented to %d bytes", len(got))
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("pretty took %s", d)
+	}
+}
+
+func TestPrettyBoundsWideShallowInput(t *testing.T) {
+	s := strings.Repeat("[", maxPrettyDepth) + strings.Repeat("0,", 64<<10) + "0" + strings.Repeat("]", maxPrettyDepth)
+	if got := pretty(s); got != s {
+		t.Fatalf("output past the cap indented to %d bytes", len(got))
+	}
+}

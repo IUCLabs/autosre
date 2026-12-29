@@ -139,11 +139,58 @@ func indent(s string) string { return "  " + strings.ReplaceAll(s, "\n", "\n  ")
 
 // pretty indents structured output that is JSON and leaves anything else as it came.
 func pretty(s string) string {
+	if !indentable(s) {
+		return s
+	}
 	var out bytes.Buffer
 	if json.Indent(&out, []byte(s), "", "  ") != nil {
 		return s
 	}
 	return out.String()
+}
+
+const (
+	maxPrettyDepth  = 64
+	maxPrettyOutput = 4 << 20
+)
+
+// indentable reports whether s nests no deeper than maxPrettyDepth and its indented form cannot
+// outgrow maxPrettyOutput, since indentation cost grows with depth on every line.
+func indentable(s string) bool {
+	size, depth, inString, escaped := len(s), 0, false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '[', '{':
+			depth++
+			if depth > maxPrettyDepth {
+				return false
+			}
+			size += 1 + 2*depth
+		case ']', '}':
+			depth--
+			size += 1 + 2*max(depth, 0)
+		case ',':
+			size += 1 + 2*depth
+		}
+		if size > maxPrettyOutput {
+			return false
+		}
+	}
+	return true
 }
 
 func ms(n int64) string {
