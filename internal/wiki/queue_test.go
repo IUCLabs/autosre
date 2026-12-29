@@ -66,11 +66,11 @@ func TestQueuePageRendersSections(t *testing.T) {
 	checkSecurityHeaders(t, w)
 	checkDelegatedRead(t, f, incidentapi.QueuePath)
 	body := w.Body.String()
-	checkOnlyOwnScripts(t, body)
+	checkOnlyOwnScripts(t, body, "queue.js")
 	for _, s := range []string{
 		`<a class="nav-link active" href="/queue" aria-current="page">Agent queue</a>`,
 		`<h2 id="waiting">Waiting</h2>`,
-		`<ol class="queue list-group list-group-numbered" aria-labelledby="waiting">`,
+		`<ol class="queue list-group list-group-numbered" aria-labelledby="waiting" data-reorder>`,
 		`<a class="text-nowrap" href="/incidents/` + refA + `">` + refA + `</a>`,
 		`<bdi class="alertname">KubePodCrashLooping</bdi>`,
 		`<span class="badge sev-critical"><bdi>critical</bdi></span>`,
@@ -98,8 +98,8 @@ func TestQueuePageRendersSections(t *testing.T) {
 	if n := strings.Count(body, `<form class="queue-move" method="post" action="/queue/move">`); n != 3 {
 		t.Errorf("%d move forms, want one a row", n)
 	}
-	if n := strings.Count(body, `name="csrf" value="`+f.csrf.Token("alice")+`"`); n != 3 {
-		t.Errorf("%d csrf fields", n)
+	if n := strings.Count(body, `name="csrf" value="`+f.csrf.Token("alice")+`"`); n != 4 {
+		t.Errorf("%d csrf fields, want one a row and one for drops", n)
 	}
 }
 
@@ -172,6 +172,60 @@ func TestQueueHidesMovesFromNonApprovers(t *testing.T) {
 	}
 }
 
+func TestQueueDragAndDrop(t *testing.T) {
+	f := newFixture(t, time.Second, jsonReply(http.StatusOK, queueResp(true)))
+	w := f.get(t, "/queue", userTok)
+	checkSecurityHeaders(t, w)
+	body := w.Body.String()
+	checkOnlyOwnScripts(t, body, "queue.js")
+	if n := strings.Count(body, "/static/queue.js"); n != 1 {
+		t.Errorf("queue.js loaded %d times", n)
+	}
+	drop := `<form id="queue-drop" method="post" action="/queue/move" hidden>
+<input type="hidden" name="csrf" value="` + f.csrf.Token("alice") + `">
+<input type="hidden" name="expected_version" value="7">
+<input type="hidden" name="ref" value="">
+<input type="hidden" name="before" value="">
+</form>`
+	for _, s := range []string{
+		drop,
+		`<p class="muted" id="queue-drag-hint" hidden>You can drag a waiting incident to a new place in the queue; the Top, Up and Down buttons make the same moves from the keyboard or a touch screen.</p>`,
+	} {
+		if strings.Count(body, s) != 1 {
+			t.Errorf("page lacks %q once", s)
+		}
+	}
+	if strings.Contains(body, "data-truncated") {
+		t.Error("untruncated list marked truncated")
+	}
+	if strings.Contains(body, "aria-describedby") {
+		t.Error("list describedby the hidden drag hint before queue.js runs")
+	}
+	if _, err := staticFS.ReadFile("static/_queue.test.js"); err == nil {
+		t.Error("the node test for queue.js is embedded")
+	}
+
+	q := queueResp(true)
+	q.WaitingTruncated = true
+	f = newFixture(t, time.Second, jsonReply(http.StatusOK, q))
+	if body := f.get(t, "/queue", userTok).Body.String(); !strings.Contains(body, `aria-labelledby="waiting" data-reorder data-truncated>`) {
+		t.Error("truncated list not marked for queue.js")
+	}
+
+	one := queueResp(true)
+	one.Waiting = one.Waiting[:1]
+	for name, q := range map[string]incidentapi.QueueResponse{"non-approver": queueResp(false), "one row": one, "empty": {CanReorder: true}} {
+		f := newFixture(t, time.Second, jsonReply(http.StatusOK, q))
+		body := f.get(t, "/queue", userTok).Body.String()
+		checkOnlyOwnScripts(t, body)
+		for _, s := range []string{"queue.js", `id="queue-drop"`, "queue-drag-hint", "data-reorder"} {
+			if strings.Contains(body, s) {
+				t.Errorf("%s: page has %q", name, s)
+			}
+		}
+	}
+}
+
 func TestQueueEmptyAndDisabled(t *testing.T) {
 	f := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.QueueResponse{CanReorder: true}))
 	body := f.get(t, "/queue", userTok).Body.String()
@@ -212,7 +266,7 @@ func TestQueueEscapesAlertText(t *testing.T) {
 			t.Errorf("page lacks %q", s)
 		}
 	}
-	checkOnlyOwnScripts(t, body)
+	checkOnlyOwnScripts(t, body, "queue.js")
 }
 
 func moveForm(f *fixture, extra url.Values) url.Values {
@@ -363,7 +417,11 @@ func TestQueueMoveErrors(t *testing.T) {
 				}
 			}
 			checkSecurityHeaders(t, w)
-			checkOnlyOwnScripts(t, body)
+			if tc.name == "stale" {
+				checkOnlyOwnScripts(t, body, "queue.js")
+			} else {
+				checkOnlyOwnScripts(t, body)
+			}
 		})
 	}
 }

@@ -48,6 +48,11 @@ type queuePage struct {
 	Rows     []queueRow
 }
 
+// Draggable is whether the page loads queue.js: an approver looking at two or more waiting incidents.
+func (p queuePage) Draggable() bool {
+	return !p.Disabled && p.Queue.CanReorder && len(p.Rows) > 1
+}
+
 // queueRows works out each row's moves: Top and Up go in front of the first and the previous row, Down in front of
 // the row after next or, from the last but one, to the end; when the list is truncated the end is not the last row
 // shown, so that Down is left out.

@@ -168,15 +168,24 @@ func assetScript(t *testing.T, name, attrs string) string {
 
 var inlineHandler = regexp.MustCompile(`(?i)\son[a-z]+="`)
 
-// checkOnlyOwnScripts asserts a page carries exactly three scripts, all the wiki's own files at their current
-// version: theme.js loaded synchronously in <head> before any stylesheet, so the colour mode is set before
-// the first paint, then the deferred Bootstrap bundle and the deferred wiki.js, in that order.
-func checkOnlyOwnScripts(t *testing.T, body string) {
+// checkOnlyOwnScripts asserts a page carries only the wiki's own files at their current version: theme.js loaded
+// synchronously in <head> before any stylesheet, so the colour mode is set before the first paint, then the deferred
+// Bootstrap bundle and the deferred wiki.js, in that order, plus each extra page script deferred in <head>.
+func checkOnlyOwnScripts(t *testing.T, body string, extra ...string) {
 	t.Helper()
 	theme := assetScript(t, "theme.js", "")
 	bundle := assetScript(t, "vendor/bootstrap-5.3.9.bundle.min.js", " defer")
 	wiki := assetScript(t, "wiki.js", " defer")
-	for _, tag := range []string{theme, bundle, wiki} {
+	tags := []string{theme, bundle, wiki}
+	head, _, _ := strings.Cut(body, "</head>")
+	for _, name := range extra {
+		tag := assetScript(t, name, " defer")
+		if !strings.Contains(head, tag) {
+			t.Errorf("%s must load in <head>", name)
+		}
+		tags = append(tags, tag)
+	}
+	for _, tag := range tags {
 		if strings.Count(body, tag) != 1 {
 			t.Fatalf("page lacks %s once", tag)
 		}
@@ -185,13 +194,12 @@ func checkOnlyOwnScripts(t *testing.T, body string) {
 		t.Error("wiki.js must load after the Bootstrap bundle")
 	}
 	rest := body
-	for _, tag := range []string{theme, bundle, wiki} {
+	for _, tag := range tags {
 		rest = strings.Replace(rest, tag, "", 1)
 	}
 	if strings.Contains(rest, "<script") {
-		t.Errorf("page carries a script other than theme.js, the bundle and wiki.js")
+		t.Errorf("page carries a script other than theme.js, the bundle, wiki.js and %q", extra)
 	}
-	head, _, _ := strings.Cut(body, "</head>")
 	if i := strings.Index(head, theme); i < 0 || i > strings.Index(head, "<link rel=\"stylesheet\"") {
 		t.Errorf("theme.js must load in <head> before the stylesheets")
 	}
@@ -249,6 +257,7 @@ func TestStaticAssetsAreVersionedAndCached(t *testing.T) {
 	page := f.get(t, "/incidents", userTok)
 	checkSecurityHeaders(t, page)
 	for name, ctype := range map[string]string{
+		"queue.js":                             "text/javascript; charset=utf-8",
 		"style.css":                            "text/css; charset=utf-8",
 		"theme.js":                             "text/javascript; charset=utf-8",
 		"vendor/bootstrap-5.3.9.min.css":       "text/css; charset=utf-8",
@@ -293,7 +302,7 @@ func TestAssetURLRefusesUnknownAssets(t *testing.T) {
 	if _, err := h.assetURL("vendor/bootstrap-LICENSE"); err == nil {
 		t.Fatal("named an asset outside the allowlist")
 	}
-	for _, name := range []string{"style.css", "theme.js", "vendor/bootstrap-5.3.9.min.css", "vendor/bootstrap-5.3.9.bundle.min.js", "wiki.js"} {
+	for _, name := range []string{"queue.js", "style.css", "theme.js", "vendor/bootstrap-5.3.9.min.css", "vendor/bootstrap-5.3.9.bundle.min.js", "wiki.js"} {
 		sum := sha256.Sum256(mustRead(t, "static/"+name))
 		got, err := h.assetURL(name)
 		if want := "/static/" + name + "?v=" + hex.EncodeToString(sum[:6]); err != nil || got != want {
