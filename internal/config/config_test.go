@@ -802,3 +802,131 @@ func TestLLMDefaultCommandNotShared(t *testing.T) {
 		t.Fatal("Default shares its llm_command slice")
 	}
 }
+
+const agentYAML = `agent_image: example.org/autosre:v1
+agent_api_url: http://autosre.autosre.svc:8080
+agent_token_secret: autosre-agent-token
+ccproxy_image: ghcr.io/iuclabs/ccproxy:v0.1.0
+ccproxy_url: https://ccproxy.example.org
+ccproxy_role: autosre
+ccproxy_vault_addr: https://vault.example.org
+api_actors: [{name: autosre-agent, class: llm}]
+`
+
+const agentToken = "AUTOSRE_API_TOKEN_AUTOSRE_AGENT"
+
+func agentEnv(m map[string]string) func(string) (string, bool) {
+	out := map[string]string{agentToken: "0123456789abcdef0123"}
+	for k, v := range m {
+		out[k] = v
+	}
+	return env(out)
+}
+
+func TestAgentSettings(t *testing.T) {
+	cfg, err := Load("", env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AgentEnabled() || cfg.AgentMaxConcurrent != 3 || cfg.AgentTimeout != 15*time.Minute || cfg.AgentInterval != 30*time.Second ||
+		cfg.AgentMaxIncidentAge != 24*time.Hour || cfg.AgentActor != "autosre-agent" || cfg.AgentServiceAccount != "autosre-agent" ||
+		cfg.CCProxyOIDCRole != "ccproxy" || cfg.CCProxyVaultK8sMount != "kubernetes" || cfg.CCProxyVaultK8sRole != "autosre-agent" {
+		t.Fatalf("defaults: %+v", cfg)
+	}
+
+	p := writeFile(t, agentYAML+"agent_max_concurrent: 5\nagent_timeout: 20m\nagent_cpu_limit: \"2\"\n")
+	cfg, err = Load(p, agentEnv(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AgentEnabled() || cfg.AgentMaxConcurrent != 5 || cfg.AgentTimeout != 20*time.Minute {
+		t.Fatalf("file: %+v", cfg)
+	}
+	spec, err := cfg.AgentSpec("autosre")
+	if err != nil || spec.Namespace != "autosre" || spec.Image != "example.org/autosre:v1" || spec.CCProxyRole != "autosre" ||
+		spec.VaultAddr != "https://vault.example.org" || spec.LLMTimeout != 5*time.Minute || spec.Resources.Limits.Cpu().String() != "2" {
+		t.Fatalf("spec: %+v %v", spec, err)
+	}
+
+	cfg, err = Load(p, agentEnv(map[string]string{
+		"AUTOSRE_AGENT_IMAGE":             "example.org/autosre:v2",
+		"AUTOSRE_AGENT_MAX_CONCURRENT":    "1",
+		"AUTOSRE_AGENT_TIMEOUT":           "30m",
+		"AUTOSRE_AGENT_INTERVAL":          "1m",
+		"AUTOSRE_AGENT_MAX_INCIDENT_AGE":  "2h",
+		"AUTOSRE_AGENT_TOKEN_SECRET":      "other",
+		"AUTOSRE_AGENT_MEMORY_LIMIT":      "2Gi",
+		"AUTOSRE_CCPROXY_ROLE":            " r2 ",
+		"AUTOSRE_CCPROXY_VAULT_K8S_ROLE":  "k2",
+		"AUTOSRE_CCPROXY_VAULT_K8S_MOUNT": "kube",
+		"AUTOSRE_CCPROXY_OIDC_ROLE":       "o2",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AgentImage != "example.org/autosre:v2" || cfg.AgentMaxConcurrent != 1 || cfg.AgentTimeout != 30*time.Minute || cfg.AgentInterval != time.Minute ||
+		cfg.AgentMaxIncidentAge != 2*time.Hour || cfg.AgentTokenSecret != "other" || cfg.AgentMemoryLimit != "2Gi" || cfg.CCProxyRole != "r2" ||
+		cfg.CCProxyVaultK8sRole != "k2" || cfg.CCProxyVaultK8sMount != "kube" || cfg.CCProxyOIDCRole != "o2" {
+		t.Fatalf("env: %+v", cfg)
+	}
+
+	p = writeFile(t, "agent_image: example.org/autosre:v1\n"+
+		"agent_api_url: http://a\nagent_token_secret: s\nccproxy_image: i\nccproxy_url: https://c\nccproxy_role: r\nccproxy_vault_addr: https://v\nagent_actor: api\n")
+	if _, err := Load(p, env(map[string]string{"AUTOSRE_API_TOKEN": "0123456789abcdef0123"})); err != nil {
+		t.Fatalf("the legacy api actor is an llm: %v", err)
+	}
+	if _, err := Load(p, env(nil)); err == nil || !strings.Contains(err.Error(), "AUTOSRE_API_TOKEN") {
+		t.Fatalf("the legacy api actor without AUTOSRE_API_TOKEN: %v", err)
+	}
+	if _, err := Load(writeFile(t, "agent_actor: api\n"), env(nil)); err != nil {
+		t.Fatalf("no token is needed while the agent is off: %v", err)
+	}
+}
+
+func TestAgentInvalid(t *testing.T) {
+	if _, err := Load(writeFile(t, agentYAML), agentEnv(nil)); err != nil {
+		t.Fatalf("base config: %v", err)
+	}
+	for name, extra := range map[string]string{
+		"no api url":          "agent_api_url: \"\"\n",
+		"api url query":       "agent_api_url: http://a/?x=1\n",
+		"no secret":           "agent_token_secret: \"\"\n",
+		"no ccproxy image":    "ccproxy_image: \"\"\n",
+		"image space":         "agent_image: \"a b\"\n",
+		"no ccproxy url":      "ccproxy_url: \"\"\n",
+		"no role":             "ccproxy_role: \"\"\n",
+		"http vault":          "ccproxy_vault_addr: http://vault\n",
+		"human actor":         "api_actors: [{name: autosre-agent, class: human}]\n",
+		"unknown actor":       "agent_actor: nobody\n",
+		"system actor":        "agent_actor: autosre\n",
+		"zero concurrency":    "agent_max_concurrent: 0\n",
+		"huge concurrency":    "agent_max_concurrent: 51\n",
+		"short timeout":       "agent_timeout: 30s\n",
+		"timeout below llm":   "agent_timeout: 5m\n",
+		"short interval":      "agent_interval: 10ms\n",
+		"short age":           "agent_max_incident_age: 1s\n",
+		"bad quantity":        "agent_cpu_request: lots\n",
+		"request above limit": "agent_memory_request: 4Gi\n",
+		"bad sa":              "agent_service_account: Bad_SA\n",
+		"bad vault role":      "ccproxy_vault_k8s_role: \"a b\"\n",
+	} {
+		body := agentYAML
+		key := extra[:strings.Index(extra, ":")]
+		var kept []string
+		for _, l := range strings.Split(body, "\n") {
+			if !strings.HasPrefix(l, key+":") {
+				kept = append(kept, l)
+			}
+		}
+		p := writeFile(t, strings.Join(kept, "\n")+extra)
+		if _, err := Load(p, agentEnv(nil)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if _, err := Load("", env(map[string]string{"AUTOSRE_AGENT_MAX_CONCURRENT": "x"})); err == nil {
+		t.Error("bad env int accepted")
+	}
+	if _, err := Load("", env(map[string]string{"AUTOSRE_AGENT_TIMEOUT": "15"})); err == nil {
+		t.Error("bad env duration accepted")
+	}
+}

@@ -17,13 +17,17 @@ const runCols = `id, run_id, status, error, actor, actor_class, via, subject, cr
 
 const runByIDSQL = `SELECT ` + runCols + ` FROM investigation_runs WHERE incident_id = $1 AND run_id = $2 FOR UPDATE`
 
-const countRunsSQL = `SELECT count(*) FROM investigation_runs WHERE incident_id = $1 AND actor_class = 'llm'`
+// countRunsSQL leaves out automatic runs that never got a Job; MaxAutoAttempts bounds those.
+const countRunsSQL = `SELECT count(*) FROM investigation_runs r WHERE r.incident_id = $1 AND r.actor_class = 'llm' AND NOT ` + neverStarted
 
-const insertRunSQL = `INSERT INTO investigation_runs (incident_id, run_id, actor, actor_class, via, subject, status, error)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+const insertRunSQL = `INSERT INTO investigation_runs (incident_id, run_id, actor, actor_class, via, subject, status, error, automatic)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 RETURNING created_at, updated_at`
 
-const updateRunSQL = `UPDATE investigation_runs SET status = $2, error = $3, updated_at = now() WHERE id = $1 RETURNING updated_at`
+// updateRunSQL marks an automatic run started when its owner moves it, since only its Job holds the owner's token.
+const updateRunSQL = `UPDATE investigation_runs SET status = $2, error = $3, updated_at = now(),
+job_started_at = CASE WHEN $4::boolean AND automatic THEN coalesce(job_started_at, now()) ELSE job_started_at END
+WHERE id = $1 RETURNING updated_at`
 
 const countFindingsSQL = `SELECT count(*) FROM incident_findings WHERE incident_id = $1 AND actor_class = 'llm'`
 
@@ -116,8 +120,16 @@ func note(ctx context.Context, tx pgx.Tx, inc lockedIncident, a auth.Actor, kind
 
 // RecordRun starts a run or moves its status on, recording an event for each change; a repeated status changes nothing.
 // Only the owner moves a run, except that autosre or any person may fail an open one.
+// With For set, autosre queues a new automatic run owned by that llm actor, only on an incident whose only runs are fewer
+// than MaxAutoAttempts automatic ones that never got a Job; nothing else may name For.
 func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, error) {
-	if !MayInvestigate(u.Actor) && !MayFailRun(u.Actor, u.Status) {
+	owner := u.Actor
+	if u.For != (auth.Actor{}) {
+		if !MayQueueFor(u.Actor, u.For, u.Status) {
+			return Run{}, false, ErrActorClass
+		}
+		owner = u.For
+	} else if !MayInvestigate(u.Actor) && !MayFailRun(u.Actor, u.Status) {
 		return Run{}, false, ErrActorClass
 	}
 	var out Run
@@ -134,31 +146,40 @@ func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, er
 		pk, cur, err := scanRun(tx.QueryRow(ctx, runByIDSQL, inc.id, u.RunID))
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
-			if !MayInvestigate(u.Actor) {
+			if !MayInvestigate(owner) {
 				return ErrRunNotFound
 			}
 			if changed, err = CheckRunStatus("", u.Status); err != nil {
 				return err
 			}
-			if err := underCap(ctx, tx, countRunsSQL, inc.id, u.Actor, MaxRuns); err != nil {
+			if u.For != (auth.Actor{}) {
+				var blocked bool
+				if err := tx.QueryRow(ctx, autoBlockedSQL, inc.id, MaxAutoAttempts).Scan(&blocked); err != nil {
+					return err
+				}
+				if blocked {
+					return ErrRunExists
+				}
+			}
+			if err := underCap(ctx, tx, countRunsSQL, inc.id, owner, MaxRuns); err != nil {
 				return err
 			}
-			out = Run{RunID: u.RunID, Status: u.Status, Actor: u.Actor.Name, ActorClass: string(u.Actor.Class), Via: u.Actor.Via, Subject: u.Actor.Subject}
-			if err := tx.QueryRow(ctx, insertRunSQL, inc.id, u.RunID, u.Actor.Name, string(u.Actor.Class), nullString(u.Actor.Via),
-				nullString(u.Actor.Subject), u.Status, runErr).Scan(&out.CreatedAt, &out.UpdatedAt); err != nil {
+			out = Run{RunID: u.RunID, Status: u.Status, Actor: owner.Name, ActorClass: string(owner.Class), Via: owner.Via, Subject: owner.Subject}
+			if err := tx.QueryRow(ctx, insertRunSQL, inc.id, u.RunID, owner.Name, string(owner.Class), nullString(owner.Via),
+				nullString(owner.Subject), u.Status, runErr, u.For != (auth.Actor{})).Scan(&out.CreatedAt, &out.UpdatedAt); err != nil {
 				return err
 			}
 		case err != nil:
 			return err
 		default:
-			if !OwnsRun(cur, u.Actor) && !MayFailRun(u.Actor, u.Status) {
+			if !OwnsRun(cur, owner) && !MayFailRun(u.Actor, u.Status) {
 				return ErrRunOwner
 			}
 			out = cur
 			if changed, err = CheckRunStatus(cur.Status, u.Status); err != nil || !changed {
 				return err
 			}
-			if err := tx.QueryRow(ctx, updateRunSQL, pk, u.Status, runErr).Scan(&out.UpdatedAt); err != nil {
+			if err := tx.QueryRow(ctx, updateRunSQL, pk, u.Status, runErr, OwnsRun(cur, u.Actor)).Scan(&out.UpdatedAt); err != nil {
 				return err
 			}
 			out.Status = u.Status
@@ -168,7 +189,11 @@ func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, er
 			out.Error = u.Error
 		}
 		out.CreatedAt, out.UpdatedAt = out.CreatedAt.UTC(), out.UpdatedAt.UTC()
-		return note(ctx, tx, inc, u.Actor, EventRun, fmt.Sprintf("run %s %s", u.RunID, u.Status))
+		reason := fmt.Sprintf("run %s %s", u.RunID, u.Status)
+		if owner != u.Actor {
+			reason += " for " + owner.Name
+		}
+		return note(ctx, tx, inc, u.Actor, EventRun, reason)
 	})
 	if err != nil {
 		return Run{}, false, err

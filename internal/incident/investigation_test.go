@@ -58,16 +58,18 @@ func TestOwnsRunAndMayInvestigate(t *testing.T) {
 
 // invDB answers the investigation writes for incident 7 (testRef) in state investigating.
 type invDB struct {
-	run      []any
-	count    int
-	counted  int
-	same     []any
-	sameArgs []any
-	conflict bool
-	targets  map[string]int64
-	notes    [][]any
-	inserted map[string][]any
-	updated  []any
+	run         []any
+	hasRun      bool
+	blockedArgs []any
+	count       int
+	counted     int
+	same        []any
+	sameArgs    []any
+	conflict    bool
+	targets     map[string]int64
+	notes       [][]any
+	inserted    map[string][]any
+	updated     []any
 }
 
 func (d *invDB) handler(sql string, a []any) ([][]any, error) {
@@ -82,6 +84,9 @@ func (d *invDB) handler(sql string, a []any) ([][]any, error) {
 			return nil, nil
 		}
 		return [][]any{d.run}, nil
+	case autoBlockedSQL:
+		d.blockedArgs = a
+		return [][]any{{d.hasRun}}, nil
 	case countRunsSQL, countFindingsSQL:
 		d.counted++
 		return [][]any{{d.count}}, nil
@@ -141,7 +146,7 @@ func TestRecordRunStartsAndMoves(t *testing.T) {
 	if err != nil || !changed || r.Status != RunQueued || r.Error != "" || r.Actor != "investigator" {
 		t.Fatalf("start: %+v %v %v", r, changed, err)
 	}
-	if got := d.inserted[insertRunSQL]; got[6] != RunQueued || got[7] != nil {
+	if got := d.inserted[insertRunSQL]; got[6] != RunQueued || got[7] != nil || got[8] != false {
 		t.Fatalf("insert args = %v", got)
 	}
 	if want := []any{int64(7), TriageInvestigating, "investigator", "llm", "run inv-1 queued", nil, nil, EventRun}; !reflect.DeepEqual(d.notes[0], want) {
@@ -150,7 +155,7 @@ func TestRecordRunStartsAndMoves(t *testing.T) {
 
 	s, d = newInvDB(&invDB{run: runRow(RunRunning, investigator)})
 	r, changed, err = s.RecordRun(context.Background(), RunUpdate{Ref: testRef, RunID: "inv-1", Status: RunFailed, Error: "budget", Actor: investigator})
-	if err != nil || !changed || r.Status != RunFailed || r.Error != "budget" || !reflect.DeepEqual(d.updated, []any{int64(3), RunFailed, "budget"}) {
+	if err != nil || !changed || r.Status != RunFailed || r.Error != "budget" || !reflect.DeepEqual(d.updated, []any{int64(3), RunFailed, "budget", true}) {
 		t.Fatalf("fail: %+v %v %v %v", r, changed, err, d.updated)
 	}
 
@@ -205,7 +210,7 @@ func TestAbandonedRunFailedByOthers(t *testing.T) {
 		if err != nil || !changed || r.Status != RunFailed || r.Error != "owner gone" || r.Actor != "investigator" {
 			t.Fatalf("%s fails: %+v %v %v", name, r, changed, err)
 		}
-		if !reflect.DeepEqual(d.updated, []any{int64(3), RunFailed, "owner gone"}) || d.notes[0][2] != a.Name || d.notes[0][3] != string(a.Class) {
+		if !reflect.DeepEqual(d.updated, []any{int64(3), RunFailed, "owner gone", false}) || d.notes[0][2] != a.Name || d.notes[0][3] != string(a.Class) {
 			t.Fatalf("%s: update %v note %v", name, d.updated, d.notes)
 		}
 	}

@@ -20,6 +20,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/IUCLabs/autosre/internal/agentjob"
 	"github.com/IUCLabs/autosre/internal/auth"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/issue/provider/github"
@@ -113,6 +114,31 @@ type Config struct {
 	LeaderElectionNamespace string `yaml:"leader_election_namespace"`
 	// PodName is the Lease holder identity, from the downward API; env only, empty uses the hostname.
 	PodName string `yaml:"-"`
+
+	// AgentImage enables the leader's agent job controller, which runs one investigation Job per new incident.
+	AgentImage          string        `yaml:"agent_image"`
+	AgentInterval       time.Duration `yaml:"agent_interval"`
+	AgentMaxConcurrent  int           `yaml:"agent_max_concurrent"`
+	AgentTimeout        time.Duration `yaml:"agent_timeout"`
+	AgentMaxIncidentAge time.Duration `yaml:"agent_max_incident_age"`
+	// AgentActor is the llm API actor whose token the agent holds; its runs belong to the controller.
+	AgentActor          string `yaml:"agent_actor"`
+	AgentServiceAccount string `yaml:"agent_service_account"`
+	AgentAPIURL         string `yaml:"agent_api_url"`
+	// AgentTokenSecret is the Secret whose token key holds AgentActor's API token.
+	AgentTokenSecret   string `yaml:"agent_token_secret"`
+	AgentCPURequest    string `yaml:"agent_cpu_request"`
+	AgentMemoryRequest string `yaml:"agent_memory_request"`
+	AgentCPULimit      string `yaml:"agent_cpu_limit"`
+	AgentMemoryLimit   string `yaml:"agent_memory_limit"`
+	// CCProxy* configure the agent pod's ccproxy: the init container's image and what `ccproxy key exec` logs in with.
+	CCProxyImage         string `yaml:"ccproxy_image"`
+	CCProxyURL           string `yaml:"ccproxy_url"`
+	CCProxyRole          string `yaml:"ccproxy_role"`
+	CCProxyOIDCRole      string `yaml:"ccproxy_oidc_role"`
+	CCProxyVaultAddr     string `yaml:"ccproxy_vault_addr"`
+	CCProxyVaultK8sMount string `yaml:"ccproxy_vault_k8s_mount"`
+	CCProxyVaultK8sRole  string `yaml:"ccproxy_vault_k8s_role"`
 }
 
 // APIActor is one API caller.
@@ -200,6 +226,20 @@ func Default() Config {
 		LLMMaxBudgetUSD:     1,
 		LeaderElection:      leader.ModeAuto,
 		LeaderElectionLease: "autosre",
+
+		AgentInterval:        30 * time.Second,
+		AgentMaxConcurrent:   3,
+		AgentTimeout:         15 * time.Minute,
+		AgentMaxIncidentAge:  24 * time.Hour,
+		AgentActor:           "autosre-agent",
+		AgentServiceAccount:  "autosre-agent",
+		AgentCPURequest:      "250m",
+		AgentMemoryRequest:   "512Mi",
+		AgentCPULimit:        "1",
+		AgentMemoryLimit:     "1Gi",
+		CCProxyOIDCRole:      "ccproxy",
+		CCProxyVaultK8sMount: "kubernetes",
+		CCProxyVaultK8sRole:  "autosre-agent",
 	}
 }
 
@@ -289,6 +329,9 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	if err := applyLLMEnv(cfg, lookup); err != nil {
 		return err
 	}
+	if err := applyAgentEnv(cfg, lookup); err != nil {
+		return err
+	}
 	for name, dst := range map[string]*int{
 		"STORM_RULE_LIMIT":       &cfg.StormRuleLimit,
 		"STORM_GLOBAL_LIMIT":     &cfg.StormGlobalLimit,
@@ -357,6 +400,44 @@ func applyLLMEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		return err
 	}
 	return envDuration(lookup, "LLM_TIMEOUT", &cfg.LLMTimeout)
+}
+
+func applyAgentEnv(cfg *Config, lookup func(string) (string, bool)) error {
+	for name, dst := range map[string]*string{
+		"AGENT_IMAGE":             &cfg.AgentImage,
+		"AGENT_ACTOR":             &cfg.AgentActor,
+		"AGENT_SERVICE_ACCOUNT":   &cfg.AgentServiceAccount,
+		"AGENT_API_URL":           &cfg.AgentAPIURL,
+		"AGENT_TOKEN_SECRET":      &cfg.AgentTokenSecret,
+		"AGENT_CPU_REQUEST":       &cfg.AgentCPURequest,
+		"AGENT_MEMORY_REQUEST":    &cfg.AgentMemoryRequest,
+		"AGENT_CPU_LIMIT":         &cfg.AgentCPULimit,
+		"AGENT_MEMORY_LIMIT":      &cfg.AgentMemoryLimit,
+		"CCPROXY_IMAGE":           &cfg.CCProxyImage,
+		"CCPROXY_URL":             &cfg.CCProxyURL,
+		"CCPROXY_ROLE":            &cfg.CCProxyRole,
+		"CCPROXY_OIDC_ROLE":       &cfg.CCProxyOIDCRole,
+		"CCPROXY_VAULT_ADDR":      &cfg.CCProxyVaultAddr,
+		"CCPROXY_VAULT_K8S_MOUNT": &cfg.CCProxyVaultK8sMount,
+		"CCPROXY_VAULT_K8S_ROLE":  &cfg.CCProxyVaultK8sRole,
+	} {
+		if v, ok := lookup(EnvPrefix + name); ok && strings.TrimSpace(v) != "" {
+			*dst = strings.TrimSpace(v)
+		}
+	}
+	if err := envInt(lookup, "AGENT_MAX_CONCURRENT", &cfg.AgentMaxConcurrent); err != nil {
+		return err
+	}
+	for name, dst := range map[string]*time.Duration{
+		"AGENT_INTERVAL":         &cfg.AgentInterval,
+		"AGENT_TIMEOUT":          &cfg.AgentTimeout,
+		"AGENT_MAX_INCIDENT_AGE": &cfg.AgentMaxIncidentAge,
+	} {
+		if err := envDuration(lookup, name, dst); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func applyIssueEnv(cfg *Config, lookup func(string) (string, bool)) error {
@@ -541,6 +622,9 @@ func (c Config) Validate() error {
 	if err := c.validateLLM(); err != nil {
 		return err
 	}
+	if err := c.validateAgent(); err != nil {
+		return err
+	}
 	return c.validateOIDC()
 }
 
@@ -578,6 +662,133 @@ func (c Config) validateLLM() error {
 		return fmt.Errorf("llm_max_budget_usd must be above 0 and at most %d, got %v", maxLLMBudgetUSD, c.LLMMaxBudgetUSD)
 	}
 	return nil
+}
+
+const (
+	maxAgentConcurrent = 50
+	minAgentTimeout    = time.Minute
+	maxAgentTimeout    = 6 * time.Hour
+	minAgentAge        = time.Minute
+)
+
+var (
+	imageRE     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,511}$`)
+	vaultPathRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
+)
+
+// AgentEnabled reports whether the leader runs investigation Jobs.
+func (c Config) AgentEnabled() bool { return c.AgentImage != "" }
+
+// agentActorIsLLM reports whether agent_actor is an llm API actor, so the controller can queue runs it may move.
+func (c Config) agentActorIsLLM() bool {
+	if c.AgentActor == LegacyAPIActor {
+		return true
+	}
+	for _, a := range c.APIActors {
+		if a.Name == c.AgentActor {
+			return a.Class == string(auth.ClassLLM)
+		}
+	}
+	return false
+}
+
+func httpBase(raw string, httpsOnly bool) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return false
+	}
+	return u.Scheme == "https" || (u.Scheme == "http" && !httpsOnly)
+}
+
+func (c Config) validateAgent() error {
+	if c.AgentInterval < minDuration {
+		return fmt.Errorf("agent_interval must be at least %s, got %s", minDuration, c.AgentInterval)
+	}
+	if c.AgentMaxConcurrent < 1 || c.AgentMaxConcurrent > maxAgentConcurrent {
+		return fmt.Errorf("agent_max_concurrent must be 1 to %d, got %d", maxAgentConcurrent, c.AgentMaxConcurrent)
+	}
+	if c.AgentTimeout < minAgentTimeout || c.AgentTimeout > maxAgentTimeout {
+		return fmt.Errorf("agent_timeout must be between %s and %s, got %s", minAgentTimeout, maxAgentTimeout, c.AgentTimeout)
+	}
+	if c.AgentMaxIncidentAge < minAgentAge {
+		return fmt.Errorf("agent_max_incident_age must be at least %s, got %s", minAgentAge, c.AgentMaxIncidentAge)
+	}
+	if !auth.NameRE.MatchString(c.AgentActor) || c.AgentActor == auth.System.Name {
+		return fmt.Errorf("agent_actor must be an api actor name, got %q", c.AgentActor)
+	}
+	for key, v := range map[string]string{"ccproxy_oidc_role": c.CCProxyOIDCRole, "ccproxy_vault_k8s_mount": c.CCProxyVaultK8sMount, "ccproxy_vault_k8s_role": c.CCProxyVaultK8sRole} {
+		if !vaultPathRE.MatchString(v) {
+			return fmt.Errorf("%s must be a Vault name, got %q", key, v)
+		}
+	}
+	if _, err := agentjob.Resources(c.AgentCPURequest, c.AgentMemoryRequest, c.AgentCPULimit, c.AgentMemoryLimit); err != nil {
+		return err
+	}
+	if !c.AgentEnabled() {
+		return nil
+	}
+	if !imageRE.MatchString(c.AgentImage) {
+		return fmt.Errorf("agent_image must be an image reference, got %q", c.AgentImage)
+	}
+	if !imageRE.MatchString(c.CCProxyImage) {
+		return fmt.Errorf("ccproxy_image must be an image reference when agent_image is set, got %q", c.CCProxyImage)
+	}
+	if !c.agentActorIsLLM() {
+		return fmt.Errorf("agent_actor %s must be an llm api actor when agent_image is set", c.AgentActor)
+	}
+	if c.AgentActor == LegacyAPIActor && c.APIToken == "" {
+		return fmt.Errorf("agent_actor %s needs %sAPI_TOKEN when agent_image is set", LegacyAPIActor, EnvPrefix)
+	}
+	if !dnsSubdomainRE.MatchString(c.AgentServiceAccount) {
+		return fmt.Errorf("agent_service_account must be a DNS subdomain name, got %q", c.AgentServiceAccount)
+	}
+	if !dnsSubdomainRE.MatchString(c.AgentTokenSecret) {
+		return fmt.Errorf("agent_token_secret must name a Secret when agent_image is set, got %q", c.AgentTokenSecret)
+	}
+	if !httpBase(c.AgentAPIURL, false) {
+		return errors.New("agent_api_url must be an http(s) base URL without query, fragment or credentials when agent_image is set")
+	}
+	if !httpBase(c.CCProxyURL, false) {
+		return errors.New("ccproxy_url must be an http(s) base URL without query, fragment or credentials when agent_image is set")
+	}
+	if !httpBase(c.CCProxyVaultAddr, true) {
+		return errors.New("ccproxy_vault_addr must be an https URL without query, fragment or credentials when agent_image is set")
+	}
+	if strings.TrimSpace(c.CCProxyRole) == "" || strings.ContainsAny(c.CCProxyRole, " \t\r\n") {
+		return errors.New("ccproxy_role must be set when agent_image is set")
+	}
+	if c.LLMTimeout >= c.AgentTimeout {
+		return fmt.Errorf("llm_timeout %s must be shorter than agent_timeout %s", c.LLMTimeout, c.AgentTimeout)
+	}
+	return nil
+}
+
+// AgentSpec is the investigation Job template for namespace.
+func (c Config) AgentSpec(namespace string) (agentjob.Spec, error) {
+	res, err := agentjob.Resources(c.AgentCPURequest, c.AgentMemoryRequest, c.AgentCPULimit, c.AgentMemoryLimit)
+	if err != nil {
+		return agentjob.Spec{}, err
+	}
+	return agentjob.Spec{
+		Namespace:       namespace,
+		Image:           c.AgentImage,
+		ServiceAccount:  c.AgentServiceAccount,
+		Timeout:         c.AgentTimeout,
+		APIURL:          c.AgentAPIURL,
+		TokenSecret:     c.AgentTokenSecret,
+		Resources:       res,
+		CCProxyImage:    c.CCProxyImage,
+		CCProxyURL:      c.CCProxyURL,
+		CCProxyRole:     c.CCProxyRole,
+		VaultAddr:       c.CCProxyVaultAddr,
+		VaultK8sMount:   c.CCProxyVaultK8sMount,
+		VaultK8sRole:    c.CCProxyVaultK8sRole,
+		CCProxyOIDCRole: c.CCProxyOIDCRole,
+		LLMModel:        c.LLMModel,
+		LLMTimeout:      c.LLMTimeout,
+		LLMMaxTurns:     c.LLMMaxTurns,
+		LLMMaxBudgetUSD: c.LLMMaxBudgetUSD,
+	}, nil
 }
 
 // maxWikiAPITimeout keeps a wiki page from hanging on autosre well past the API's own 5s read deadline.

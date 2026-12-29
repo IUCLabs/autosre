@@ -58,14 +58,18 @@ BOOTSTRAP_URL     ?= $(NPM_REGISTRY_URL)/bootstrap/-/bootstrap-$(BOOTSTRAP_VERSI
 BOOTSTRAP_TGZ     := bin/bootstrap-$(BOOTSTRAP_VERSION).tgz
 WIKI_VENDOR       := internal/wiki/static/vendor
 
-# Refreshes the wiki's vendored Bootstrap CSS from the pinned npm tarball.
+# Refreshes the wiki's vendored Bootstrap CSS and JS bundle from the pinned npm tarball.
+# The bundle embeds Popper, whose licence is not in Bootstrap's tarball: $(WIKI_VENDOR)/popper-LICENSE is
+# committed as package/LICENSE.md of @popperjs/core 2.11.8 (Bootstrap 5.3.9's ^2.11.8 dependency), from
+# https://registry.npmjs.org/@popperjs/core/-/core-2.11.8.tgz (sha256 8e09bdfa912035668e62cea61321bce27cbd011b85672055db25d271bd63af49).
 vendor-bootstrap:
 	@mkdir -p bin/bootstrap $(WIKI_VENDOR)
 	curl -fsSL -o $(BOOTSTRAP_TGZ) $(BOOTSTRAP_URL)
 	echo "$(BOOTSTRAP_SHA256)  $(BOOTSTRAP_TGZ)" | sha256sum -c -
-	tar -xzf $(BOOTSTRAP_TGZ) -C bin/bootstrap package/dist/css/bootstrap.min.css package/LICENSE
-	rm -f $(WIKI_VENDOR)/bootstrap-*.min.css
+	tar -xzf $(BOOTSTRAP_TGZ) -C bin/bootstrap package/dist/css/bootstrap.min.css package/dist/js/bootstrap.bundle.min.js package/LICENSE
+	rm -f $(WIKI_VENDOR)/bootstrap-*.min.css $(WIKI_VENDOR)/bootstrap-*.bundle.min.js
 	install -m 0644 bin/bootstrap/package/dist/css/bootstrap.min.css $(WIKI_VENDOR)/bootstrap-$(BOOTSTRAP_VERSION).min.css
+	install -m 0644 bin/bootstrap/package/dist/js/bootstrap.bundle.min.js $(WIKI_VENDOR)/bootstrap-$(BOOTSTRAP_VERSION).bundle.min.js
 	install -m 0644 bin/bootstrap/package/LICENSE $(WIKI_VENDOR)/bootstrap-LICENSE
 
 tidy:

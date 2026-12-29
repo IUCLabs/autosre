@@ -441,3 +441,27 @@ func TestAgentInvestigateStartsWithContractEnvOnly(t *testing.T) {
 		t.Fatalf("serve config: code=%d stderr=%q", code, stderr)
 	}
 }
+
+func TestNewAgentJobs(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	outside := func() (*rest.Config, error) { return nil, rest.ErrNotInCluster }
+	inCluster := func() (*rest.Config, error) { return &rest.Config{Host: "https://10.0.0.1:443"}, nil }
+	nsFile := func(string) ([]byte, error) { return []byte("autosre\n"), nil }
+	noNS := func(string) ([]byte, error) { return nil, fs.ErrNotExist }
+	db := &pgfake.DB{}
+
+	cfg := config.Default()
+	if c, err := newAgentJobs(cfg, db, prometheus.NewRegistry(), log, outside, noNS); c != nil || err != nil {
+		t.Fatalf("disabled: %v %v", c, err)
+	}
+	cfg.AgentImage, cfg.CCProxyImage = "example.org/autosre:v1", "ghcr.io/iuclabs/ccproxy:v0.1.0"
+	if _, err := newAgentJobs(cfg, db, prometheus.NewRegistry(), log, outside, nsFile); err == nil {
+		t.Fatal("enabled outside a cluster: want error")
+	}
+	if _, err := newAgentJobs(cfg, db, prometheus.NewRegistry(), log, inCluster, noNS); err == nil {
+		t.Fatal("enabled without a namespace: want error")
+	}
+	if c, err := newAgentJobs(cfg, db, prometheus.NewRegistry(), log, inCluster, nsFile); c == nil || err != nil {
+		t.Fatalf("enabled in cluster: %v", err)
+	}
+}

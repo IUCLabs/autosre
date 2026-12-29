@@ -188,8 +188,8 @@ func TestIncidentPageOffersPersonMoves(t *testing.T) {
 		`name="csrf" value="` + f.csrf.Token("alice") + `"`,
 		`name="expected_state" value="investigating"`,
 		`value="needs_info"`, `value="duplicate"`, `name="duplicate_of"`,
-		`value="will_fix" class="triage-will_fix">will_fix <span class="note">approvers</span>`,
-		`value="wont_fix" class="triage-wont_fix">wont_fix <span class="note">approvers</span>`,
+		`value="will_fix" class="btn triage-will_fix">will_fix <span class="note">approvers</span>`,
+		`value="wont_fix" class="btn triage-wont_fix">wont_fix <span class="note">approvers</span>`,
 		"iss-00000000000000a2 · github:IUCLabs/vmalerts",
 		`name="target" value="github:IUCLabs/argocd-apps"`,
 		`name="title" value="Pods restart in a loop"`,
@@ -199,11 +199,12 @@ func TestIncidentPageOffersPersonMoves(t *testing.T) {
 			t.Errorf("page lacks %q", s)
 		}
 	}
-	for _, s := range []string{`value="fixed"`, `value="closed"`, `name="state" value="new"`, `name="state" value="investigating"`, "<script"} {
+	for _, s := range []string{`value="fixed"`, `value="closed"`, `name="state" value="new"`, `name="state" value="investigating"`} {
 		if strings.Contains(body, s) {
 			t.Errorf("page offers %q", s)
 		}
 	}
+	checkOnlyOwnScripts(t, body)
 	if !regexp.MustCompile(`name="key" value="wiki-[0-9a-f]{32}"`).MatchString(body) {
 		t.Error("draft has no idempotency key")
 	}
