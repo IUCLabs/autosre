@@ -121,7 +121,7 @@ func note(ctx context.Context, tx pgx.Tx, inc lockedIncident, a auth.Actor, kind
 // RecordRun starts a run or moves its status on, recording an event for each change; a repeated status changes nothing.
 // Only the owner moves a run, except that autosre or any person may fail an open one.
 // With For set, autosre queues a new automatic run owned by that llm actor, only on an incident whose only runs are fewer
-// than MaxAutoAttempts automatic ones that never got a Job; nothing else may name For.
+// than MaxAutoAttempts automatic ones that never got a Job, and drops the incident's agent queue pin; nothing else may name For.
 func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, error) {
 	owner := u.Actor
 	if u.For != (auth.Actor{}) {
@@ -135,6 +135,11 @@ func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, er
 	var out Run
 	changed := false
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if u.For != (auth.Actor{}) {
+			if _, err := tx.Exec(ctx, shareQueueSQL); err != nil {
+				return err
+			}
+		}
 		inc, err := lockIncident(ctx, tx, u.Ref)
 		if err != nil {
 			return err
@@ -168,6 +173,11 @@ func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, er
 			if err := tx.QueryRow(ctx, insertRunSQL, inc.id, u.RunID, owner.Name, string(owner.Class), nullString(owner.Via),
 				nullString(owner.Subject), u.Status, runErr, u.For != (auth.Actor{})).Scan(&out.CreatedAt, &out.UpdatedAt); err != nil {
 				return err
+			}
+			if u.For != (auth.Actor{}) {
+				if _, err := tx.Exec(ctx, deletePinSQL, inc.id); err != nil {
+					return err
+				}
 			}
 		case err != nil:
 			return err
