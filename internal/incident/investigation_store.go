@@ -109,8 +109,15 @@ func note(ctx context.Context, tx pgx.Tx, inc lockedIncident, a auth.Actor, kind
 
 // RecordRun starts a run or moves its status on, recording an event for each change; a repeated status changes nothing.
 // Only the owner moves a run, except that autosre or any person may fail an open one.
+// With For set, autosre queues a new run owned by that llm actor; nothing else may name For.
 func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, error) {
-	if !MayInvestigate(u.Actor) && !MayFailRun(u.Actor, u.Status) {
+	owner := u.Actor
+	if u.For != (auth.Actor{}) {
+		if !MayQueueFor(u.Actor, u.For, u.Status) {
+			return Run{}, false, ErrActorClass
+		}
+		owner = u.For
+	} else if !MayInvestigate(u.Actor) && !MayFailRun(u.Actor, u.Status) {
 		return Run{}, false, ErrActorClass
 	}
 	var out Run
@@ -127,24 +134,24 @@ func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, er
 		pk, cur, err := scanRun(tx.QueryRow(ctx, runByIDSQL, inc.id, u.RunID))
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
-			if !MayInvestigate(u.Actor) {
+			if !MayInvestigate(owner) {
 				return ErrRunNotFound
 			}
 			if changed, err = CheckRunStatus("", u.Status); err != nil {
 				return err
 			}
-			if err := underCap(ctx, tx, countRunsSQL, inc.id, u.Actor, MaxRuns); err != nil {
+			if err := underCap(ctx, tx, countRunsSQL, inc.id, owner, MaxRuns); err != nil {
 				return err
 			}
-			out = Run{RunID: u.RunID, Status: u.Status, Actor: u.Actor.Name, ActorClass: string(u.Actor.Class), Via: u.Actor.Via, Subject: u.Actor.Subject}
-			if err := tx.QueryRow(ctx, insertRunSQL, inc.id, u.RunID, u.Actor.Name, string(u.Actor.Class), nullString(u.Actor.Via),
-				nullString(u.Actor.Subject), u.Status, runErr).Scan(&out.CreatedAt, &out.UpdatedAt); err != nil {
+			out = Run{RunID: u.RunID, Status: u.Status, Actor: owner.Name, ActorClass: string(owner.Class), Via: owner.Via, Subject: owner.Subject}
+			if err := tx.QueryRow(ctx, insertRunSQL, inc.id, u.RunID, owner.Name, string(owner.Class), nullString(owner.Via),
+				nullString(owner.Subject), u.Status, runErr).Scan(&out.CreatedAt, &out.UpdatedAt); err != nil {
 				return err
 			}
 		case err != nil:
 			return err
 		default:
-			if !OwnsRun(cur, u.Actor) && !MayFailRun(u.Actor, u.Status) {
+			if !OwnsRun(cur, owner) && !MayFailRun(u.Actor, u.Status) {
 				return ErrRunOwner
 			}
 			out = cur
@@ -161,7 +168,11 @@ func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, er
 			out.Error = u.Error
 		}
 		out.CreatedAt, out.UpdatedAt = out.CreatedAt.UTC(), out.UpdatedAt.UTC()
-		return note(ctx, tx, inc, u.Actor, EventRun, fmt.Sprintf("run %s %s", u.RunID, u.Status))
+		reason := fmt.Sprintf("run %s %s", u.RunID, u.Status)
+		if owner != u.Actor {
+			reason += " for " + owner.Name
+		}
+		return note(ctx, tx, inc, u.Actor, EventRun, reason)
 	})
 	if err != nil {
 		return Run{}, false, err

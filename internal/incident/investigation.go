@@ -120,6 +120,8 @@ type RunUpdate struct {
 	Status string
 	Error  string
 	Actor  auth.Actor
+	// For is the llm actor autosre queues a new run for: the run is For's to move, the event is Actor's.
+	For auth.Actor
 }
 
 // NewFinding adds a finding to an incident, under a run when RunID is set.
@@ -149,6 +151,11 @@ func MayInvestigate(a auth.Actor) bool { return a.Class == auth.ClassLLM || a.Cl
 // MayFailRun reports whether a may move another actor's open run to status: autosre or any person may fail a run whose owner died.
 func MayFailRun(a auth.Actor, status string) bool {
 	return (a.Class == auth.ClassSystem || a.Class == auth.ClassHuman) && status == RunFailed
+}
+
+// MayQueueFor reports whether a may start a queued run owned by owner: autosre queues runs for an llm, which then moves them.
+func MayQueueFor(a, owner auth.Actor, status string) bool {
+	return a.Class == auth.ClassSystem && owner.Class == auth.ClassLLM && owner.Via == "" && owner.Subject == "" && status == RunQueued
 }
 
 // RunFinished reports whether status is final.
