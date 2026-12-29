@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -31,7 +31,7 @@ func TestIntegrationAgentRuns(t *testing.T) {
 		t.Fatalf("the agent posts its own run: %v", err)
 	}
 	refs, err := s.Uninvestigated(ctx, 24*time.Hour, 10)
-	if err != nil || !reflect.DeepEqual(refs, []string{fresh, older}) {
+	if err != nil || !slices.Equal(refs, []string{fresh, older}) {
 		t.Fatalf("uninvestigated = %v %v", refs, err)
 	}
 	r, changed, err := s.RecordRun(ctx, RunUpdate{Ref: fresh, RunID: "run-a", Status: RunQueued, Actor: auth.System, For: agent})
@@ -41,7 +41,7 @@ func TestIntegrationAgentRuns(t *testing.T) {
 	if _, _, err := s.RecordRun(ctx, RunUpdate{Ref: fresh, RunID: "run-b", Status: RunQueued, Actor: auth.System, For: agent}); !errors.Is(err, ErrRunExists) {
 		t.Fatalf("second automatic run: %v", err)
 	}
-	if refs, _ := s.Uninvestigated(ctx, 24*time.Hour, 10); !reflect.DeepEqual(refs, []string{older}) {
+	if refs, _ := s.Uninvestigated(ctx, 24*time.Hour, 10); !slices.Equal(refs, []string{older}) {
 		t.Fatalf("an incident with a run is picked again: %v", refs)
 	}
 	runs, err := s.OpenRunsOf(ctx, agent)
@@ -70,7 +70,7 @@ func TestIntegrationAgentRuns(t *testing.T) {
 	if runs, _ := s.OpenRunsOf(ctx, agent); len(runs) != 0 {
 		t.Fatalf("failed run still open: %+v", runs)
 	}
-	if refs, _ := s.Uninvestigated(ctx, 24*time.Hour, 10); !reflect.DeepEqual(refs, []string{older}) {
+	if refs, _ := s.Uninvestigated(ctx, 24*time.Hour, 10); !slices.Equal(refs, []string{older}) {
 		t.Fatalf("a run that started and failed is retried: %v", refs)
 	}
 
@@ -86,14 +86,14 @@ func TestIntegrationAgentRuns(t *testing.T) {
 		if i == MaxAutoAttempts-1 {
 			want = nil
 		}
-		if refs, _ := s.Uninvestigated(ctx, 24*time.Hour, 10); !reflect.DeepEqual(refs, want) {
+		if refs, _ := s.Uninvestigated(ctx, 24*time.Hour, 10); !slices.Equal(refs, want) {
 			t.Fatalf("after %d never-started runs uninvestigated = %v, want %v", i+1, refs, want)
 		}
 	}
 	if _, _, err := s.RecordRun(ctx, RunUpdate{Ref: older, RunID: "run-o9", Status: RunQueued, Actor: auth.System, For: agent}); !errors.Is(err, ErrRunExists) {
 		t.Fatalf("queued past the attempt bound: %v", err)
 	}
-	if got := scalar[string](t, db, `SELECT actor || ':' || reason FROM incident_events WHERE kind = 'run' ORDER BY id LIMIT 1`); got != "autosre:run run-a queued for autosre-agent" {
+	if got := scalar[string](t, db, `SELECT actor || ':' || reason FROM incident_events WHERE kind = 'run' AND reason LIKE 'run run-a %' ORDER BY id LIMIT 1`); got != "autosre:run run-a queued for autosre-agent" {
 		t.Fatalf("queue event = %q", got)
 	}
 }

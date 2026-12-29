@@ -186,14 +186,15 @@ func (c *Controller) Tick(ctx context.Context) Stats {
 		k := runKey{r.Ref, r.RunID}
 		open[k] = true
 		job := byRun[k]
-		if job != nil && !r.JobStarted {
-			c.markStarted(ctx, &st, r.Ref, r.RunID)
+		if job != nil && !r.JobStarted && !c.markStarted(ctx, &st, r.Ref, r.RunID) {
+			st.Open++
+			continue
 		}
 		if job == nil && r.Status == incident.RunQueued && len(JobName(r.RunID)) > maxJobName {
 			c.fail(ctx, &st, r, ReasonCreate, "run id is too long for a job name")
 			continue
 		}
-		if job == nil && r.Status == incident.RunQueued && c.o.Now().Before(r.CreatedAt.Add(c.o.CreateWindow)) {
+		if job == nil && r.Status == incident.RunQueued && !r.JobStarted && c.o.Now().Before(r.CreatedAt.Add(c.o.CreateWindow)) {
 			st.Open++
 			if !blocked && !c.create(ctx, &st, r.RunID, r.Ref) {
 				blocked = true
@@ -437,13 +438,15 @@ func (c *Controller) probe(ctx context.Context, st *Stats) bool {
 }
 
 // markStarted records that the run's Job exists, so a run that fails from here on is not retried; a failed write is
-// repeated next tick while the Job is listed.
-func (c *Controller) markStarted(ctx context.Context, st *Stats, ref, runID string) {
+// repeated next tick while the Job is listed, and the run is not judged until it succeeds. It reports whether it did.
+func (c *Controller) markStarted(ctx context.Context, st *Stats, ref, runID string) bool {
 	cctx, cancel := detached(ctx)
 	defer cancel()
 	if err := c.o.Store.MarkJobStarted(cctx, ref, runID); err != nil {
 		c.error(ctx, st, StageMark, "mark job started failed", err, "run_id", runID)
+		return false
 	}
+	return true
 }
 
 func (c *Controller) error(ctx context.Context, st *Stats, stage, msg string, err error, kv ...any) {

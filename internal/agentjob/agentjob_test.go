@@ -314,6 +314,46 @@ func TestTickMarksAStartedRunOnlyOnce(t *testing.T) {
 	}
 }
 
+func TestTickDoesNotJudgeARunItCouldNotMarkStarted(t *testing.T) {
+	s := &fakeStore{
+		open:    []incident.OpenRun{{Ref: "inc-00000000000000aa", RunID: "run-a", Status: incident.RunRunning, CreatedAt: now}},
+		markErr: errors.New("db down"),
+	}
+	c, client, _ := newController(t, s, job("run-a", batchv1.JobFailed))
+	st := c.Tick(context.Background())
+	if st.Failed != 0 || st.Open != 1 || st.Errors != 1 || len(s.updates) != 0 || s.limit != 2 {
+		t.Fatalf("a run closed without its start recorded would be retried: %+v %+v limit %d", st, s.updates, s.limit)
+	}
+	if names := jobNames(t, client); !slices.Equal(names, []string{"autosre-run-a"}) {
+		t.Fatalf("jobs = %v", names)
+	}
+	s.markErr = nil
+	st = c.Tick(context.Background())
+	if st.Failed != 1 || len(s.updates) != 1 || s.updates[0].Error != "investigation job failed: DeadlineExceeded" {
+		t.Fatalf("once marked the run is judged: %+v %+v", st, s.updates)
+	}
+	if !slices.Equal(s.marked, slices.Repeat([]string{"inc-00000000000000aa/run-a"}, 2)) {
+		t.Fatalf("marked %v", s.marked)
+	}
+}
+
+func TestTickFailsStartedQueuedRunWhoseJobVanished(t *testing.T) {
+	s := &fakeStore{open: []incident.OpenRun{{Ref: "inc-00000000000000aa", RunID: "run-a", Status: incident.RunQueued, CreatedAt: now, JobStarted: true}}}
+	c, client, m := newController(t, s)
+	var creates int
+	client.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		creates++
+		return false, nil, nil
+	})
+	st := c.Tick(context.Background())
+	if st.Failed != 1 || len(s.updates) != 1 || s.updates[0].RunID != "run-a" || s.updates[0].Error != "investigation job is gone" {
+		t.Fatalf("a run whose job was created once must not get another: %+v %+v", st, s.updates)
+	}
+	if creates != 0 || len(jobNames(t, client)) != 0 || testutil.ToFloat64(m.failed.WithLabelValues(ReasonGone)) != 1 {
+		t.Fatalf("creates %d jobs %v", creates, jobNames(t, client))
+	}
+}
+
 func forbidCreates(client *fake.Clientset, creates *int) {
 	client.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
 		*creates++
