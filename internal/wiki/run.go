@@ -96,7 +96,7 @@ func transcriptFilename(ref, runID string) string {
 // runText lays a run's sessions out as plain text, with hidden characters escaped as on the page.
 func runText(p runPage) string {
 	var b strings.Builder
-	line := func(k, v string) { fmt.Fprintf(&b, "%-14s %s\n", k+":", redact.Escape(v)) }
+	line := func(k, v string) { fmt.Fprintf(&b, "%-14s %s\n", k+":", oneLine(v)) }
 	line("incident", p.Ref)
 	line("alert", p.Alert)
 	line("run", p.Run.RunID)
@@ -123,11 +123,19 @@ func runText(p runPage) string {
 			if s.text == "" {
 				continue
 			}
-			fmt.Fprintf(&b, "\n----- %s -----\n%s\n", s.name, strings.TrimRight(redact.Escape(s.text), "\n"))
+			fmt.Fprintf(&b, "\n----- %s -----\n%s\n", s.name, indent(strings.TrimRight(redact.Escape(s.text), "\n")))
 		}
 	}
 	return b.String()
 }
+
+var lineBreaks = strings.NewReplacer("\n", `\u{000A}`, "\t", `\u{0009}`)
+
+// oneLine escapes a header value, line breaks and tabs included, so it cannot start a line of its own.
+func oneLine(s string) string { return lineBreaks.Replace(redact.Escape(s)) }
+
+// indent puts every line of a section body two spaces in, so only the real headers start at column 0.
+func indent(s string) string { return "  " + strings.ReplaceAll(s, "\n", "\n  ") }
 
 // pretty indents structured output that is JSON and leaves anything else as it came.
 func pretty(s string) string {

@@ -23,7 +23,7 @@
 {{with .SessionID}}<dt>Session</dt><dd><code>{{shown .}}</code></dd>{{end}}
 <dt>Saved</dt><dd>{{ts .CreatedAt}}</dd>
 </dl>
-<details class="prompt"><summary>Prompt</summary><pre class="transcript">{{shown .Prompt}}</pre></details>
+{{with .Prompt}}<details class="prompt"><summary>Prompt</summary><pre class="transcript">{{shown .}}</pre></details>{{end}}
 <h3>Output</h3>
 {{with .Output}}<pre class="transcript">{{shown .}}</pre>{{else}}<p class="empty">No output.</p>{{end}}
 {{with .Structured}}<h3>Structured output</h3><pre class="transcript">{{shown (pretty .)}}</pre>{{end}}

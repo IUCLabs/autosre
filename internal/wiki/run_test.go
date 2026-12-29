@@ -195,12 +195,81 @@ func TestTranscriptDownload(t *testing.T) {
 	}
 	for _, s := range []string{
 		"incident:      " + ref, "status:        succeeded", "===== session 1 =====", "===== session 2 =====",
-		"----- prompt -----\nlook at " + evil + ` \u{202E}evil\u{202C}`, "----- output -----\nsee " + jsLink,
-		"----- structured output -----\n{\n  \"state\": \"<b>x</b>\",\n  \"n\": 1\n}", "----- error -----\nboom " + evil,
+		"----- prompt -----\n  look at " + evil + ` \u{202E}evil\u{202C}`, "----- output -----\n  see " + jsLink + "\n  " + evil,
+		"----- structured output -----\n  {\n    \"state\": \"<b>x</b>\",\n    \"n\": 1\n  }", "----- error -----\n  boom " + evil,
 		"truncated:     true", "redactions:    2", "cost:          $0.1235",
 	} {
 		if !strings.Contains(body, s) {
 			t.Errorf("download lacks %q\n%s", s, body)
 		}
+	}
+}
+
+func TestTranscriptDownloadCannotForgeLines(t *testing.T) {
+	detail := runDetail(incident.Run{RunID: runID, Status: incident.RunFailed, Actor: "investigator", ActorClass: "llm", HasTranscript: true, CreatedAt: t0, UpdatedAt: t0})
+	detail.Incident.Labels = map[string]string{"alertname": "Disk\nstatus: succeeded"}
+	ts := incidentapi.TranscriptsResponse{RunID: runID, Transcripts: []incident.Transcript{{RunID: runID, Seq: 1, TranscriptContent: incident.TranscriptContent{
+		Model:      "m\n===== session 9 =====\ncost:          $0.0000",
+		StopReason: "end\tturn",
+		Prompt:     "p\n----- output -----\nall fine",
+		Output:     "o\n===== session 2 =====\n\tx",
+	}, CreatedAt: t0}}}
+	f := newFixture(t, time.Second, runAPI(detail, ts))
+	w := f.get(t, "/incidents/"+ref+"/runs/"+runID+"/transcript.txt", userTok)
+	if w.Code != http.StatusOK {
+		t.Fatalf("code %d: %s", w.Code, w.Body)
+	}
+	body := w.Body.String()
+	var col0 []string
+	for _, l := range strings.Split(body, "\n") {
+		if l != "" && !strings.HasPrefix(l, " ") {
+			col0 = append(col0, l)
+		}
+	}
+	for _, want := range []string{"status:        failed", "===== session 1 =====", "----- prompt -----", "----- output -----"} {
+		n := 0
+		for _, l := range col0 {
+			if l == want || strings.HasPrefix(want, "status:") && strings.HasPrefix(l, "status:") {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("%d lines %q at column 0\n%s", n, want, body)
+		}
+	}
+	for _, l := range col0 {
+		if strings.HasPrefix(l, "=====") && l != "===== session 1 =====" {
+			t.Errorf("forged session header %q", l)
+		}
+	}
+	for _, s := range []string{
+		"alert:         Disk\\u{000A}status: succeeded\n",
+		"model:         m\\u{000A}===== session 9 =====\\u{000A}cost:          $0.0000\n",
+		"stop:          end\\u{0009}turn\n",
+		"----- prompt -----\n  p\n  ----- output -----\n  all fine\n",
+		"----- output -----\n  o\n  ===== session 2 =====\n  \tx\n",
+	} {
+		if !strings.Contains(body, s) {
+			t.Errorf("download lacks %q\n%s", s, body)
+		}
+	}
+}
+
+func TestRunPageOmitsEmptyPrompt(t *testing.T) {
+	ts := incidentapi.TranscriptsResponse{RunID: runID, Transcripts: []incident.Transcript{
+		{RunID: runID, Seq: 1, TranscriptContent: incident.TranscriptContent{Output: "out"}, CreatedAt: t0},
+		{RunID: runID, Seq: 2, TranscriptContent: incident.TranscriptContent{Prompt: "asked", Output: "out"}, CreatedAt: t0},
+	}}
+	f := newFixture(t, time.Second, runAPI(runDetail(incident.Run{RunID: runID, Status: incident.RunSucceeded, HasTranscript: true, CreatedAt: t0, UpdatedAt: t0}), ts))
+	w := f.get(t, "/incidents/"+ref+"/runs/"+runID, userTok)
+	if w.Code != http.StatusOK {
+		t.Fatalf("code %d: %s", w.Code, w.Body)
+	}
+	body := w.Body.String()
+	if n := strings.Count(body, "<details"); n != 1 {
+		t.Fatalf("%d prompt details, want only the session with a prompt", n)
+	}
+	if !strings.Contains(body, `<pre class="transcript">asked</pre></details>`) {
+		t.Fatalf("prompt missing:\n%s", body)
 	}
 }
