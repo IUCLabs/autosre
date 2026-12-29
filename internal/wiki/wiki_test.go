@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -159,18 +160,33 @@ func TestCSPAllowsOnlySelfScripts(t *testing.T) {
 	}
 }
 
-// bundleScript is the one script tag a page may carry: the vendored Bootstrap bundle at its current version.
-func bundleScript(t *testing.T) string {
+func assetScript(t *testing.T, name, attrs string) string {
 	t.Helper()
-	sum := sha256.Sum256(mustRead(t, "static/vendor/bootstrap-5.3.9.bundle.min.js"))
-	return `<script src="/static/vendor/bootstrap-5.3.9.bundle.min.js?v=` + hex.EncodeToString(sum[:6]) + `" defer></script>`
+	sum := sha256.Sum256(mustRead(t, "static/"+name))
+	return `<script src="/static/` + name + `?v=` + hex.EncodeToString(sum[:6]) + `"` + attrs + `></script>`
 }
 
-func checkOnlyBundleScript(t *testing.T, body string) {
+var inlineHandler = regexp.MustCompile(`(?i)\son[a-z]+="`)
+
+// checkOnlyOwnScripts asserts a page carries exactly two scripts, both the wiki's own files at their current
+// version: theme.js loaded synchronously in <head> before any stylesheet, so the colour mode is set before
+// the first paint, and the deferred Bootstrap bundle.
+func checkOnlyOwnScripts(t *testing.T, body string) {
 	t.Helper()
-	tag := bundleScript(t)
-	if strings.Count(body, tag) != 1 || strings.Contains(strings.Replace(body, tag, "", 1), "<script") {
-		t.Errorf("page carries a script other than %s", tag)
+	theme := assetScript(t, "theme.js", "")
+	bundle := assetScript(t, "vendor/bootstrap-5.3.9.bundle.min.js", " defer")
+	if strings.Count(body, theme) != 1 || strings.Count(body, bundle) != 1 {
+		t.Fatalf("page lacks %s or %s", theme, bundle)
+	}
+	if rest := strings.Replace(strings.Replace(body, theme, "", 1), bundle, "", 1); strings.Contains(rest, "<script") {
+		t.Errorf("page carries a script other than theme.js and the bundle")
+	}
+	head, _, _ := strings.Cut(body, "</head>")
+	if i := strings.Index(head, theme); i < 0 || i > strings.Index(head, "<link rel=\"stylesheet\"") {
+		t.Errorf("theme.js must load in <head> before the stylesheets")
+	}
+	if m := inlineHandler.FindString(body); m != "" {
+		t.Errorf("page carries inline handler %q", m)
 	}
 }
 
@@ -221,6 +237,7 @@ func TestStaticAssetsAreVersionedAndCached(t *testing.T) {
 	checkSecurityHeaders(t, page)
 	for name, ctype := range map[string]string{
 		"style.css":                            "text/css; charset=utf-8",
+		"theme.js":                             "text/javascript; charset=utf-8",
 		"vendor/bootstrap-5.3.9.min.css":       "text/css; charset=utf-8",
 		"vendor/bootstrap-5.3.9.bundle.min.js": "text/javascript; charset=utf-8",
 	} {
@@ -250,7 +267,7 @@ func TestStaticAssetsAreVersionedAndCached(t *testing.T) {
 	if strings.Index(body, "bootstrap-5.3.9.min.css") > strings.Index(body, "style.css") {
 		t.Fatal("style.css must load after bootstrap to override it")
 	}
-	checkOnlyBundleScript(t, body)
+	checkOnlyOwnScripts(t, body)
 }
 
 func TestAssetURLRefusesUnknownAssets(t *testing.T) {
@@ -262,7 +279,7 @@ func TestAssetURLRefusesUnknownAssets(t *testing.T) {
 	if _, err := h.assetURL("vendor/bootstrap-LICENSE"); err == nil {
 		t.Fatal("named an asset outside the allowlist")
 	}
-	for _, name := range []string{"style.css", "vendor/bootstrap-5.3.9.min.css", "vendor/bootstrap-5.3.9.bundle.min.js"} {
+	for _, name := range []string{"style.css", "theme.js", "vendor/bootstrap-5.3.9.min.css", "vendor/bootstrap-5.3.9.bundle.min.js"} {
 		sum := sha256.Sum256(mustRead(t, "static/"+name))
 		got, err := h.assetURL(name)
 		if want := "/static/" + name + "?v=" + hex.EncodeToString(sum[:6]); err != nil || got != want {
@@ -603,7 +620,7 @@ func TestStaticRootAndUnknownPaths(t *testing.T) {
 	if strings.Contains(w.Body.String(), "method=\"post\"") {
 		t.Fatal("page carries a mutating form")
 	}
-	checkOnlyBundleScript(t, w.Body.String())
+	checkOnlyOwnScripts(t, w.Body.String())
 }
 
 func TestNewClientRejectsBadSettings(t *testing.T) {
@@ -634,7 +651,8 @@ func TestErrorMessageShapes(t *testing.T) {
 }
 
 // Every page shares the sidebar layout: one main nav marking the current section, an offcanvas for narrow
-// screens whose toggler still works as a link without JavaScript, a skip link and responsive tables.
+// screens whose toggler still works as a link without JavaScript, a skip link, responsive tables and a
+// light/dark/auto theme toggle that stays hidden until theme.js can make it work.
 func TestLayoutSidebarAndMobileNav(t *testing.T) {
 	incidents := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.ListResponse{Incidents: []incident.View{view(ref)}}))
 	detail := newFixture(t, time.Second, jsonReply(http.StatusOK, incidentapi.DetailResponse{Incident: view(ref)}))
@@ -661,6 +679,11 @@ func TestLayoutSidebarAndMobileNav(t *testing.T) {
 				`<a class="btn-close" href="#" role="button" data-bs-dismiss="offcanvas" data-bs-target="#sidebar" aria-label="Close navigation"></a>`,
 				`<form class="sidebar-search" method="get" action="/incidents" role="search">`,
 				`href="/oauth2/sign_out?rd=/">Sign out</a>`,
+				`<div class="theme-toggle" hidden>`,
+				`<div class="btn-group btn-group-sm w-100" role="group" aria-labelledby="theme-label">`,
+				`<button class="btn btn-outline-secondary" type="button" data-theme-value="light" aria-pressed="false">Light</button>`,
+				`<button class="btn btn-outline-secondary" type="button" data-theme-value="dark" aria-pressed="false">Dark</button>`,
+				`<button class="btn btn-outline-secondary" type="button" data-theme-value="auto" aria-pressed="false">Auto</button>`,
 			} {
 				if n := strings.Count(body, s); n != 1 {
 					t.Errorf("page has %d of %q", n, s)
@@ -683,7 +706,29 @@ func TestLayoutSidebarAndMobileNav(t *testing.T) {
 			if tables := strings.Count(body, "<table"); tables == 0 && tc.active != "" || tables != strings.Count(body, `<div class="table-responsive">`) {
 				t.Errorf("%d tables, not each wrapped in .table-responsive", tables)
 			}
-			checkOnlyBundleScript(t, body)
+			checkOnlyOwnScripts(t, body)
 		})
+	}
+}
+
+// theme.js follows the OS colour scheme unless a stored choice overrides it, and builds nothing from strings.
+func TestThemeScriptFollowsOSAndStoredChoice(t *testing.T) {
+	js := string(mustRead(t, "static/theme.js"))
+	for _, s := range []string{
+		"setAttribute('data-bs-theme'",
+		"matchMedia('(prefers-color-scheme: dark)')",
+		"dark.addEventListener('change'",
+		"localStorage.getItem(key)",
+		"addEventListener('click'",
+		"setAttribute('aria-pressed'",
+	} {
+		if !strings.Contains(js, s) {
+			t.Errorf("theme.js lacks %q", s)
+		}
+	}
+	for _, s := range []string{"innerHTML", "eval(", "document.write", "new Function", "setTimeout("} {
+		if strings.Contains(js, s) {
+			t.Errorf("theme.js uses %q", s)
+		}
 	}
 }

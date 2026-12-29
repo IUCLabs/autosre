@@ -6,7 +6,7 @@ h3 { font-size: 1rem; margin: 1rem 0 .5rem; }
 .skip-link:focus { position: absolute; top: .5rem; left: .5rem; z-index: 1060; padding: .5rem .75rem; background: var(--bs-body-bg); border: 1px solid var(--bs-border-color); border-radius: var(--bs-border-radius); }
 main:focus { outline: none; }
 .content { min-width: 0; max-width: 80rem; padding: 1rem 1rem 3rem; }
-.sidebar-search .form-label { margin-bottom: .25rem; }
+.sidebar-search .form-label, .theme-toggle .form-label { margin-bottom: .25rem; }
 
 @media (min-width: 768px) {
   .sidebar { flex: 0 0 15rem; position: sticky; top: 0; height: 100vh; overflow-y: auto; }
