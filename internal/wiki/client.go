@@ -95,7 +95,9 @@ func (c *Client) Incident(ctx context.Context, userToken, ref string) (incidenta
 func (c *Client) Transcripts(ctx context.Context, userToken, ref, runID string) (incidentapi.TranscriptsResponse, error) {
 	var out incidentapi.TranscriptsResponse
 	path := incidentapi.ListPath + "/" + url.PathEscape(ref) + "/runs/" + url.PathEscape(runID) + "/transcript"
-	_, err := c.doMax(ctx, http.MethodGet, userToken, path, nil, nil, &out, maxTranscriptResponse, http.StatusOK)
+	_, err := c.send(ctx, http.MethodGet, userToken, path, nil, nil, maxTranscriptResponse, func(dec *json.Decoder) error {
+		return decodeTranscripts(dec, &out)
+	}, http.StatusOK)
 	return out, err
 }
 
@@ -125,10 +127,11 @@ func (c *Client) get(ctx context.Context, userToken, path string, q url.Values, 
 }
 
 func (c *Client) do(ctx context.Context, method, userToken, path string, q url.Values, in, out any, ok ...int) (int, error) {
-	return c.doMax(ctx, method, userToken, path, q, in, out, maxResponse, ok...)
+	return c.send(ctx, method, userToken, path, q, in, maxResponse, func(dec *json.Decoder) error { return dec.Decode(out) }, ok...)
 }
 
-func (c *Client) doMax(ctx context.Context, method, userToken, path string, q url.Values, in, out any, limit int, ok ...int) (int, error) {
+// send decodes an accepted answer as it streams in, so no copy of the raw body is held beside what it decodes to.
+func (c *Client) send(ctx context.Context, method, userToken, path string, q url.Values, in any, limit int, decode func(*json.Decoder) error, ok ...int) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	u := *c.base
@@ -163,23 +166,135 @@ func (c *Client) doMax(ctx context.Context, method, userToken, path string, q ur
 		return 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
-	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return 0, ErrTimeout
+	cr := &cappedReader{r: resp.Body, left: int64(limit)}
+	readFailed := func() error {
+		if !errors.Is(cr.err, errTooLarge) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return ErrTimeout
 		}
-		return 0, err
-	}
-	if len(b) > limit {
-		return 0, errors.New("autosre api answer too large")
+		return cr.err
 	}
 	if !slices.Contains(ok, resp.StatusCode) {
+		b, _ := io.ReadAll(cr)
+		if cr.err != nil {
+			return 0, readFailed()
+		}
 		return resp.StatusCode, &APIError{Status: resp.StatusCode, RetryAfter: retryAfter(resp.Header.Get("Retry-After")), Message: errorMessage(b)}
 	}
-	if err := json.Unmarshal(b, out); err != nil {
+	dec := json.NewDecoder(cr)
+	err = decode(dec)
+	if err == nil {
+		err = endOfAnswer(dec)
+	}
+	switch {
+	case cr.err != nil:
+		return 0, readFailed()
+	case err != nil:
 		return resp.StatusCode, fmt.Errorf("decode autosre api answer: %w", err)
 	}
 	return resp.StatusCode, nil
+}
+
+var (
+	errTooLarge = errors.New("autosre api answer too large")
+	errShape    = errors.New("unexpected json")
+)
+
+// cappedReader fails once the answer runs past its limit instead of handing on a truncated body, and keeps the
+// first read failure so it is not mistaken for bad JSON.
+type cappedReader struct {
+	r    io.Reader
+	left int64
+	err  error
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.err != nil {
+		return 0, c.err
+	}
+	if c.left <= 0 {
+		var one [1]byte
+		n, err := c.r.Read(one[:])
+		if n > 0 {
+			c.err = errTooLarge
+			return 0, c.err
+		}
+		return 0, c.keep(err)
+	}
+	n, err := c.r.Read(p[:min(int64(len(p)), c.left)])
+	c.left -= int64(n)
+	return n, c.keep(err)
+}
+
+func (c *cappedReader) keep(err error) error {
+	if err != nil && err != io.EOF {
+		c.err = err
+	}
+	return err
+}
+
+// endOfAnswer refuses anything but whitespace after the value, as json.Unmarshal would.
+func endOfAnswer(dec *json.Decoder) error {
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("%w: data after the answer", errShape)
+		}
+		return err
+	}
+	return nil
+}
+
+// decodeTranscripts reads the sessions one at a time, so the decoder buffers one session's JSON rather than the run's.
+func decodeTranscripts(dec *json.Decoder, out *incidentapi.TranscriptsResponse) error {
+	if err := expectDelim(dec, '{'); err != nil {
+		return err
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch key {
+		case "run_id":
+			err = dec.Decode(&out.RunID)
+		case "transcripts":
+			err = decodeEach(dec, &out.Transcripts)
+		default:
+			err = dec.Decode(new(json.RawMessage))
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return expectDelim(dec, '}')
+}
+
+func decodeEach[T any](dec *json.Decoder, out *[]T) error {
+	tok, err := dec.Token()
+	if err != nil || tok == nil {
+		return err
+	}
+	if tok != json.Delim('[') {
+		return fmt.Errorf("%w: %v where a list belongs", errShape, tok)
+	}
+	for dec.More() {
+		var v T
+		if err := dec.Decode(&v); err != nil {
+			return err
+		}
+		*out = append(*out, v)
+	}
+	return expectDelim(dec, ']')
+}
+
+func expectDelim(dec *json.Decoder, d json.Delim) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok != d {
+		return fmt.Errorf("%w: %v where %v belongs", errShape, tok, d)
+	}
+	return nil
 }
 
 // retryAfter reads delta-seconds only; an HTTP date or junk counts as absent.

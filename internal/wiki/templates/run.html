@@ -26,7 +26,7 @@
 {{with .Prompt}}<details class="prompt"><summary>Prompt</summary><pre class="transcript">{{shown .}}</pre></details>{{end}}
 <h3>Output</h3>
 {{with .Output}}<pre class="transcript">{{shown .}}</pre>{{else}}<p class="empty">No output.</p>{{end}}
-{{with .Structured}}<h3>Structured output</h3><pre class="transcript">{{shown (pretty .)}}</pre>{{end}}
+{{with .Structured}}<h3>Structured output</h3><pre class="transcript">{{shown ($.Pretty.Indent .)}}</pre>{{end}}
 {{with .Error}}<h3>Error</h3><pre class="transcript error-text">{{shown .}}</pre>{{end}}
 </section>
 {{end}}

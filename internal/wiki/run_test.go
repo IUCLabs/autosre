@@ -1,11 +1,20 @@
 package wiki
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/IUCLabs/autosre/internal/auth"
@@ -275,28 +284,28 @@ func TestRunPageOmitsEmptyPrompt(t *testing.T) {
 }
 
 func TestPrettyIndentsJSON(t *testing.T) {
-	if got, want := pretty(`{"a":[1,"]]"]}`), "{\n  \"a\": [\n    1,\n    \"]]\"\n  ]\n}"; got != want {
+	if got, want := newPrettyBudget().Indent(`{"a":[1,"]]"]}`), "{\n  \"a\": [\n    1,\n    \"]]\"\n  ]\n}"; got != want {
 		t.Fatalf("pretty = %q, want %q", got, want)
 	}
-	if got := pretty("not json"); got != "not json" {
+	if got := newPrettyBudget().Indent("not json"); got != "not json" {
 		t.Fatalf("non-JSON changed: %q", got)
 	}
 }
 
 func TestPrettyAllowsNestingUpToLimit(t *testing.T) {
 	s := strings.Repeat("[", maxPrettyDepth) + "1" + strings.Repeat("]", maxPrettyDepth)
-	if got := pretty(s); got == s || !strings.Contains(got, "\n"+strings.Repeat(" ", 2*maxPrettyDepth)+"1\n") {
+	if got := newPrettyBudget().Indent(s); got == s || !strings.Contains(got, "\n"+strings.Repeat(" ", 2*maxPrettyDepth)+"1\n") {
 		t.Fatalf("depth %d not indented: %q", maxPrettyDepth, got[:min(len(got), 200)])
 	}
 	deeper := "[" + s + "]"
-	if got := pretty(deeper); got != deeper {
+	if got := newPrettyBudget().Indent(deeper); got != deeper {
 		t.Fatal("nesting past the limit was indented")
 	}
 }
 
 func TestPrettyBracketsInStringsDoNotCount(t *testing.T) {
 	s := `["` + strings.Repeat("[", 10*maxPrettyDepth) + `\"["]`
-	if got := pretty(s); got == s {
+	if got := newPrettyBudget().Indent(s); got == s {
 		t.Fatal("brackets inside a string counted as nesting")
 	}
 }
@@ -306,7 +315,7 @@ func TestPrettyBoundsDeeplyNestedInput(t *testing.T) {
 	n := (256<<10 - 2) / (len(block) + 1)
 	s := "[" + strings.Repeat(block+",", n-1) + block + "]"
 	start := time.Now()
-	got := pretty(s)
+	got := newPrettyBudget().Indent(s)
 	if got != s {
 		t.Fatalf("deep input indented to %d bytes", len(got))
 	}
@@ -317,7 +326,203 @@ func TestPrettyBoundsDeeplyNestedInput(t *testing.T) {
 
 func TestPrettyBoundsWideShallowInput(t *testing.T) {
 	s := strings.Repeat("[", maxPrettyDepth) + strings.Repeat("0,", 64<<10) + "0" + strings.Repeat("]", maxPrettyDepth)
-	if got := pretty(s); got != s {
+	if got := newPrettyBudget().Indent(s); got != s {
 		t.Fatalf("output past the cap indented to %d bytes", len(got))
+	}
+}
+
+// capStructured is object-heavy JSON at the structured-output cap.
+var capStructured = "[" + strings.Repeat(`{"k":0},`, (incident.MaxTranscriptStructured-10)/8) + `{"k":0}]`
+
+// capRun is a run's every session with each field at its cap.
+func capRun() incidentapi.TranscriptsResponse {
+	var ts []incident.Transcript
+	for i := 1; i <= incident.MaxTranscripts; i++ {
+		ts = append(ts, incident.Transcript{RunID: runID, Seq: i, TranscriptContent: incident.TranscriptContent{
+			Prompt: strings.Repeat("p", incident.MaxTranscriptPrompt), Output: strings.Repeat("o<", incident.MaxTranscriptOutput/2),
+			Structured: capStructured, Error: strings.Repeat("e", incident.MaxTranscriptError),
+		}, CreatedAt: t0})
+	}
+	return incidentapi.TranscriptsResponse{RunID: runID, Transcripts: ts}
+}
+
+// writeLog is a ResponseWriter that records the size of every write, strings included.
+type writeLog struct {
+	*httptest.ResponseRecorder
+	sizes []int
+}
+
+func (l *writeLog) Write(p []byte) (int, error) {
+	l.sizes = append(l.sizes, len(p))
+	return l.ResponseRecorder.Write(p)
+}
+
+func (l *writeLog) WriteString(s string) (int, error) {
+	l.sizes = append(l.sizes, len(s))
+	return l.ResponseRecorder.WriteString(s)
+}
+
+func TestRunPagesAtTheCaps(t *testing.T) {
+	enc, err := json.Marshal(capRun())
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail := runDetail(incident.Run{RunID: runID, Status: incident.RunSucceeded, HasTranscript: true, CreatedAt: t0, UpdatedAt: t0})
+	var hold atomic.Pointer[chan struct{}]
+	reached := make(chan struct{}, incident.MaxTranscripts)
+	f := newFixture(t, 30*time.Second, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/transcript") {
+			jsonReply(http.StatusOK, detail)(w, r)
+			return
+		}
+		if c := hold.Load(); c != nil {
+			reached <- struct{}{}
+			<-*c
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(enc)
+	})
+	page, txt := "/incidents/"+ref+"/runs/"+runID, "/incidents/"+ref+"/runs/"+runID+"/transcript.txt"
+
+	release := make(chan struct{})
+	hold.Store(&release)
+	var wg sync.WaitGroup
+	held := make([]*httptest.ResponseRecorder, maxRunRenders)
+	for i := range maxRunRenders {
+		wg.Go(func() { held[i] = f.get(t, []string{page, txt}[i%2], userTok) })
+		<-reached
+	}
+	for _, p := range []string{page, txt} {
+		w := f.get(t, p, userTok)
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "5" {
+			t.Fatalf("%s with every slot taken: %d, Retry-After %q", p, w.Code, w.Header().Get("Retry-After"))
+		}
+		if !strings.Contains(w.Body.String(), `<meta http-equiv="refresh" content="5">`) {
+			t.Fatalf("busy page does not retry itself:\n%s", w.Body)
+		}
+	}
+	if got := testutil.ToFloat64(f.metrics.calls.WithLabelValues("run", "busy")) + testutil.ToFloat64(f.metrics.calls.WithLabelValues("transcript", "busy")); got != 2 {
+		t.Fatalf("busy count %v", got)
+	}
+	hold.Store(nil)
+	close(release)
+	wg.Wait()
+	for i, w := range held {
+		if w.Code != http.StatusOK {
+			t.Fatalf("held request %d: %d", i, w.Code)
+		}
+	}
+
+	var indented bytes.Buffer
+	if err := json.Indent(&indented, []byte(capStructured), "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	fits := maxRunPretty / indented.Len()
+	if fits < 1 || fits >= incident.MaxTranscripts {
+		t.Fatalf("test needs the budget to run out part way: %d of %d sessions fit", fits, incident.MaxTranscripts)
+	}
+
+	w := f.get(t, page, userTok)
+	if w.Code != http.StatusOK {
+		t.Fatalf("page: %d", w.Code)
+	}
+	body := w.Body.String()
+	pre := `<h3>Structured output</h3><pre class="transcript">`
+	if n := strings.Count(body, pre+"[\n  {\n    &#34;k&#34;: 0\n  },"); n != fits {
+		t.Errorf("page indented %d sessions' structured output, want the %d the budget covers", n, fits)
+	}
+	if n := strings.Count(body, pre+"[{&#34;k&#34;:0},"); n != incident.MaxTranscripts-fits {
+		t.Errorf("page left %d sessions raw, want %d", n, incident.MaxTranscripts-fits)
+	}
+
+	r := httptest.NewRequest(http.MethodGet, txt, nil)
+	r.Header.Set("Authorization", "Bearer "+userTok)
+	l := &writeLog{ResponseRecorder: httptest.NewRecorder()}
+	f.wiki.ServeHTTP(l, r)
+	if l.Code != http.StatusOK {
+		t.Fatalf("download: %d", l.Code)
+	}
+	if total, largest := l.Body.Len(), slices.Max(l.sizes); total < incident.MaxTranscripts*incident.MaxTranscriptPrompt || largest > incident.MaxTranscriptPrompt {
+		t.Fatalf("download of %d bytes not streamed a section at a time: %d writes, largest %d", total, len(l.sizes), largest)
+	}
+	text := l.Body.String()
+	if n := strings.Count(text, "----- structured output -----\n  [\n    {\n      \"k\": 0\n    },"); n != fits {
+		t.Errorf("download indented %d sessions, want %d", n, fits)
+	}
+	if n := strings.Count(text, "----- structured output -----\n  [{\"k\":0},"); n != incident.MaxTranscripts-fits {
+		t.Errorf("download left %d sessions raw, want %d", n, incident.MaxTranscripts-fits)
+	}
+	if !strings.Contains(text, "===== session 10 =====") || !strings.HasSuffix(text, strings.Repeat("e", 64)+"\n") {
+		t.Fatal("download incomplete")
+	}
+
+	if w := f.get(t, page, userTok); w.Code != http.StatusOK {
+		t.Fatalf("slots not released: %d", w.Code)
+	}
+}
+
+func TestRenderStreamedTemplateFailure(t *testing.T) {
+	c, err := NewClient("http://127.0.0.1:1", delegateTok, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrf, err := NewCSRF([]byte(csrfKey), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(Options{Client: c, CSRF: csrf, Metrics: NewMetrics(prometheus.NewRegistry()), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := func(prompt string) runPage {
+		return runPage{Title: "t", Ref: ref, Run: incident.Run{RunID: runID}, Transcripts: []incident.Transcript{{Seq: 1,
+			TranscriptContent: incident.TranscriptContent{Prompt: prompt, Structured: "{}"}}}}
+	}
+
+	w := httptest.NewRecorder()
+	h.renderStreamed(w, "run", http.StatusOK, broken("short"))
+	if w.Code != http.StatusInternalServerError || strings.Contains(w.Body.String(), "Session 1") {
+		t.Fatalf("early failure: %d\n%s", w.Code, w.Body)
+	}
+
+	w = httptest.NewRecorder()
+	func() {
+		defer func() {
+			if p := recover(); p != http.ErrAbortHandler {
+				t.Fatalf("late failure recovered %v, want the response aborted", p)
+			}
+		}()
+		h.renderStreamed(w, "run", http.StatusOK, broken(strings.Repeat("p", 2*streamHead)))
+	}()
+	if w.Body.Len() <= streamHead {
+		t.Fatalf("late failure sent %d bytes; the head should have gone out before it", w.Body.Len())
+	}
+}
+
+func TestIndentableCountsTheSpaceAfterEachColon(t *testing.T) {
+	s := "[" + strings.Repeat(`{"a":1,"b":{"c":2}},`, 999) + `{"a":1,"b":{"c":2}}]`
+	var out bytes.Buffer
+	if err := json.Indent(&out, []byte(s), "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	if got := (&prettyBudget{left: out.Len()}).Indent(s); got != out.String() {
+		t.Fatal("output exactly the budget's size not indented")
+	}
+	if got := (&prettyBudget{left: out.Len() - 1}).Indent(s); got != s {
+		t.Fatal("output one byte past the budget indented")
+	}
+
+	unit := out.Len() / 1000
+	n := maxRunPretty/unit + 1
+	big := "[" + strings.Repeat(`{"a":1,"b":{"c":2}},`, n-1) + `{"a":1,"b":{"c":2}}]`
+	out.Reset()
+	if err := json.Indent(&out, []byte(big), "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	if colons := strings.Count(big, ":"); out.Len() <= maxRunPretty || out.Len()-colons > maxRunPretty {
+		t.Fatalf("test input should overshoot the cap by less than its colons: %d bytes, %d colons", out.Len(), colons)
+	}
+	if got := newPrettyBudget().Indent(big); got != big {
+		t.Fatalf("object-heavy input indented to %d bytes past the %d cap", len(got), maxRunPretty)
 	}
 }
