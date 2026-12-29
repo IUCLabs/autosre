@@ -65,6 +65,17 @@ oidc_groups_claim: ak_groups
 #wiki_api_token_file: /var/run/secrets/autosre/wiki-token
 #wiki_csrf_key_file: /var/run/secrets/autosre/wiki-csrf-key
 wiki_api_timeout: 10s
+# Headless Claude Code for LLM calls; in a pod wrap it so ccproxy supplies the credentials. Allowlisted: any
+# wrapper prefix up to the first argument named claude, then only -p/--print and --output-format json (both
+# required), plus optional --append-system-prompt <text> and --fallback-model <model>. The runner adds
+# --tools "", --strict-mcp-config, --setting-sources "", --permission-mode dontAsk, --no-session-persistence and
+# the llm_* flags itself:
+#llm_command: [ccproxy, key, exec, --, claude, -p, --output-format, json]
+llm_command: [claude, -p, --output-format, json]
+llm_model: ""
+llm_timeout: 5m
+llm_max_turns: 10
+llm_max_budget_usd: 1
 # auto: a coordination.k8s.io Lease in-cluster, off outside one; enabled; disabled (single instance).
 # Only the leader polls Alertmanager, writes issues and polls issue states; the identity is AUTOSRE_POD_NAME, else the hostname.
 leader_election: auto

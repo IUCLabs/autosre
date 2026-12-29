@@ -100,67 +100,88 @@ func TestLoadErrors(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		"unknown key":             {file: "listen_adr: :1\n", want: "listen_adr"},
-		"bad yaml":                {file: "listen_addr: [\n", want: "parse config"},
-		"bad level":               {file: "log_level: loud\n", want: "log_level"},
-		"bad format":              {file: "log_format: xml\n", want: "log_format"},
-		"zero timeout":            {file: "shutdown_timeout: 0s\n", want: "shutdown_timeout"},
-		"bare int timeout":        {file: "shutdown_timeout: 30\n", want: "parse config"},
-		"ns timeout":              {file: "shutdown_timeout: 30ns\n", want: "shutdown_timeout"},
-		"sub-second env":          {env: map[string]string{"AUTOSRE_SHUTDOWN_TIMEOUT": "500ms"}, want: "shutdown_timeout"},
-		"bare int delay":          {file: "shutdown_delay: 5\n", want: "parse config"},
-		"sub-second delay":        {file: "shutdown_delay: 500ms\n", want: "shutdown_delay"},
-		"negative delay":          {file: "shutdown_delay: -1s\n", want: "shutdown_delay"},
-		"bad env duration":        {env: map[string]string{"AUTOSRE_SHUTDOWN_TIMEOUT": "soon"}, want: "AUTOSRE_SHUTDOWN_TIMEOUT"},
-		"bad env delay":           {env: map[string]string{"AUTOSRE_SHUTDOWN_DELAY": "soon"}, want: "AUTOSRE_SHUTDOWN_DELAY"},
-		"empty listen addr":       {file: "listen_addr: \"\"\n", want: "listen_addr"},
-		"short token":             {env: map[string]string{"AUTOSRE_WEBHOOK_TOKEN": "short"}, want: "AUTOSRE_WEBHOOK_TOKEN"},
-		"token in yaml":           {file: "webhook_token: abcdefghijklmnopqrstuvwxyz\n", want: "webhook_token"},
-		"tiny body limit":         {file: "webhook_max_body_bytes: 10\n", want: "webhook_max_body_bytes"},
-		"bad body env":            {env: map[string]string{"AUTOSRE_WEBHOOK_MAX_BODY_BYTES": "4MiB"}, want: "AUTOSRE_WEBHOOK_MAX_BODY_BYTES"},
-		"url no scheme":           {file: "alertmanager_urls: [am:9093]\n", want: "alertmanager_urls[0]"},
-		"url with creds":          {env: map[string]string{"AUTOSRE_ALERTMANAGER_URLS": "http://a:9093,http://u:p@b:9093"}, want: "alertmanager_urls[1]"},
-		"url with query":          {file: "alertmanager_urls: [\"http://am:9093/?x=1\"]\n", want: "alertmanager_urls[0]"},
-		"sub-second poll":         {file: "poll_interval: 500ms\n", want: "poll_interval"},
-		"timeout > poll":          {file: "poll_interval: 5s\npoll_timeout: 10s\n", want: "poll_timeout"},
-		"bad poll env":            {env: map[string]string{"AUTOSRE_POLL_TIMEOUT": "soon"}, want: "AUTOSRE_POLL_TIMEOUT"},
-		"bad receiver":            {file: "poll_receiver: \"(\"\n", want: "poll_receiver"},
-		"sub-second interval":     {file: "incident_interval: 100ms\n", want: "incident_interval"},
-		"bare int interval":       {file: "incident_interval: 10\n", want: "parse config"},
-		"padded short token":      {env: map[string]string{"AUTOSRE_WEBHOOK_TOKEN": "  short-token  \n"}, want: "AUTOSRE_WEBHOOK_TOKEN"},
-		"app without install":     {file: "github_app_id: \"123\"\ngithub_private_key_file: /k\n", want: "github_installation_id"},
-		"app without key":         {file: "github_app_id: \"123\"\ngithub_installation_id: 9\n", want: "github_private_key_file"},
-		"app with two keys":       {file: "github_app_id: \"123\"\ngithub_installation_id: 9\ngithub_private_key_file: /k\n", env: map[string]string{"AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "exactly one"},
-		"key without app":         {env: map[string]string{"AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "github_app_id"},
-		"install without app":     {file: "github_installation_id: 9\n", want: "github_app_id"},
-		"bad app id":              {env: map[string]string{"AUTOSRE_GITHUB_APP_ID": "12 3", "AUTOSRE_GITHUB_INSTALLATION_ID": "9", "AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "github_app_id"},
-		"bad install env":         {env: map[string]string{"AUTOSRE_GITHUB_INSTALLATION_ID": "nine"}, want: "AUTOSRE_GITHUB_INSTALLATION_ID"},
-		"api url creds":           {file: "github_api_url: https://u:p@api.github.com\n", want: "github_api_url"},
-		"api url scheme":          {file: "github_api_url: api.github.com\n", want: "github_api_url"},
-		"github timeout low":      {file: "github_timeout: 500ms\n", want: "github_timeout"},
-		"github timeout high":     {env: map[string]string{"AUTOSRE_GITHUB_TIMEOUT": "5m"}, want: "github_timeout"},
-		"removed default repo":    {file: "issue_default_repo: IUCLabs/argocd-apps\n", want: "issue_default_repo"},
-		"bad allowed env":         {env: map[string]string{"AUTOSRE_ISSUE_ALLOWED_REPOS": "IUCLabs/vmalerts,../etc"}, want: "AUTOSRE_ISSUE_ALLOWED_REPOS"},
-		"bad github repo":         {file: "issue_allowed_repos:\n  github: [argocd-apps]\n", want: "issue_allowed_repos.github"},
-		"bad provider name":       {file: "issue_allowed_repos:\n  GitHub: [o/r]\n", want: "issue_allowed_repos"},
-		"bad private path":        {file: "issue_private_repos:\n  wiki: [/abs]\n", want: "issue_private_repos"},
-		"bad api label":           {file: "issue_api_labels: [\"a,b\"]\n", want: "issue_api_labels[0]"},
-		"short api token":         {env: map[string]string{"AUTOSRE_API_TOKEN": " short \n"}, want: "AUTOSRE_API_TOKEN"},
-		"label too long":          {file: "issue_label: " + strings.Repeat("a", 51) + "\n", want: "issue_label"},
-		"empty label":             {file: "issue_label: \"\"\n", want: "issue_label"},
-		"removed annotation":      {file: "issue_repo_annotation: x\n", want: "issue_repo_annotation"},
-		"sub-second issues":       {file: "issue_interval: 100ms\n", want: "issue_interval"},
-		"zero max attempts":       {file: "issue_max_attempts: 0\n", want: "issue_max_attempts"},
-		"huge max attempts":       {env: map[string]string{"AUTOSRE_ISSUE_MAX_ATTEMPTS": "1001"}, want: "issue_max_attempts"},
-		"bad max attempts env":    {env: map[string]string{"AUTOSRE_ISSUE_MAX_ATTEMPTS": "ten"}, want: "AUTOSRE_ISSUE_MAX_ATTEMPTS"},
-		"removed opened_resolved": {file: "issue_opened_resolved: true\n", want: "issue_opened_resolved"},
-		"bad leader mode":         {file: "leader_election: on\n", want: "leader_election"},
-		"bad leader mode env":     {env: map[string]string{"AUTOSRE_LEADER_ELECTION": "yes"}, want: "leader_election"},
-		"bad lease name":          {file: "leader_election_lease: Auto_SRE\n", want: "leader_election_lease"},
-		"empty lease name":        {file: "leader_election_lease: \"\"\n", want: "leader_election_lease"},
-		"bad lease namespace":     {file: "leader_election_namespace: a.b\n", want: "leader_election_namespace"},
-		"bad pod name":            {env: map[string]string{"AUTOSRE_POD_NAME": "Pod A"}, want: "AUTOSRE_POD_NAME"},
-		"pod name in yaml":        {file: "pod_name: a\n", want: "pod_name"},
+		"unknown key":                    {file: "listen_adr: :1\n", want: "listen_adr"},
+		"bad yaml":                       {file: "listen_addr: [\n", want: "parse config"},
+		"bad level":                      {file: "log_level: loud\n", want: "log_level"},
+		"bad format":                     {file: "log_format: xml\n", want: "log_format"},
+		"zero timeout":                   {file: "shutdown_timeout: 0s\n", want: "shutdown_timeout"},
+		"bare int timeout":               {file: "shutdown_timeout: 30\n", want: "parse config"},
+		"ns timeout":                     {file: "shutdown_timeout: 30ns\n", want: "shutdown_timeout"},
+		"sub-second env":                 {env: map[string]string{"AUTOSRE_SHUTDOWN_TIMEOUT": "500ms"}, want: "shutdown_timeout"},
+		"bare int delay":                 {file: "shutdown_delay: 5\n", want: "parse config"},
+		"sub-second delay":               {file: "shutdown_delay: 500ms\n", want: "shutdown_delay"},
+		"negative delay":                 {file: "shutdown_delay: -1s\n", want: "shutdown_delay"},
+		"bad env duration":               {env: map[string]string{"AUTOSRE_SHUTDOWN_TIMEOUT": "soon"}, want: "AUTOSRE_SHUTDOWN_TIMEOUT"},
+		"bad env delay":                  {env: map[string]string{"AUTOSRE_SHUTDOWN_DELAY": "soon"}, want: "AUTOSRE_SHUTDOWN_DELAY"},
+		"empty listen addr":              {file: "listen_addr: \"\"\n", want: "listen_addr"},
+		"short token":                    {env: map[string]string{"AUTOSRE_WEBHOOK_TOKEN": "short"}, want: "AUTOSRE_WEBHOOK_TOKEN"},
+		"token in yaml":                  {file: "webhook_token: abcdefghijklmnopqrstuvwxyz\n", want: "webhook_token"},
+		"tiny body limit":                {file: "webhook_max_body_bytes: 10\n", want: "webhook_max_body_bytes"},
+		"bad body env":                   {env: map[string]string{"AUTOSRE_WEBHOOK_MAX_BODY_BYTES": "4MiB"}, want: "AUTOSRE_WEBHOOK_MAX_BODY_BYTES"},
+		"url no scheme":                  {file: "alertmanager_urls: [am:9093]\n", want: "alertmanager_urls[0]"},
+		"url with creds":                 {env: map[string]string{"AUTOSRE_ALERTMANAGER_URLS": "http://a:9093,http://u:p@b:9093"}, want: "alertmanager_urls[1]"},
+		"url with query":                 {file: "alertmanager_urls: [\"http://am:9093/?x=1\"]\n", want: "alertmanager_urls[0]"},
+		"sub-second poll":                {file: "poll_interval: 500ms\n", want: "poll_interval"},
+		"timeout > poll":                 {file: "poll_interval: 5s\npoll_timeout: 10s\n", want: "poll_timeout"},
+		"bad poll env":                   {env: map[string]string{"AUTOSRE_POLL_TIMEOUT": "soon"}, want: "AUTOSRE_POLL_TIMEOUT"},
+		"bad receiver":                   {file: "poll_receiver: \"(\"\n", want: "poll_receiver"},
+		"sub-second interval":            {file: "incident_interval: 100ms\n", want: "incident_interval"},
+		"bare int interval":              {file: "incident_interval: 10\n", want: "parse config"},
+		"padded short token":             {env: map[string]string{"AUTOSRE_WEBHOOK_TOKEN": "  short-token  \n"}, want: "AUTOSRE_WEBHOOK_TOKEN"},
+		"app without install":            {file: "github_app_id: \"123\"\ngithub_private_key_file: /k\n", want: "github_installation_id"},
+		"app without key":                {file: "github_app_id: \"123\"\ngithub_installation_id: 9\n", want: "github_private_key_file"},
+		"app with two keys":              {file: "github_app_id: \"123\"\ngithub_installation_id: 9\ngithub_private_key_file: /k\n", env: map[string]string{"AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "exactly one"},
+		"key without app":                {env: map[string]string{"AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "github_app_id"},
+		"install without app":            {file: "github_installation_id: 9\n", want: "github_app_id"},
+		"bad app id":                     {env: map[string]string{"AUTOSRE_GITHUB_APP_ID": "12 3", "AUTOSRE_GITHUB_INSTALLATION_ID": "9", "AUTOSRE_GITHUB_PRIVATE_KEY": "pem"}, want: "github_app_id"},
+		"bad install env":                {env: map[string]string{"AUTOSRE_GITHUB_INSTALLATION_ID": "nine"}, want: "AUTOSRE_GITHUB_INSTALLATION_ID"},
+		"api url creds":                  {file: "github_api_url: https://u:p@api.github.com\n", want: "github_api_url"},
+		"api url scheme":                 {file: "github_api_url: api.github.com\n", want: "github_api_url"},
+		"github timeout low":             {file: "github_timeout: 500ms\n", want: "github_timeout"},
+		"github timeout high":            {env: map[string]string{"AUTOSRE_GITHUB_TIMEOUT": "5m"}, want: "github_timeout"},
+		"removed default repo":           {file: "issue_default_repo: IUCLabs/argocd-apps\n", want: "issue_default_repo"},
+		"bad allowed env":                {env: map[string]string{"AUTOSRE_ISSUE_ALLOWED_REPOS": "IUCLabs/vmalerts,../etc"}, want: "AUTOSRE_ISSUE_ALLOWED_REPOS"},
+		"bad github repo":                {file: "issue_allowed_repos:\n  github: [argocd-apps]\n", want: "issue_allowed_repos.github"},
+		"bad provider name":              {file: "issue_allowed_repos:\n  GitHub: [o/r]\n", want: "issue_allowed_repos"},
+		"bad private path":               {file: "issue_private_repos:\n  wiki: [/abs]\n", want: "issue_private_repos"},
+		"bad api label":                  {file: "issue_api_labels: [\"a,b\"]\n", want: "issue_api_labels[0]"},
+		"short api token":                {env: map[string]string{"AUTOSRE_API_TOKEN": " short \n"}, want: "AUTOSRE_API_TOKEN"},
+		"label too long":                 {file: "issue_label: " + strings.Repeat("a", 51) + "\n", want: "issue_label"},
+		"empty label":                    {file: "issue_label: \"\"\n", want: "issue_label"},
+		"removed annotation":             {file: "issue_repo_annotation: x\n", want: "issue_repo_annotation"},
+		"sub-second issues":              {file: "issue_interval: 100ms\n", want: "issue_interval"},
+		"zero max attempts":              {file: "issue_max_attempts: 0\n", want: "issue_max_attempts"},
+		"huge max attempts":              {env: map[string]string{"AUTOSRE_ISSUE_MAX_ATTEMPTS": "1001"}, want: "issue_max_attempts"},
+		"bad max attempts env":           {env: map[string]string{"AUTOSRE_ISSUE_MAX_ATTEMPTS": "ten"}, want: "AUTOSRE_ISSUE_MAX_ATTEMPTS"},
+		"removed opened_resolved":        {file: "issue_opened_resolved: true\n", want: "issue_opened_resolved"},
+		"bad leader mode":                {file: "leader_election: on\n", want: "leader_election"},
+		"bad leader mode env":            {env: map[string]string{"AUTOSRE_LEADER_ELECTION": "yes"}, want: "leader_election"},
+		"bad lease name":                 {file: "leader_election_lease: Auto_SRE\n", want: "leader_election_lease"},
+		"empty lease name":               {file: "leader_election_lease: \"\"\n", want: "leader_election_lease"},
+		"bad lease namespace":            {file: "leader_election_namespace: a.b\n", want: "leader_election_namespace"},
+		"bad pod name":                   {env: map[string]string{"AUTOSRE_POD_NAME": "Pod A"}, want: "AUTOSRE_POD_NAME"},
+		"pod name in yaml":               {file: "pod_name: a\n", want: "pod_name"},
+		"empty llm command":              {file: "llm_command: []\n", want: "llm_command"},
+		"llm text output":                {file: "llm_command: [claude, -p]\n", want: "--output-format json"},
+		"llm stream output":              {file: "llm_command: [claude, -p, --output-format, stream-json]\n", want: "--output-format must be json"},
+		"llm no print":                   {file: "llm_command: [claude, --output-format, json]\n", want: "-p or --print"},
+		"llm runner flag":                {file: "llm_command: [claude, -p, --output-format, json, --max-turns, \"50\"]\n", want: "--max-turns"},
+		"llm unlisted flag":              {file: "llm_command: [claude, -p, --output-format, json, --agents, \"{}\"]\n", want: "not an allowed claude flag"},
+		"llm trailing value flag no arg": {file: "llm_command: [claude, -p, --output-format, json, --append-system-prompt]\n", want: "needs a value"},
+		"llm no claude":                  {file: "llm_command: [ccproxy, key, exec, --]\n", want: "no claude argument"},
+		"llm empty argv0":                {file: "llm_command: [\"\", -p, --output-format, json]\n", want: "argument 0 is empty"},
+		"llm huge arg":                   {file: "llm_command: [claude, -p, --output-format, json, --append-system-prompt, " + strings.Repeat("a", 4097) + "]\n", want: "llm_command[5]"},
+		"llm env not json":               {env: map[string]string{"AUTOSRE_LLM_COMMAND": "claude -p"}, want: "AUTOSRE_LLM_COMMAND"},
+		"llm bad model":                  {file: "llm_model: \"sonnet; rm\"\n", want: "llm_model"},
+		"llm timeout low":                {file: "llm_timeout: 5s\n", want: "llm_timeout"},
+		"llm timeout high":               {env: map[string]string{"AUTOSRE_LLM_TIMEOUT": "2h"}, want: "llm_timeout"},
+		"llm zero turns":                 {file: "llm_max_turns: 0\n", want: "llm_max_turns"},
+		"llm many turns":                 {env: map[string]string{"AUTOSRE_LLM_MAX_TURNS": "101"}, want: "llm_max_turns"},
+		"llm bad turns env":              {env: map[string]string{"AUTOSRE_LLM_MAX_TURNS": "ten"}, want: "AUTOSRE_LLM_MAX_TURNS"},
+		"llm zero budget":                {file: "llm_max_budget_usd: 0\n", want: "llm_max_budget_usd"},
+		"llm huge budget":                {file: "llm_max_budget_usd: 101\n", want: "llm_max_budget_usd"},
+		"llm nan budget":                 {env: map[string]string{"AUTOSRE_LLM_MAX_BUDGET_USD": "NaN"}, want: "llm_max_budget_usd"},
+		"llm bad budget env":             {env: map[string]string{"AUTOSRE_LLM_MAX_BUDGET_USD": "$1"}, want: "AUTOSRE_LLM_MAX_BUDGET_USD"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -717,5 +738,67 @@ func TestStormAndBreakerInvalid(t *testing.T) {
 				t.Fatalf("err = %v, want it to mention %q", err, c.want)
 			}
 		})
+	}
+}
+
+func TestLLMSettings(t *testing.T) {
+	cfg, err := Load("", env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(cfg.LLMCommand, " ") != "claude -p --output-format json" || cfg.LLMModel != "" || cfg.LLMTimeout != 5*time.Minute || cfg.LLMMaxTurns != 10 || cfg.LLMMaxBudgetUSD != 1 {
+		t.Fatalf("defaults: %+v", cfg)
+	}
+
+	p := writeFile(t, "llm_command: [ccproxy, key, exec, --, claude, -p, --output-format, json, --append-system-prompt, \"be brief\"]\nllm_model: claude-sonnet-5-5\nllm_timeout: 2m\nllm_max_turns: 4\nllm_max_budget_usd: 0.25\n")
+	cfg, err = Load(p, env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"ccproxy", "key", "exec", "--", "claude", "-p", "--output-format", "json", "--append-system-prompt", "be brief"}
+	if !reflect.DeepEqual(cfg.LLMCommand, want) || cfg.LLMModel != "claude-sonnet-5-5" || cfg.LLMTimeout != 2*time.Minute || cfg.LLMMaxTurns != 4 || cfg.LLMMaxBudgetUSD != 0.25 {
+		t.Fatalf("file: %+v", cfg)
+	}
+
+	cfg, err = Load(p, env(map[string]string{
+		"AUTOSRE_LLM_COMMAND":        `["claude", "-p", "--output-format=json", "--append-system-prompt", "be brief, cite evidence"]`,
+		"AUTOSRE_LLM_MODEL":          " opus ",
+		"AUTOSRE_LLM_TIMEOUT":        "30s",
+		"AUTOSRE_LLM_MAX_TURNS":      "2",
+		"AUTOSRE_LLM_MAX_BUDGET_USD": "0.1",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.LLMCommand) != 5 || cfg.LLMCommand[4] != "be brief, cite evidence" || cfg.LLMModel != "opus" || cfg.LLMTimeout != 30*time.Second || cfg.LLMMaxTurns != 2 || cfg.LLMMaxBudgetUSD != 0.1 {
+		t.Fatalf("env: %+v", cfg)
+	}
+
+	cfg, err = Load(p, env(map[string]string{"AUTOSRE_LLM_MODEL": "  \t", "AUTOSRE_LLM_MAX_BUDGET_USD": " \t "}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLMModel != "claude-sonnet-5-5" {
+		t.Fatalf("blank AUTOSRE_LLM_MODEL replaced the file's model: %q", cfg.LLMModel)
+	}
+	if cfg.LLMMaxBudgetUSD != 0.25 {
+		t.Fatalf("blank AUTOSRE_LLM_MAX_BUDGET_USD replaced the file's budget: %v", cfg.LLMMaxBudgetUSD)
+	}
+
+	cfg, err = Load(p, env(map[string]string{"AUTOSRE_LLM_MAX_BUDGET_USD": " 0.5\n"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLMMaxBudgetUSD != 0.5 {
+		t.Fatalf("padded AUTOSRE_LLM_MAX_BUDGET_USD: %v", cfg.LLMMaxBudgetUSD)
+	}
+}
+
+// Editing one config's command must not reach the shared default.
+func TestLLMDefaultCommandNotShared(t *testing.T) {
+	a := Default()
+	a.LLMCommand[0] = "changed"
+	if Default().LLMCommand[0] != "claude" {
+		t.Fatal("Default shares its llm_command slice")
 	}
 }

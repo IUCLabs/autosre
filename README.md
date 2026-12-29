@@ -81,12 +81,27 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `wiki_api_token_file` | `AUTOSRE_WIKI_API_TOKEN_FILE` | unset; `autosre wiki` only, required there: file holding the wiki's `delegate` token (read once at startup, trimmed, at least 16 characters, never logged) |
 | `wiki_api_timeout` | `AUTOSRE_WIKI_API_TIMEOUT` | `10s` (`1s` to `1m`); bound on each call the wiki makes to the API |
 | `wiki_csrf_key_file` | `AUTOSRE_WIKI_CSRF_KEY_FILE` | unset; `autosre wiki` only, required there: file holding the key the wiki signs its [form tokens](#wiki) with (read once at startup, trimmed, at least 32 characters with no whitespace, never logged; the same on every replica, e.g. `openssl rand -hex 32`) |
+| `llm_command` | `AUTOSRE_LLM_COMMAND` (JSON array, e.g. `["claude","-p","--output-format","json"]`) | `[claude, -p, --output-format, json]`; argv of the headless Claude Code run used for [LLM calls](#llm-calls), 1 to 32 arguments of at most 4096 bytes. It is an allowlist: any wrapper prefix ending at the first argument named `claude` (by base name; a bare name or an absolute path such as `/usr/bin/claude`, since a relative path cannot resolve from the empty working directory, and the same holds for the first argument), then only `-p`/`--print` and `--output-format json` (each exactly once, required) and optionally `--append-system-prompt <text>` and `--fallback-model <model>` (each at most once; values as the next argument or `--flag=value`). Any other flag or positional argument after `claude`, a value flag with no value, or an empty argument other than an `--append-system-prompt` value is rejected, both at startup and by the runner before it executes anything. The runner appends its own hardening and per-call flags (see [LLM calls](#llm-calls)); `--model`, `--max-turns`, `--max-budget-usd` and `--json-schema` come from the keys below. In a pod, wrap it as `[ccproxy, key, exec, --, claude, ...]` so ccproxy supplies the credentials. |
+| `llm_model` | `AUTOSRE_LLM_MODEL` | empty (Claude Code's default; a blank env value is ignored); passed as `--model`, an alias such as `sonnet` or a full model name |
+| `llm_timeout` | `AUTOSRE_LLM_TIMEOUT` | `5m` (`10s` to `1h`); per call, after which the command's whole process group is killed |
+| `llm_max_turns` | `AUTOSRE_LLM_MAX_TURNS` | `10` (1 to 100); passed as `--max-turns`, and a result reporting more turns is rejected |
+| `llm_max_budget_usd` | `AUTOSRE_LLM_MAX_BUDGET_USD` | `1` (above 0, at most 100); passed as `--max-budget-usd`, and a result reporting a higher `total_cost_usd` is rejected |
 | `leader_election` | `AUTOSRE_LEADER_ELECTION` | `auto` (`auto`: a Lease when running in a cluster, off otherwise; `enabled`: a Lease, startup fails outside a cluster; `disabled`: this process is always leader, for local single-instance runs) |
 | `leader_election_lease` | `AUTOSRE_LEADER_ELECTION_LEASE` | `autosre`; the `coordination.k8s.io` Lease name (DNS subdomain) |
 | `leader_election_namespace` | `AUTOSRE_LEADER_ELECTION_NAMESPACE` | empty (the pod's service account namespace) |
 | - | `AUTOSRE_POD_NAME` | unset (the hostname, which Kubernetes sets to the pod name); the Lease holder identity, env only, set from the downward API `metadata.name` |
 
 Durations need a unit (`30s`); bare numbers and sub-second values are rejected.
+
+### LLM calls
+
+`internal/llm` asks the model questions with a headless Claude Code run, reached only through [ccproxy](https://github.com/IUCLabs/ccproxy): `ccproxy key exec --` sets the credentials in the command's environment, so autosre never holds a key. It is not wired into `serve` yet. Each call:
+
+- runs `llm_command` plus `--model`, `--max-turns`, `--max-budget-usd` and `--json-schema`, with the prompt on stdin only (never in argv), and drops every `AUTOSRE_*` variable from the command's environment;
+- always adds `--tools "" --strict-mcp-config --setting-sources "" --permission-mode dontAsk --no-session-persistence`, so the model has no built-in tools or MCP servers to read files such as the mounted secrets with, and no user, project or local settings, hooks or `CLAUDE.md` load, and runs the command in a fresh empty temporary directory that is removed afterwards. Confirm on the first in-pod run that `--json-schema` still fills `structured_output` with no tools; if not, the `result`-text fallback below applies;
+- kills the command's process group at `llm_timeout`, and again once the command exits so nothing it backgrounded keeps running, and refuses more than 4 MiB of stdout;
+- reads the `--output-format json` result and fails on a non-`success` subtype, `is_error`, a `total_cost_usd` above `llm_max_budget_usd` or a `num_turns` above `llm_max_turns`;
+- takes the answer from `structured_output`, or else from `result` only when the whole trimmed text is exactly one JSON object, or exactly one ` ``` ` or ` ```json ` fence whose body is exactly one JSON object and nothing else (an object inside prose, several objects or fences, an array, or trailing text is an error, so an object quoted from the evidence never becomes the answer), and validates it against the caller's schema, rejecting duplicate keys. The validator supports `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `minItems` and `maxItems`; any other keyword fails the schema, and an object schema without `additionalProperties` rejects extra properties.
 
 ### Upgrading from the alert issue writer
 
