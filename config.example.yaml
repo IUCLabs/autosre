@@ -98,6 +98,8 @@ agent_cpu_request: 250m
 agent_memory_request: 512Mi
 agent_cpu_limit: "1"
 agent_memory_limit: 1Gi
+# Extra CA bundle for the agent, additive to the image's own roots: <configmap> or <configmap>/<key> (key defaults to ca.crt).
+#agent_ca_configmap: internal-ca
 # The Job's init container installs ccproxy; `ccproxy key exec` logs in to Vault with the pod's service account.
 #ccproxy_image: ghcr.io/iuclabs/ccproxy:v0.1.0
 #ccproxy_url: https://ccproxy.example.org

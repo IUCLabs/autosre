@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/IUCLabs/autosre/internal/agentjob"
 	"github.com/IUCLabs/autosre/internal/auth"
@@ -131,6 +132,8 @@ type Config struct {
 	AgentMemoryRequest string `yaml:"agent_memory_request"`
 	AgentCPULimit      string `yaml:"agent_cpu_limit"`
 	AgentMemoryLimit   string `yaml:"agent_memory_limit"`
+	// AgentCAConfigMap is <configmap> or <configmap>/<key> (default key ca.crt): an extra CA bundle the agent trusts.
+	AgentCAConfigMap string `yaml:"agent_ca_configmap"`
 	// CCProxy* configure the agent pod's ccproxy: the init container's image and what `ccproxy key exec` logs in with.
 	CCProxyImage         string `yaml:"ccproxy_image"`
 	CCProxyURL           string `yaml:"ccproxy_url"`
@@ -413,6 +416,7 @@ func applyAgentEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		"AGENT_MEMORY_REQUEST":    &cfg.AgentMemoryRequest,
 		"AGENT_CPU_LIMIT":         &cfg.AgentCPULimit,
 		"AGENT_MEMORY_LIMIT":      &cfg.AgentMemoryLimit,
+		"AGENT_CA_CONFIGMAP":      &cfg.AgentCAConfigMap,
 		"CCPROXY_IMAGE":           &cfg.CCProxyImage,
 		"CCPROXY_URL":             &cfg.CCProxyURL,
 		"CCPROXY_ROLE":            &cfg.CCProxyRole,
@@ -678,6 +682,27 @@ var (
 	vaultPathRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
 )
 
+// defaultAgentCAKey is the ConfigMap key agent_ca_configmap reads when it names no key.
+const defaultAgentCAKey = "ca.crt"
+
+// agentCA splits agent_ca_configmap into a ConfigMap name and key; both are empty when it is unset.
+func (c Config) agentCA() (name, key string, err error) {
+	if c.AgentCAConfigMap == "" {
+		return "", "", nil
+	}
+	name, key, found := strings.Cut(c.AgentCAConfigMap, "/")
+	if !found {
+		key = defaultAgentCAKey
+	}
+	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
+		return "", "", fmt.Errorf("agent_ca_configmap must be <configmap> or <configmap>/<key> with a DNS-1123 ConfigMap name, got %q", c.AgentCAConfigMap)
+	}
+	if errs := validation.IsConfigMapKey(key); len(errs) > 0 {
+		return "", "", fmt.Errorf("agent_ca_configmap key must be a valid ConfigMap key, got %q", c.AgentCAConfigMap)
+	}
+	return name, key, nil
+}
+
 // AgentEnabled reports whether the leader runs investigation Jobs.
 func (c Config) AgentEnabled() bool { return c.AgentImage != "" }
 
@@ -726,6 +751,9 @@ func (c Config) validateAgent() error {
 	if _, err := agentjob.Resources(c.AgentCPURequest, c.AgentMemoryRequest, c.AgentCPULimit, c.AgentMemoryLimit); err != nil {
 		return err
 	}
+	if _, _, err := c.agentCA(); err != nil {
+		return err
+	}
 	if !c.AgentEnabled() {
 		return nil
 	}
@@ -771,6 +799,10 @@ func (c Config) AgentSpec(namespace string) (agentjob.Spec, error) {
 	if err != nil {
 		return agentjob.Spec{}, err
 	}
+	caName, caKey, err := c.agentCA()
+	if err != nil {
+		return agentjob.Spec{}, err
+	}
 	return agentjob.Spec{
 		Namespace:       namespace,
 		Image:           c.AgentImage,
@@ -786,6 +818,8 @@ func (c Config) AgentSpec(namespace string) (agentjob.Spec, error) {
 		VaultK8sMount:   c.CCProxyVaultK8sMount,
 		VaultK8sRole:    c.CCProxyVaultK8sRole,
 		CCProxyOIDCRole: c.CCProxyOIDCRole,
+		CAConfigMap:     caName,
+		CAKey:           caKey,
 		LLMModel:        c.LLMModel,
 		LLMTimeout:      c.LLMTimeout,
 		LLMMaxTurns:     c.LLMMaxTurns,

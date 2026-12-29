@@ -883,6 +883,32 @@ func TestAgentSettings(t *testing.T) {
 	}
 }
 
+func TestAgentCAConfigMap(t *testing.T) {
+	p := writeFile(t, agentYAML)
+	for raw, want := range map[string][2]string{
+		"":                        {"", ""},
+		"internal-ca":             {"internal-ca", "ca.crt"},
+		"internal-ca/bundle.pem":  {"internal-ca", "bundle.pem"},
+		"ca.example/tls_ca-1.crt": {"ca.example", "tls_ca-1.crt"},
+	} {
+		cfg, err := Load(p, agentEnv(map[string]string{"AUTOSRE_AGENT_CA_CONFIGMAP": raw}))
+		if err != nil {
+			t.Fatalf("%q: %v", raw, err)
+		}
+		spec, err := cfg.AgentSpec("autosre")
+		if err != nil || spec.CAConfigMap != want[0] || spec.CAKey != want[1] {
+			t.Errorf("%q: spec %q/%q, %v", raw, spec.CAConfigMap, spec.CAKey, err)
+		}
+	}
+	cfg, err := Load(writeFile(t, agentYAML+"agent_ca_configmap: from-file\n"), agentEnv(map[string]string{"AUTOSRE_AGENT_CA_CONFIGMAP": " from-env/k "}))
+	if err != nil || cfg.AgentCAConfigMap != "from-env/k" {
+		t.Fatalf("env override: %q %v", cfg.AgentCAConfigMap, err)
+	}
+	if _, err := Load("", env(map[string]string{"AUTOSRE_AGENT_CA_CONFIGMAP": "Bad"})); err == nil {
+		t.Error("a bad agent_ca_configmap is rejected even while the agent is off")
+	}
+}
+
 func TestAgentInvalid(t *testing.T) {
 	if _, err := Load(writeFile(t, agentYAML), agentEnv(nil)); err != nil {
 		t.Fatalf("base config: %v", err)
@@ -909,6 +935,12 @@ func TestAgentInvalid(t *testing.T) {
 		"request above limit": "agent_memory_request: 4Gi\n",
 		"bad sa":              "agent_service_account: Bad_SA\n",
 		"bad vault role":      "ccproxy_vault_k8s_role: \"a b\"\n",
+		"ca bad name":         "agent_ca_configmap: Bad_CA\n",
+		"ca empty name":       "agent_ca_configmap: /ca.crt\n",
+		"ca empty key":        "agent_ca_configmap: internal-ca/\n",
+		"ca bad key":          "agent_ca_configmap: internal-ca/a b\n",
+		"ca nested key":       "agent_ca_configmap: internal-ca/a/b\n",
+		"ca dotdot key":       "agent_ca_configmap: internal-ca/..\n",
 	} {
 		body := agentYAML
 		key := extra[:strings.Index(extra, ":")]

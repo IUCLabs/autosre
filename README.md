@@ -103,6 +103,7 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `agent_api_url` | `AUTOSRE_AGENT_API_URL` | unset; the autosre API base URL the agent calls |
 | `agent_token_secret` | `AUTOSRE_AGENT_TOKEN_SECRET` | unset; Secret in the pod's namespace whose `token` key is `agent_actor`'s API token |
 | `agent_cpu_request`, `agent_memory_request`, `agent_cpu_limit`, `agent_memory_limit` | `AUTOSRE_AGENT_CPU_REQUEST`, ... | `250m`, `512Mi`, `1`, `1Gi`; the agent container's resources |
+| `agent_ca_configmap` | `AUTOSRE_AGENT_CA_CONFIGMAP` | unset (no change); `<configmap>` or `<configmap>/<key>` (key defaults to `ca.crt`), a ConfigMap in the pod's namespace holding an extra PEM CA bundle the agent trusts in addition to its image's own roots; see [trusting an extra CA](#trusting-an-extra-ca) |
 | `ccproxy_image` | `AUTOSRE_CCPROXY_IMAGE` | unset; the init container image that runs `ccproxy key install /ccproxy` |
 | `ccproxy_url`, `ccproxy_role` | `AUTOSRE_CCPROXY_URL`, `AUTOSRE_CCPROXY_ROLE` | unset; the agent's `CCPROXY_URL` and `CCPROXY_ROLE` |
 | `ccproxy_vault_addr` | `AUTOSRE_CCPROXY_VAULT_ADDR` | unset; the agent's `VAULT_ADDR` (https) |
@@ -132,6 +133,19 @@ With `agent_image` set, the leader runs each investigation as a Kubernetes Job i
 Only automatic runs get Jobs: a run `agent_actor` posts through the API with its own token is never adopted, and it counts as the incident's run. While the last Job create failed, no new incident is queued; queued runs are retried, and once none is left the leader dry-runs a create each pass until one succeeds. `autosre_agent_jobs_created_total` counts only Jobs the controller created, not ones it found already there.
 
 The Job has `backoffLimit: 0`, `activeDeadlineSeconds` from `agent_timeout`, `ttlSecondsAfterFinished: 3600`, labels `autosre/run-id` and `autosre/incident`, a non-root read-only pod with all capabilities dropped and `RuntimeDefault` seccomp, and emptyDirs at `/tmp` (`HOME`) and `/ccproxy`. Its init container copies ccproxy into `/ccproxy`; the agent runs `autosre agent investigate` with `AUTOSRE_RUN_ID`, `AUTOSRE_INCIDENT_REF`, `AUTOSRE_API_URL`, `AUTOSRE_TOKEN` (from the Secret), `AUTOSRE_LLM_COMMAND=["/ccproxy/ccproxy","key","exec","--","claude","-p","--output-format","json"]` and the `llm_*` settings.
+
+#### Trusting an extra CA
+
+For services behind a private CA, set `agent_ca_configmap` instead of building the CA into the image. The agent container (not the init container, which needs no network) then mounts that ConfigMap key read-only as `/etc/autosre/ca/ca.crt` (mode `0444`) and gets:
+
+- `NODE_EXTRA_CA_CERTS=/etc/autosre/ca/ca.crt`, which Claude Code adds to its built-in roots;
+- `SSL_CERT_DIR=/etc/ssl/certs:/etc/pki/tls/certs:/etc/autosre/ca`, for Go programs such as autosre and ccproxy. Go still loads the image's system bundle file and reads every certificate in these directories, skipping any that do not exist; the first two are Go's default Linux directories, listed because the variable replaces them.
+
+The image's own trust store stays in effect: the extra CA is additive and replaces no public roots. A missing ConfigMap or key keeps the pod from starting, so the run fails rather than running without it. For example:
+
+```sh
+kubectl -n autosre create configmap internal-ca --from-file=ca.crt=internal-ca.pem
+```
 
 autosre's service account needs `batch/jobs` list, create (also used for the dry-run) and delete in its namespace.
 

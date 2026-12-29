@@ -34,6 +34,11 @@ const JobPrefix = "autosre-"
 const (
 	ccproxyDir = "/ccproxy"
 	tmpDir     = "/tmp"
+	// CADir holds the extra CA bundle as CAFile when Spec.CAConfigMap is set.
+	CADir  = "/etc/autosre/ca"
+	CAFile = "ca.crt"
+	// systemCertDirs are Go's default Linux cert directories, kept because SSL_CERT_DIR replaces that list; missing ones are skipped.
+	systemCertDirs = "/etc/ssl/certs:/etc/pki/tls/certs"
 	// nonRootID is distroless's nonroot user, so runAsNonRoot holds whatever USER the images name.
 	nonRootID = 65532
 	// TTLAfterFinished keeps a finished Job's pod logs readable for an hour.
@@ -60,6 +65,10 @@ type Spec struct {
 	VaultK8sMount   string
 	VaultK8sRole    string
 	CCProxyOIDCRole string
+
+	// CAConfigMap, when set, mounts CAKey of that ConfigMap as an extra trusted CA bundle alongside the system roots.
+	CAConfigMap string
+	CAKey       string
 
 	LLMModel        string
 	LLMTimeout      time.Duration
@@ -119,6 +128,26 @@ func (s Spec) Job(runID, ref string) *batchv1.Job {
 		corev1.EnvVar{Name: "DISABLE_UPDATES", Value: "1"},
 		corev1.EnvVar{Name: "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", Value: "1"},
 	)
+	mounts := []corev1.VolumeMount{
+		{Name: "tmp", MountPath: tmpDir},
+		{Name: "ccproxy", MountPath: ccproxyDir, ReadOnly: true},
+	}
+	volumes := []corev1.Volume{
+		{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse("1Gi"))}}},
+		{Name: "ccproxy", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse("128Mi"))}}},
+	}
+	if s.CAConfigMap != "" {
+		env = append(env,
+			corev1.EnvVar{Name: "NODE_EXTRA_CA_CERTS", Value: CADir + "/" + CAFile},
+			corev1.EnvVar{Name: "SSL_CERT_DIR", Value: systemCertDirs + ":" + CADir},
+		)
+		mounts = append(mounts, corev1.VolumeMount{Name: "ca", MountPath: CADir, ReadOnly: true})
+		volumes = append(volumes, corev1.Volume{Name: "ca", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: s.CAConfigMap},
+			Items:                []corev1.KeyToPath{{Key: s.CAKey, Path: CAFile}},
+			DefaultMode:          ptr.To(int32(0o444)),
+		}}})
+	}
 	return &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: JobName(runID), Namespace: s.Namespace, Labels: labels},
 		Spec: batchv1.JobSpec{
@@ -155,15 +184,9 @@ func (s Spec) Job(runID, ref string) *batchv1.Job {
 						Env:             env,
 						Resources:       s.Resources,
 						SecurityContext: containerSecurity(),
-						VolumeMounts: []corev1.VolumeMount{
-							{Name: "tmp", MountPath: tmpDir},
-							{Name: "ccproxy", MountPath: ccproxyDir, ReadOnly: true},
-						},
+						VolumeMounts:    mounts,
 					}},
-					Volumes: []corev1.Volume{
-						{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse("1Gi"))}}},
-						{Name: "ccproxy", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse("128Mi"))}}},
-					},
+					Volumes: volumes,
 				},
 			},
 		},

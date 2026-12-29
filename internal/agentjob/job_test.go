@@ -125,6 +125,52 @@ func TestJobSpec(t *testing.T) {
 	}
 }
 
+func TestJobSpecCA(t *testing.T) {
+	plain := testSpec().Job("run-1", "inc-00000000000000aa").Spec.Template.Spec
+	for _, v := range plain.Volumes {
+		if v.Name == "ca" {
+			t.Fatal("ca volume without agent_ca_configmap")
+		}
+	}
+	for _, k := range []string{"NODE_EXTRA_CA_CERTS", "SSL_CERT_DIR"} {
+		if _, ok := envMap(t, plain.Containers[0])[k]; ok {
+			t.Errorf("%s set without agent_ca_configmap", k)
+		}
+	}
+
+	s := testSpec()
+	s.CAConfigMap, s.CAKey = "internal-ca", "bundle.pem"
+	p := s.Job("run-1", "inc-00000000000000aa").Spec.Template.Spec
+	var ca *corev1.Volume
+	for i := range p.Volumes {
+		if p.Volumes[i].Name == "ca" {
+			ca = &p.Volumes[i]
+		}
+	}
+	if ca == nil || ca.ConfigMap == nil || ca.ConfigMap.Name != "internal-ca" || *ca.ConfigMap.DefaultMode != 0o444 ||
+		len(ca.ConfigMap.Items) != 1 || ca.ConfigMap.Items[0] != (corev1.KeyToPath{Key: "bundle.pem", Path: "ca.crt"}) {
+		t.Fatalf("ca volume %+v", ca)
+	}
+	main := p.Containers[0]
+	var mount *corev1.VolumeMount
+	for i := range main.VolumeMounts {
+		if main.VolumeMounts[i].Name == "ca" {
+			mount = &main.VolumeMounts[i]
+		}
+	}
+	if mount == nil || mount.MountPath != "/etc/autosre/ca" || !mount.ReadOnly || mount.SubPath != "" {
+		t.Fatalf("ca mount %+v", mount)
+	}
+	env := envMap(t, main)
+	if env["NODE_EXTRA_CA_CERTS"].Value != "/etc/autosre/ca/ca.crt" || env["SSL_CERT_DIR"].Value != "/etc/ssl/certs:/etc/pki/tls/certs:/etc/autosre/ca" {
+		t.Fatalf("ca env %+v %+v", env["NODE_EXTRA_CA_CERTS"], env["SSL_CERT_DIR"])
+	}
+	init := p.InitContainers[0]
+	if len(init.VolumeMounts) != 1 || len(init.Env) != 0 {
+		t.Fatalf("init container must not see the CA: %+v", init)
+	}
+}
+
 func TestResources(t *testing.T) {
 	if _, err := Resources("250m", "512Mi", "1", "1Gi"); err != nil {
 		t.Fatal(err)
