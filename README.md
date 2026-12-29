@@ -58,6 +58,12 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `storm_window` | `AUTOSRE_STORM_WINDOW` | `10m` (`1m` to `24h`); see [Storm limits](#storm-limits) |
 | `storm_rule_limit` | `AUTOSRE_STORM_RULE_LIMIT` | `5` (1 to `storm_global_limit`); new incidents per `alertname` in any `storm_window` |
 | `storm_global_limit` | `AUTOSRE_STORM_GLOBAL_LIMIT` | `20` (1 to 10000); new incidents overall in any `storm_window` |
+| `group_enabled` | `AUTOSRE_GROUP_ENABLED` | `false`; turns on [incident grouping](#incident-grouping) (not wired up yet) |
+| `group_ignore_labels` | `AUTOSRE_GROUP_IGNORE_LABELS` (comma-separated) | `instance, host, hostname, node, pod, container, endpoint`; label names left out of the default group key; never `alertname` |
+| `group_rules` | `AUTOSRE_GROUP_RULES` (JSON object) | empty; `alertname` to a rule with exactly one of `by: [labels]`, `ignore: [labels]` (added to `group_ignore_labels`) or `disabled: true` |
+| `group_join_window` | `AUTOSRE_GROUP_JOIN_WINDOW` | `24h` (`1m` to `168h`); how long a group takes new incidents |
+| `group_max_size` | `AUTOSRE_GROUP_MAX_SIZE` | `100` (2 to 10000); most incidents in one group |
+| `group_settle` | `AUTOSRE_GROUP_SETTLE` | `2m` (`1s` to `1h`); wait after a group opens so its first members land together |
 | `github_app_id` | `AUTOSRE_GITHUB_APP_ID` | empty (GitHub provider off; with no provider the writer and API are off); the App's numeric ID or client ID |
 | `github_installation_id` | `AUTOSRE_GITHUB_INSTALLATION_ID` | unset; required with `github_app_id` |
 | `github_private_key_file` | `AUTOSRE_GITHUB_PRIVATE_KEY_FILE` | unset; path to the App's PEM key |
@@ -250,6 +256,16 @@ Every replica runs an incident processor that, each `incident_interval`, claims 
 | `autosre_incidents_resolved_total` | - (includes `closed` incidents still firing that the next episode resolved; per replica and reset on restart, so use the gauges for current counts) |
 | `autosre_incidents_processing_errors_total` | `stage` (`batch`: nothing committed; `fingerprint`: one fingerprint's rows left pending) |
 | `autosre_incidents_inbox_rows_processed_total` | `outcome` (`ignored`, `attached`, `opened`, `reopened`, `resolved`, `opened_resolved`, `reopened_resolved`, `refired_wont_fix`, `refired_wont_fix_resolved`) |
+
+### Incident grouping
+
+Not wired up yet: these keys are validated but nothing groups incidents. An alert's group key is the hex sha256 of its `alertname` and the sorted `name=value` pairs of its group-by labels (each field length-prefixed, so no two label sets encode alike; an empty label counts as absent). The group-by labels come from the first of:
+
+1. `group_rules[alertname]`: `by` lists them, `ignore` adds to `group_ignore_labels`, `disabled` never groups the alert.
+2. The rule's `sre_group_by` annotation: comma-separated label names (spaces allowed), or `none` to never group. An invalid list is ignored for the default.
+3. Every label but `group_ignore_labels`, so `HostPackageUpdatesFailing` on 35 hosts, differing only in `host`, is one group.
+
+An alert without `alertname` is never grouped, and different alertnames never share a key.
 
 ### Storm limits
 

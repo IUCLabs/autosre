@@ -22,6 +22,7 @@ import (
 
 	"github.com/IUCLabs/autosre/internal/agentjob"
 	"github.com/IUCLabs/autosre/internal/auth"
+	"github.com/IUCLabs/autosre/internal/incident"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/issue/provider/github"
 	"github.com/IUCLabs/autosre/internal/leader"
@@ -57,6 +58,13 @@ type Config struct {
 	StormWindow      time.Duration `yaml:"storm_window"`
 	StormRuleLimit   int           `yaml:"storm_rule_limit"`
 	StormGlobalLimit int           `yaml:"storm_global_limit"`
+	// GroupEnabled turns on incident grouping; group_rules[alertname] beats the sre_group_by annotation, which beats all labels but GroupIgnoreLabels.
+	GroupEnabled      bool                          `yaml:"group_enabled"`
+	GroupIgnoreLabels []string                      `yaml:"group_ignore_labels"`
+	GroupRules        map[string]incident.GroupRule `yaml:"group_rules"`
+	GroupJoinWindow   time.Duration                 `yaml:"group_join_window"`
+	GroupMaxSize      int                           `yaml:"group_max_size"`
+	GroupSettle       time.Duration                 `yaml:"group_settle"`
 
 	// GitHubAppID (app or client ID) enables the issue writer; the installation and a private key must then be set too.
 	GitHubAppID          string `yaml:"github_app_id"`
@@ -206,6 +214,11 @@ func Default() Config {
 		StormRuleLimit:   5,
 		StormGlobalLimit: 20,
 
+		GroupIgnoreLabels: slices.Clone(incident.DefaultGroupIgnoreLabels),
+		GroupJoinWindow:   24 * time.Hour,
+		GroupMaxSize:      100,
+		GroupSettle:       2 * time.Minute,
+
 		GitHubAPIURL:      "https://api.github.com",
 		GitHubTimeout:     10 * time.Second,
 		IssueAllowedRepos: map[string][]string{"github": {"IUCLabs/argocd-apps"}},
@@ -332,6 +345,9 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	if err := applyAgentEnv(cfg, lookup); err != nil {
 		return err
 	}
+	if err := applyGroupEnv(cfg, lookup); err != nil {
+		return err
+	}
 	for name, dst := range map[string]*int{
 		"STORM_RULE_LIMIT":       &cfg.StormRuleLimit,
 		"STORM_GLOBAL_LIMIT":     &cfg.StormGlobalLimit,
@@ -432,6 +448,41 @@ func applyAgentEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		"AGENT_INTERVAL":         &cfg.AgentInterval,
 		"AGENT_TIMEOUT":          &cfg.AgentTimeout,
 		"AGENT_MAX_INCIDENT_AGE": &cfg.AgentMaxIncidentAge,
+	} {
+		if err := envDuration(lookup, name, dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyGroupEnv reads AUTOSRE_GROUP_RULES as a JSON object, since rules nest.
+func applyGroupEnv(cfg *Config, lookup func(string) (string, bool)) error {
+	if v, ok := lookup(EnvPrefix + "GROUP_ENABLED"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid %sGROUP_ENABLED: %w", EnvPrefix, err)
+		}
+		cfg.GroupEnabled = b
+	}
+	if v, ok := lookup(EnvPrefix + "GROUP_IGNORE_LABELS"); ok && v != "" {
+		cfg.GroupIgnoreLabels = splitList(v)
+	}
+	if v, ok := lookup(EnvPrefix + "GROUP_RULES"); ok && strings.TrimSpace(v) != "" {
+		var rules map[string]incident.GroupRule
+		dec := json.NewDecoder(strings.NewReader(v))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&rules); err != nil {
+			return fmt.Errorf("invalid %sGROUP_RULES: want a JSON object of alertname to rule: %w", EnvPrefix, err)
+		}
+		cfg.GroupRules = rules
+	}
+	if err := envInt(lookup, "GROUP_MAX_SIZE", &cfg.GroupMaxSize); err != nil {
+		return err
+	}
+	for name, dst := range map[string]*time.Duration{
+		"GROUP_JOIN_WINDOW": &cfg.GroupJoinWindow,
+		"GROUP_SETTLE":      &cfg.GroupSettle,
 	} {
 		if err := envDuration(lookup, name, dst); err != nil {
 			return err
@@ -608,6 +659,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateIncidents(); err != nil {
+		return err
+	}
+	if err := c.validateGroups(); err != nil {
 		return err
 	}
 	if err := c.validateLeader(); err != nil {
@@ -1032,6 +1086,48 @@ func (c Config) validateIncidents() error {
 	}
 	if c.StormRuleLimit < 1 || c.StormRuleLimit > c.StormGlobalLimit {
 		return fmt.Errorf("storm_rule_limit must be 1 to storm_global_limit (%d), got %d", c.StormGlobalLimit, c.StormRuleLimit)
+	}
+	return nil
+}
+
+const (
+	minGroupJoinWindow = time.Minute
+	maxGroupJoinWindow = 7 * 24 * time.Hour
+	maxGroupSize       = 10000
+	maxGroupSettle     = time.Hour
+	maxGroupRules      = 1000
+)
+
+// GroupConfig is what incident group key derivation needs.
+func (c Config) GroupConfig() incident.GroupConfig {
+	return incident.GroupConfig{IgnoreLabels: c.GroupIgnoreLabels, Rules: c.GroupRules}
+}
+
+func (c Config) validateGroups() error {
+	for i, l := range c.GroupIgnoreLabels {
+		if !incident.ValidLabelName(l) || l == "alertname" {
+			return fmt.Errorf("group_ignore_labels[%d] must be a label name other than alertname, got %q", i, l)
+		}
+	}
+	if len(c.GroupRules) > maxGroupRules {
+		return fmt.Errorf("group_rules may hold at most %d rules", maxGroupRules)
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.GroupRules)) {
+		if strings.TrimSpace(name) == "" {
+			return errors.New("group_rules keys must be alertnames")
+		}
+		if err := c.GroupRules[name].Validate(); err != nil {
+			return fmt.Errorf("group_rules[%s]: %w", name, err)
+		}
+	}
+	if c.GroupJoinWindow < minGroupJoinWindow || c.GroupJoinWindow > maxGroupJoinWindow {
+		return fmt.Errorf("group_join_window must be between %s and %s, got %s", minGroupJoinWindow, maxGroupJoinWindow, c.GroupJoinWindow)
+	}
+	if c.GroupMaxSize < 2 || c.GroupMaxSize > maxGroupSize {
+		return fmt.Errorf("group_max_size must be 2 to %d, got %d", maxGroupSize, c.GroupMaxSize)
+	}
+	if c.GroupSettle < minDuration || c.GroupSettle > maxGroupSettle {
+		return fmt.Errorf("group_settle must be between %s and %s, got %s", minDuration, maxGroupSettle, c.GroupSettle)
 	}
 	return nil
 }
