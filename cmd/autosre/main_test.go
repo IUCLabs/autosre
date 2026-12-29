@@ -119,7 +119,7 @@ func TestNewIncidentAPI(t *testing.T) {
 		return 0
 	}
 	srv := server.New(server.Options{Log: log})
-	if err := newIncidentAPI(tokensFor(t, config.Default()), &pgfake.DB{}, nil, nil, srv, log); err != nil {
+	if err := newIncidentAPI(config.Default(), tokensFor(t, config.Default()), &pgfake.DB{}, nil, nil, srv, log); err != nil {
 		t.Fatal(err)
 	}
 	if code := get(srv); code != http.StatusNotFound {
@@ -129,7 +129,7 @@ func TestNewIncidentAPI(t *testing.T) {
 	cfg.APIActors = []config.APIActor{{Name: "ben", Class: "human", Approver: true}}
 	cfg.APIActorTokens = map[string]string{"ben": "0123456789abcdef-ben"}
 	srv = server.New(server.Options{Log: log})
-	if err := newIncidentAPI(tokensFor(t, cfg), &pgfake.DB{}, nil, nil, srv, log); err != nil {
+	if err := newIncidentAPI(cfg, tokensFor(t, cfg), &pgfake.DB{}, nil, nil, srv, log); err != nil {
 		t.Fatal(err)
 	}
 	if code := get(srv); code != http.StatusUnauthorized {

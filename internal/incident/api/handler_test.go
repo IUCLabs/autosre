@@ -118,6 +118,11 @@ func newFixture(t *testing.T, state string) *fixture {
 
 func newFixtureWith(t *testing.T, state string, users auth.UserVerifier) *fixture {
 	t.Helper()
+	return newFixtureOpts(t, state, users, nil)
+}
+
+func newFixtureOpts(t *testing.T, state string, users auth.UserVerifier, opts func(*Options)) *fixture {
+	t.Helper()
 	tokens, err := auth.NewTokens(map[string]auth.Actor{
 		approverTok: {Name: "ben", Class: auth.ClassHuman, Approver: true},
 		humanTok:    {Name: "sam", Class: auth.ClassHuman},
@@ -135,7 +140,11 @@ func newFixtureWith(t *testing.T, state string, users auth.UserVerifier) *fixtur
 		issues:  &memIssues{},
 		metrics: NewMetrics(prometheus.NewRegistry()),
 	}
-	h, err := NewHandler(Options{Tokens: tokens, Store: f.store, Issues: f.issues, Targets: testTargets(t), Metrics: f.metrics, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: func() time.Time { return clock }})
+	o := Options{Tokens: tokens, Store: f.store, Issues: f.issues, Targets: testTargets(t), Metrics: f.metrics, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: func() time.Time { return clock }}
+	if opts != nil {
+		opts(&o)
+	}
+	h, err := NewHandler(o)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -29,6 +29,8 @@ AUTOSRE_DATABASE_URL=postgres://autosre:...@localhost:5432/autosre?sslmode=disab
 | `POST /api/v1/incidents/{ref}/runs` | Start an investigation run or report its status ([Investigation API](#investigation-api)). |
 | `POST /api/v1/incidents/{ref}/findings` | Add a finding to an incident, under a run or not. |
 | `POST /api/v1/incidents/{ref}/recommendations` | Record a run's one triage recommendation; it never moves the incident. |
+| `GET /api/v1/agent/queue` | The agent queue: incidents waiting for an automatic run, open runs and recent ones ([Agent queue API](#agent-queue-api)); `404` while investigation Jobs are off. |
+| `POST /api/v1/agent/queue/moves` | Move an incident in the agent queue, or return it to the automatic order; human approvers only. |
 
 On SIGTERM the server fails readiness but keeps serving for `shutdown_delay`, so probes see the 503 and the Service drops the pod before the listener closes; it then drains in-flight requests for up to `shutdown_timeout`. A second SIGTERM or SIGINT exits immediately. Set the pod's `terminationGracePeriodSeconds` above `shutdown_delay` + `shutdown_timeout`.
 
@@ -178,7 +180,7 @@ oidc_user_group: akP-autosre-user
 oidc_approver_group: akP-autosre-approver
 ```
 
-- A delegate token alone reads nothing: a read (`GET` endpoints) without a user token is refused `401`, and a write (`POST` triage or issue) without one `403`. Reads and writes verify the user token the same way and need a user in `oidc_user_group`; only a triage move to `will_fix` or `wont_fix` also needs `oidc_approver_group`. autosre verifies the user token itself: an asymmetric signature (RS, PS, ES or EdDSA; `none` and HMAC are refused whatever the issuer advertises) against the issuer's JWKS, `iss` equal to `oidc_issuer_url`, `aud` containing `oidc_audience`, a non-empty `sub`, and `exp` and `nbf` each with 30s leeway. Discovery happens on first use and a failed one is retried after 10s; the JWKS is cached and refetched when a token names a key it does not hold, at most once every 10s, so a key rotated in less than 10s after the last fetch is accepted once that window passes. A bad token is `401`; a user outside `oidc_user_group` is `403`; an issuer whose discovery or JWKS cannot be fetched is `503`.
+- A delegate token alone reads nothing: a read (`GET` endpoints) without a user token is refused `401`, and a write (`POST` triage or issue) without one `403`. Reads and writes verify the user token the same way and need a user in `oidc_user_group`; only a triage move to `will_fix` or `wont_fix` and an [agent queue](#agent-queue-api) move also need `oidc_approver_group`. autosre verifies the user token itself: an asymmetric signature (RS, PS, ES or EdDSA; `none` and HMAC are refused whatever the issuer advertises) against the issuer's JWKS, `iss` equal to `oidc_issuer_url`, `aud` containing `oidc_audience`, a non-empty `sub`, and `exp` and `nbf` each with 30s leeway. Discovery happens on first use and a failed one is retried after 10s; the JWKS is cached and refetched when a token names a key it does not hold, at most once every 10s, so a key rotated in less than 10s after the last fetch is accepted once that window passes. A bad token is `401`; a user outside `oidc_user_group` is `403`; an issuer whose discovery or JWKS cannot be fetched is `503`.
 - The verified user becomes the actor: class `human`, name from `preferred_username` (else `email`, only when `email_verified` is `true`), `approver` only when the groups claim holds `oidc_approver_group`. A user whose name matches, ignoring case, any `api_actors` name, `api` or `autosre` is refused `403`, so a delegated call cannot be recorded as a static actor's. Nothing else in the request names the actor.
 - Triage by a delegated user records that name and class `human`, plus the delegate in `via` and the token's `sub` in `subject`, on both the `incident_events` row and the incident (`triage_via`, `triage_subject`, shown in the API when set); logs add `via=<delegate>`. Direct callers leave both empty.
 - Any other token's `X-Autosre-User-Token` header is ignored: static `human` and `llm` actors keep their configured identity.
@@ -382,6 +384,45 @@ An investigator (an `llm` [API actor](#api-actors)) or a person (a `human` token
 | `409` | the run status would move backwards or start finished, or the run has finished; the run already has a recommendation; an `llm` hit its 50-run or 200-finding cap |
 | `415` | `Content-Type` is not `application/json` |
 | `503` | the store failed, or a delegate's user token could not be checked because the issuer is unreachable |
+
+### Agent queue API
+
+Mounted with the [triage API](#triage-api); both endpoints answer `404` unless `agent_image` is set, and use the same `agent_max_incident_age` as the [Job controller](#investigation-jobs).
+
+`GET /api/v1/agent/queue` takes any API token, as the incident list does, and reads in one read-only snapshot:
+
+```json
+{"version": 12, "can_reorder": true, "max_concurrent": 3,
+ "waiting": [{"ref": "inc-4f1c09a2b7d3e816", "alertname": "DiskFull", "severity": "critical", "created_at": "...", "pinned": true, "position": 1},
+             {"ref": "inc-0b2e7d1c9a4f3e85", "alertname": "PodCrashLooping", "created_at": "...", "pinned": false}],
+ "waiting_truncated": false,
+ "running": [{"ref": "inc-...", "run_id": "auto-...", "status": "running", "created_at": "...", "job_started": true, "job": "autosre-auto-..."}],
+ "recent": [{"ref": "inc-...", "run_id": "auto-...", "status": "failed", "error": "...", "updated_at": "..."}]}
+```
+
+`waiting` is in the order runs are queued, at most 200 (`waiting_truncated` past that); `position` is an incident's place among the pinned ones and absent when it is ordered automatically. `running` are open automatic runs oldest first, with the Job name once it was created; `recent` are automatic runs that finished in the last 24 hours, newest first, at most 20. `can_reorder` is whether the caller may move incidents: a `human` approver, or a delegate whose verified user is in `oidc_approver_group`.
+
+`POST /api/v1/agent/queue/moves` with `Content-Type: application/json` and one JSON object of at most 16 KiB:
+
+```json
+{"ref": "inc-0b2e7d1c9a4f3e85", "before": "inc-4f1c09a2b7d3e816", "expected_version": 12}
+{"ref": "inc-0b2e7d1c9a4f3e85", "before": "", "expected_version": 12}
+{"ref": "inc-0b2e7d1c9a4f3e85", "unpin": true, "expected_version": 12}
+```
+
+The first puts `ref` in front of `before`, the second puts it last, both pinning it and everything above it; the third returns it to the automatic order (`before` is refused with `unpin`). `expected_version` is the `version` of the read the move was made from. The response is `200` `{"changed", "version", "queue"}` with the queue read after the move (`queue` is absent if that read failed; the move is stored). Unpinning an incident that was not pinned returns `"changed": false`.
+
+| Response | When |
+| --- | --- |
+| `400` `{"error", "field"}` | not one JSON object of these fields (including anything after it), a field of the wrong type, `ref` or `before` not an `inc-` ref, `expected_version` missing or negative, `before` with `unpin` |
+| `401` | missing or unknown token, or a delegate's user token failed verification |
+| `403` | the caller is not a human approver: a non-approver, an `llm` or `system` actor, or a delegate without an approver user token |
+| `404` | investigation Jobs are off |
+| `409` `{"field": "expected_version"}` | the queue changed since `expected_version`, or `ref` or `before` is no longer waiting; read it again |
+| `415` | `Content-Type` is not `application/json` |
+| `503` | the store failed, or a delegate's user token could not be checked |
+
+`autosre_agent_queue_requests_total` counts requests by `endpoint` (`read`, `move`, `unpin`) and `outcome`.
 
 ### Incident links
 

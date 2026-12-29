@@ -196,7 +196,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := newIncidentAPI(tokens, pool, targets, reads, srv, log); err != nil {
+	if err := newIncidentAPI(cfg, tokens, pool, targets, reads, srv, log); err != nil {
 		return err
 	}
 	if writer == nil {
@@ -327,21 +327,28 @@ func newAgentJobs(cfg config.Config, db incident.Beginner, reg prometheus.Regist
 	})
 }
 
-// newIncidentAPI mounts the incident list, detail and triage endpoints when any api token is set; targets is nil with no provider.
-func newIncidentAPI(tokens *auth.Tokens, db incident.Beginner, targets *issue.Targets, reads *dbread.Gate, srv *server.Server, log *slog.Logger) error {
+// newIncidentAPI mounts the incident list, detail, triage and agent queue endpoints when any api token is set; targets is nil
+// with no provider, and the agent queue answers 404 while investigation Jobs are off.
+func newIncidentAPI(cfg config.Config, tokens *auth.Tokens, db incident.Beginner, targets *issue.Targets, reads *dbread.Gate,
+	srv *server.Server, log *slog.Logger) error {
 	if tokens.Len() == 0 {
 		log.Warn("incident api disabled: no api tokens are set")
 		return nil
 	}
-	h, err := incidentapi.NewHandler(incidentapi.Options{
+	store := incident.NewTriageStore(db)
+	opts := incidentapi.Options{
 		Tokens:  tokens,
-		Store:   incident.NewTriageStore(db),
+		Store:   store,
 		Issues:  issue.NewPGStore(db),
 		Targets: targets,
 		Reads:   reads,
 		Metrics: incidentapi.NewMetrics(srv.Registry()),
 		Log:     log,
-	})
+	}
+	if cfg.AgentEnabled() {
+		opts.Queue, opts.AgentMaxIncidentAge, opts.AgentMaxConcurrent = store, cfg.AgentMaxIncidentAge, cfg.AgentMaxConcurrent
+	}
+	h, err := incidentapi.NewHandler(opts)
 	if err != nil {
 		return err
 	}
