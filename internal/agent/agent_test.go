@@ -25,6 +25,7 @@ const (
 
 type fakeAPI struct {
 	detail      incidentapi.DetailResponse
+	afterRec    *incidentapi.DetailResponse
 	getErr      error
 	runErr      map[string]error
 	recErr      error
@@ -40,6 +41,9 @@ type fakeAPI struct {
 func (f *fakeAPI) Incident(ctx context.Context, ref string) (incidentapi.DetailResponse, error) {
 	if ref != testRef {
 		return incidentapi.DetailResponse{}, &apiclient.APIError{Status: http.StatusNotFound}
+	}
+	if f.afterRec != nil && len(f.recs) > 0 {
+		return *f.afterRec, f.getErr
 	}
 	return f.detail, f.getErr
 }
@@ -208,14 +212,15 @@ func TestInvestigateMarksRunFailed(t *testing.T) {
 		r    *fakeRunner
 		want string
 	}{
-		"model error":       {&fakeAPI{detail: detail(incident.RunQueued)}, &fakeRunner{err: fmt.Errorf("%w: stopped at $1.0000", llm.ErrOverBudget)}, "over budget"},
-		"no rationale":      {&fakeAPI{detail: detail(incident.RunQueued)}, &fakeRunner{answer: `{"findings":[],"recommendation":{"state":"needs_info","duplicate_of":"","rationale":" ","confidence":"low"}}`}, "rationale"},
-		"finding refused":   {&fakeAPI{detail: detail(incident.RunQueued), findingErr: &apiclient.APIError{Status: 400, Field: "text"}}, &fakeRunner{answer: goodAnswer}, "write finding"},
-		"read fails":        {&fakeAPI{getErr: errors.New("connection refused")}, &fakeRunner{answer: rec}, "read incident"},
-		"start refused":     {&fakeAPI{detail: detail(incident.RunQueued), runErr: map[string]error{incident.RunRunning: &apiclient.APIError{Status: 403}}}, &fakeRunner{answer: rec}, "start run"},
-		"other conflict":    {&fakeAPI{detail: detail(incident.RunQueued), recErr: conflict}, &fakeRunner{answer: rec}, "write recommendation"},
-		"finish fails":      {&fakeAPI{detail: detail(incident.RunQueued), runErr: map[string]error{incident.RunSucceeded: errors.New("timeout")}}, &fakeRunner{answer: rec}, "finish run"},
-		"run starts absent": {&fakeAPI{detail: detail("")}, &fakeRunner{err: llm.ErrTimeout}, "timed out"},
+		"model error":        {&fakeAPI{detail: detail(incident.RunQueued)}, &fakeRunner{err: fmt.Errorf("%w: stopped at $1.0000", llm.ErrOverBudget)}, "over budget"},
+		"no rationale":       {&fakeAPI{detail: detail(incident.RunQueued)}, &fakeRunner{answer: `{"findings":[],"recommendation":{"state":"needs_info","duplicate_of":"","rationale":" ","confidence":"low"}}`}, "rationale"},
+		"finding refused":    {&fakeAPI{detail: detail(incident.RunQueued), findingErr: &apiclient.APIError{Status: http.StatusForbidden}}, &fakeRunner{answer: goodAnswer}, "write finding"},
+		"finding store busy": {&fakeAPI{detail: detail(incident.RunQueued), findingErr: &apiclient.APIError{Status: http.StatusServiceUnavailable}}, &fakeRunner{answer: goodAnswer}, "write finding"},
+		"read fails":         {&fakeAPI{getErr: errors.New("connection refused")}, &fakeRunner{answer: rec}, "read incident"},
+		"start refused":      {&fakeAPI{detail: detail(incident.RunQueued), runErr: map[string]error{incident.RunRunning: &apiclient.APIError{Status: 403}}}, &fakeRunner{answer: rec}, "start run"},
+		"other conflict":     {&fakeAPI{detail: detail(incident.RunQueued), recErr: conflict}, &fakeRunner{answer: rec}, "write recommendation"},
+		"finish fails":       {&fakeAPI{detail: detail(incident.RunQueued), runErr: map[string]error{incident.RunSucceeded: errors.New("timeout")}}, &fakeRunner{answer: rec}, "finish run"},
+		"run starts absent":  {&fakeAPI{detail: detail("")}, &fakeRunner{err: llm.ErrTimeout}, "timed out"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := Investigate(context.Background(), opts(c.api, c.r))
@@ -270,10 +275,42 @@ func TestInvestigateFinishedRuns(t *testing.T) {
 func TestInvestigateAcceptsOwnEarlierRecommendation(t *testing.T) {
 	d := detail(incident.RunRunning)
 	d.Recommendations = []incident.Recommendation{{RunID: testRunID, State: "needs_info"}}
-	api := &fakeAPI{detail: d, recErr: &apiclient.APIError{Status: http.StatusConflict}}
+	api := &fakeAPI{detail: detail(incident.RunRunning), afterRec: &d, recErr: &apiclient.APIError{Status: http.StatusConflict}}
 	ans := `{"findings":[],"recommendation":{"state":"needs_info","duplicate_of":"","rationale":"r","confidence":"low"}}`
 	if err := Investigate(context.Background(), opts(api, &fakeRunner{answer: ans})); err != nil || api.statuses() != "running,succeeded" {
 		t.Fatalf("%v %s", err, api.statuses())
+	}
+}
+
+func TestInvestigateRetryAfterRecommendationOnlyFinishes(t *testing.T) {
+	for _, status := range []string{incident.RunRunning, incident.RunQueued} {
+		d := detail(status)
+		d.Recommendations = []incident.Recommendation{{RunID: "inv-other", State: "will_fix"}, {RunID: testRunID, State: "needs_info"}}
+		api := &fakeAPI{detail: d}
+		r := &fakeRunner{answer: goodAnswer}
+		if err := Investigate(context.Background(), opts(api, r)); err != nil {
+			t.Fatalf("%s: %v", status, err)
+		}
+		if r.prompt != "" || len(api.findings) != 0 || len(api.recs) != 0 || api.statuses() != "succeeded" {
+			t.Fatalf("%s: prompt=%t findings=%d recs=%d statuses=%s", status, r.prompt != "", len(api.findings), len(api.recs), api.statuses())
+		}
+	}
+	d := detail(incident.RunRunning)
+	d.Recommendations = []incident.Recommendation{{RunID: testRunID, State: "needs_info"}}
+	api := &fakeAPI{detail: d, runErr: map[string]error{incident.RunSucceeded: errors.New("timeout")}}
+	if err := Investigate(context.Background(), opts(api, &fakeRunner{answer: goodAnswer})); err == nil || !strings.Contains(err.Error(), "finish run") ||
+		api.statuses() != "succeeded,failed" {
+		t.Fatalf("finish fails: %v %s", err, api.statuses())
+	}
+}
+
+func TestInvestigateDropsRefusedFinding(t *testing.T) {
+	api := &fakeAPI{detail: detail(incident.RunQueued), findingErr: &apiclient.APIError{Status: http.StatusBadRequest, Field: "body", Message: "is too large"}}
+	if err := Investigate(context.Background(), opts(api, &fakeRunner{answer: goodAnswer})); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.findings) != 2 || len(api.recs) != 1 || api.statuses() != "running,succeeded" {
+		t.Fatalf("findings = %d recs = %d statuses = %s", len(api.findings), len(api.recs), api.statuses())
 	}
 }
 

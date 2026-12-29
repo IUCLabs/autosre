@@ -161,3 +161,23 @@ func TestGivesUpAfterAttempts(t *testing.T) {
 		t.Fatalf("err %v after %d calls", err, n.Load())
 	}
 }
+
+func TestClientSendsUnescapedHTML(t *testing.T) {
+	var body []byte
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"finding":{}}`))
+	})
+	text := strings.Repeat("<a href=\"x\">&amp;</a>", 10)
+	if _, _, err := newClient(t, srv.URL).AddFinding(context.Background(), "inc-00000000000000a1", incidentapi.FindingRequest{RunID: "inv-1", Kind: "cause", Text: text}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), `\u003c`) || !strings.Contains(string(body), `<a href=\"x\">&amp;</a>`) || strings.HasSuffix(string(body), "\n") {
+		t.Fatalf("body = %s", body)
+	}
+	var got incidentapi.FindingRequest
+	if err := json.Unmarshal(body, &got); err != nil || got.Text != text {
+		t.Fatalf("round trip: %v %q", err, got.Text)
+	}
+}

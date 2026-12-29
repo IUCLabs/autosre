@@ -116,7 +116,9 @@ Durations need a unit (`30s`); bare numbers and sub-second values are rejected.
 | `--incident` | `AUTOSRE_INCIDENT_REF` | the incident's `inc-` ref |
 | `--api-url` | `AUTOSRE_API_URL` | the autosre API base URL |
 | - | `AUTOSRE_TOKEN` | the `llm` actor's API token; env only, never passed to the model |
-| `--config` | `AUTOSRE_CONFIG` | optional; the `llm_*` keys and their `AUTOSRE_LLM_*` overrides apply as above |
+| `--config` | `AUTOSRE_CONFIG` | optional; the agent's own file, holding only `llm_*` (and `log_*`) keys; their `AUTOSRE_LLM_*` / `AUTOSRE_LOG_*` overrides apply as above. Do not mount serve's config: the whole file is validated, so its `api_actors` would need every `AUTOSRE_API_TOKEN_<NAME>` in the pod |
+
+The command needs no config file: the env above plus any `AUTOSRE_LLM_*` overrides are enough.
 
 The command needs a writable `HOME` and temporary directory (for a read-only root filesystem, mount an `emptyDir` at `/tmp` and set `HOME=/tmp`). With ccproxy copied into the pod, set `AUTOSRE_LLM_COMMAND` as a JSON array, e.g. `["/ccproxy/ccproxy","key","exec","--","claude","-p","--output-format","json"]`.
 

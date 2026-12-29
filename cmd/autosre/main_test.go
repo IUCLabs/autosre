@@ -394,3 +394,50 @@ func TestNewLLMUsesConfig(t *testing.T) {
 		t.Fatalf("%+v", e)
 	}
 }
+
+// clearAutosreEnv unsets every AUTOSRE_* variable for the test, restoring them afterwards.
+func clearAutosreEnv(t *testing.T) {
+	t.Helper()
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, config.EnvPrefix) {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
+}
+
+func TestAgentInvestigateStartsWithContractEnvOnly(t *testing.T) {
+	const ref, runID, token = "inc-00000000000000a1", "inv-1", "0123456789abcdef-llm"
+	var gets int
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token || r.Method != http.MethodGet || r.URL.Path != "/api/v1/incidents/"+ref {
+			http.Error(w, `{"error":"unexpected"}`, http.StatusTeapot)
+			return
+		}
+		gets++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"incident":{"ref":"`+ref+`"},"runs":[{"run_id":"`+runID+`","status":"succeeded"}]}`)
+	}))
+	defer api.Close()
+
+	clearAutosreEnv(t)
+	for k, v := range map[string]string{
+		"RUN_ID": runID, "INCIDENT_REF": ref, "API_URL": api.URL, "TOKEN": token,
+		"LLM_MODEL": "sonnet", "LLM_MAX_TURNS": "3", "LLM_TIMEOUT": "1m", "LLM_MAX_BUDGET_USD": "0.5",
+		"LLM_COMMAND": `["claude","-p","--output-format","json"]`,
+	} {
+		t.Setenv(config.EnvPrefix+k, v)
+	}
+	if code, _, stderr := runArgs(t, "agent", "investigate"); code != 0 || gets != 1 {
+		t.Fatalf("code=%d gets=%d stderr=%q", code, gets, stderr)
+	}
+
+	serveCfg := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(serveCfg, []byte("api_actors:\n  - name: investigator\n    class: llm\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(config.EnvPrefix+"CONFIG", serveCfg)
+	if code, _, stderr := runArgs(t, "agent", "investigate"); code != 1 || !strings.Contains(stderr, config.APITokenEnv("investigator")) {
+		t.Fatalf("serve config: code=%d stderr=%q", code, stderr)
+	}
+}

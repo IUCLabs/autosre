@@ -120,11 +120,13 @@ func incidentPath(ref, suffix string) string {
 func (c *Client) do(ctx context.Context, method, path string, in, out any, ok ...int) (int, error) {
 	var body []byte
 	if in != nil {
-		b, err := json.Marshal(in)
-		if err != nil {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(in); err != nil {
 			return 0, err
 		}
-		body = b
+		body = bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 	}
 	var lastErr error
 	for attempt := range c.attempts {

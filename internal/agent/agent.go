@@ -145,6 +145,13 @@ func investigate(ctx context.Context, o Options, log *slog.Logger) error {
 			return fmt.Errorf("%w: status %s", ErrRunFinished, r.Status)
 		}
 	}
+	if slices.ContainsFunc(d.Recommendations, func(c incident.Recommendation) bool { return c.RunID == o.RunID }) {
+		log.Info("an earlier attempt already stored this run's recommendation; finishing the run")
+		if _, err := o.API.RecordRun(ctx, o.Ref, incidentapi.RunRequest{RunID: o.RunID, Status: incident.RunSucceeded}); err != nil {
+			return fmt.Errorf("finish run: %w", err)
+		}
+		return nil
+	}
 	if _, err := o.API.RecordRun(ctx, o.Ref, incidentapi.RunRequest{RunID: o.RunID, Status: incident.RunRunning}); err != nil {
 		if isAPIError(err, http.StatusConflict, "run_id") {
 			return fmt.Errorf("%w: %v", ErrRunFinished, err)
@@ -186,6 +193,10 @@ func investigate(ctx context.Context, o Options, log *slog.Logger) error {
 			if isAPIError(err, http.StatusConflict, "") {
 				log.Warn("incident holds the most llm findings it may; writing no more", "dropped", len(a.Findings)-i)
 				break
+			}
+			if apiclient.IsStatus(err, http.StatusBadRequest) {
+				log.Warn("api refused a finding; dropped it", "index", i, "err", err)
+				continue
 			}
 			return fmt.Errorf("write finding %d: %w", i, err)
 		}
