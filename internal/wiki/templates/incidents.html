@@ -1,39 +1,41 @@
 {{define "main"}}
 <h1>Incidents</h1>
-<form class="filters" method="get" action="/incidents" role="search">
-<label>Search <input type="search" name="q" value="{{.Query.Get "q"}}" maxlength="200" placeholder="ref, reason, label or annotation value"></label>
-<label>Label <input type="text" name="label" value="{{.Query.Get "label"}}" maxlength="1100" placeholder="name=value"></label>
-<label>Alert
-<select name="alert_status">
+<form class="filters row g-2 align-items-end" method="get" action="/incidents" role="search">
+<div class="col-12 col-sm-6 col-xl-4"><label class="form-label" for="f-q">Search</label><input class="form-control form-control-sm" type="search" id="f-q" name="q" value="{{.Query.Get "q"}}" maxlength="200" placeholder="ref, reason, label or annotation value"></div>
+<div class="col-12 col-sm-6 col-xl-3"><label class="form-label" for="f-label">Label</label><input class="form-control form-control-sm" type="text" id="f-label" name="label" value="{{.Query.Get "label"}}" maxlength="1100" placeholder="name=value"></div>
+<div class="col-6 col-sm-3 col-xl-2"><label class="form-label" for="f-alert">Alert</label>
+<select class="form-select form-select-sm" id="f-alert" name="alert_status">
 <option value="">any</option>
 <option value="firing"{{if eq (.Query.Get "alert_status") "firing"}} selected{{end}}>firing</option>
 <option value="resolved"{{if eq (.Query.Get "alert_status") "resolved"}} selected{{end}}>resolved</option>
-</select></label>
-<label>Open
-<select name="open">
+</select></div>
+<div class="col-6 col-sm-3 col-xl-2"><label class="form-label" for="f-open">Open</label>
+<select class="form-select form-select-sm" id="f-open" name="open">
 <option value="">any</option>
 <option value="true"{{if eq (.Query.Get "open") "true"}} selected{{end}}>open</option>
 <option value="false"{{if eq (.Query.Get "open") "false"}} selected{{end}}>closed</option>
-</select></label>
-<fieldset><legend>Triage state</legend>
-{{$sel := index .Query "state"}}{{range .States}}<label class="check"><input type="checkbox" name="state" value="{{.}}"{{if has $sel .}} checked{{end}}> {{.}}</label>{{end}}
+</select></div>
+<fieldset class="col-12"><legend class="form-label">Triage state</legend>
+{{$sel := index .Query "state"}}{{range .States}}<div class="form-check form-check-inline"><label class="form-check-label"><input class="form-check-input" type="checkbox" name="state" value="{{.}}"{{if has $sel .}} checked{{end}}> {{.}}</label></div>{{end}}
 </fieldset>
-<button type="submit">Search</button> <a href="/incidents">Clear</a>
+<div class="col-12 d-flex gap-2"><button class="btn btn-primary btn-sm" type="submit">Search</button> <a class="btn btn-outline-secondary btn-sm" href="/incidents">Clear</a></div>
 </form>
 {{if .Incidents}}
-<table>
+<div class="table-responsive">
+<table class="table table-sm table-hover">
 <thead><tr><th>Incident</th><th>Alert</th><th>Status</th><th>Triage</th><th>First fired</th><th>Refires</th></tr></thead>
 <tbody>
 {{range .Incidents}}<tr>
-<td><a href="/incidents/{{.Ref}}">{{.Ref}}</a></td>
+<td class="text-nowrap"><a href="/incidents/{{.Ref}}">{{.Ref}}</a></td>
 <td>{{title .Labels}}</td>
 <td><span class="badge alert-{{.AlertStatus}}">{{.AlertStatus}}</span></td>
 <td><span class="badge triage-{{.TriageState}}">{{.TriageState}}</span></td>
-<td>{{ts .FirstStartsAt}}</td>
+<td class="text-nowrap">{{ts .FirstStartsAt}}</td>
 <td>{{.ReopenCount}}{{if .WontFixRefires}} (+{{.WontFixRefires}} wont_fix){{end}}</td>
 </tr>{{end}}
 </tbody>
 </table>
+</div>
 {{if .Next}}<p class="pager"><a href="{{.Next}}">Older incidents</a></p>{{end}}
 {{else}}
 <p class="empty">No incidents match.</p>

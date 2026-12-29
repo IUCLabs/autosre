@@ -35,16 +35,17 @@ var staticFS embed.FS
 
 // staticAssets are the only files served under /static/, by name and content type.
 var staticAssets = map[string]string{
-	"style.css":                      "text/css; charset=utf-8",
-	"vendor/bootstrap-5.3.9.min.css": "text/css; charset=utf-8",
+	"style.css":                            "text/css; charset=utf-8",
+	"vendor/bootstrap-5.3.9.min.css":       "text/css; charset=utf-8",
+	"vendor/bootstrap-5.3.9.bundle.min.js": "text/javascript; charset=utf-8",
 }
 
 // immutableCache is sent for an asset requested with its current version, which changes with its content.
 const immutableCache = "public, max-age=31536000, immutable"
 
-// SecurityHeaders go on every wiki response: no scripts, no framing, no third-party anything.
+// SecurityHeaders go on every wiki response: only the wiki's own script files, no inline script, no framing, no third-party anything.
 var SecurityHeaders = map[string]string{
-	"Content-Security-Policy": "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+	"Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
 	"X-Content-Type-Options":  "nosniff",
 	"X-Frame-Options":         "DENY",
 	"Referrer-Policy":         "same-origin",
@@ -211,6 +212,7 @@ var funcs = template.FuncMap{
 		}
 		return t.UTC().Format("2006-01-02 15:04:05 UTC")
 	},
+	"signOut":    func() string { return signOutPath },
 	"has":        func(s []string, v string) bool { return slices.Contains(s, v) },
 	"severities": func() []string { return severities },
 	"title": func(labels map[string]string) string {

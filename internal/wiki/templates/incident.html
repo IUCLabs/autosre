@@ -25,10 +25,10 @@
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <input type="hidden" name="expected_state" value="{{.Incident.TriageState}}">
 <button type="submit" disabled hidden aria-hidden="true"></button>
-<label>Reason <textarea name="reason" rows="3" maxlength="2000">{{.Triage.Reason}}</textarea></label>
-{{range .Moves}}{{if eq .State "duplicate"}}<label>Duplicate of <input type="text" name="duplicate_of" value="{{$.Triage.DuplicateOf}}" maxlength="20" pattern="inc-[0-9a-f]{16}" placeholder="inc-..."></label>{{end}}{{end}}
+<label>Reason <textarea class="form-control" name="reason" rows="3" maxlength="2000">{{.Triage.Reason}}</textarea></label>
+{{range .Moves}}{{if eq .State "duplicate"}}<label>Duplicate of <input class="form-control" type="text" name="duplicate_of" value="{{$.Triage.DuplicateOf}}" maxlength="20" pattern="inc-[0-9a-f]{16}" placeholder="inc-..."></label>{{end}}{{end}}
 <p class="moves">Move to:
-{{range .Moves}}<button type="submit" name="state" value="{{.State}}" class="triage-{{.State}}">{{.State}}{{if .ApproverOnly}} <span class="note">approvers</span>{{end}}{{if .NeedsReason}} <span class="note">reason</span>{{end}}</button>
+{{range .Moves}}<button type="submit" name="state" value="{{.State}}" class="btn triage-{{.State}}">{{.State}}{{if .ApproverOnly}} <span class="note">approvers</span>{{end}}{{if .NeedsReason}} <span class="note">reason</span>{{end}}</button>
 {{end}}</p>
 </form>
 {{if .IssuesTruncated}}
@@ -93,25 +93,25 @@
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="key" value="{{.Key}}">
 <button type="submit" disabled hidden aria-hidden="true"></button>
-<div class="row">
-<label>Kind <select name="kind"><option value="bug"{{if eq .Kind "bug"}} selected{{end}}>bug</option><option value="feat"{{if eq .Kind "feat"}} selected{{end}}>feat</option></select></label>
-<label>Target <input type="text" name="target" value="{{.Target}}" maxlength="200" required placeholder="github:owner/repo"></label>
-<label>Severity <select name="severity"><option value="">none</option>{{$sev := .Severity}}{{range severities}}<option value="{{.}}"{{if eq $sev .}} selected{{end}}>{{.}}</option>{{end}}</select></label>
+<div class="draft-row">
+<label>Kind <select class="form-select" name="kind"><option value="bug"{{if eq .Kind "bug"}} selected{{end}}>bug</option><option value="feat"{{if eq .Kind "feat"}} selected{{end}}>feat</option></select></label>
+<label>Target <input class="form-control" type="text" name="target" value="{{.Target}}" maxlength="200" required placeholder="github:owner/repo"></label>
+<label>Severity <select class="form-select" name="severity"><option value="">none</option>{{$sev := .Severity}}{{range severities}}<option value="{{.}}"{{if eq $sev .}} selected{{end}}>{{.}}</option>{{end}}</select></label>
 </div>
-<label>Title <input type="text" name="title" value="{{.Title}}" maxlength="120" required></label>
+<label>Title <input class="form-control" type="text" name="title" value="{{.Title}}" maxlength="120" required></label>
 <fieldset><legend>bug</legend>
-<label>Problem <textarea name="problem" rows="3" maxlength="4000">{{.Problem}}</textarea></label>
-<label>Expected <textarea name="expected" rows="2" maxlength="4000">{{.Expected}}</textarea></label>
-<label>Actual <textarea name="actual" rows="2" maxlength="4000">{{.Actual}}</textarea></label>
-<label>Reproduce, one step per line <textarea name="reproduce" rows="3">{{.Reproduce}}</textarea></label>
+<label>Problem <textarea class="form-control" name="problem" rows="3" maxlength="4000">{{.Problem}}</textarea></label>
+<label>Expected <textarea class="form-control" name="expected" rows="2" maxlength="4000">{{.Expected}}</textarea></label>
+<label>Actual <textarea class="form-control" name="actual" rows="2" maxlength="4000">{{.Actual}}</textarea></label>
+<label>Reproduce, one step per line <textarea class="form-control" name="reproduce" rows="3">{{.Reproduce}}</textarea></label>
 </fieldset>
 <fieldset><legend>feat</legend>
-<label>Need <textarea name="need" rows="3" maxlength="4000">{{.Need}}</textarea></label>
-<label>Proposal, one item per line <textarea name="proposal" rows="3">{{.Proposal}}</textarea></label>
+<label>Need <textarea class="form-control" name="need" rows="3" maxlength="4000">{{.Need}}</textarea></label>
+<label>Proposal, one item per line <textarea class="form-control" name="proposal" rows="3">{{.Proposal}}</textarea></label>
 </fieldset>
-<label>Acceptance, one criterion per line <textarea name="acceptance" rows="3">{{.Acceptance}}</textarea></label>
+<label>Acceptance, one criterion per line <textarea class="form-control" name="acceptance" rows="3">{{.Acceptance}}</textarea></label>
 <p class="muted">Only the fields of the chosen kind are sent.</p>
-<button type="submit">Submit issue</button>
+<div><button class="btn btn-primary" type="submit">Submit issue</button></div>
 </form>
 {{end}}
 {{end}}
@@ -152,4 +152,4 @@
 {{template "kv" .Incident.Annotations}}
 </section>
 {{end}}
-{{define "kv"}}{{if .}}<table class="kv"><tbody>{{range $k, $v := .}}<tr><th>{{$k}}</th><td class="text">{{$v}}</td></tr>{{end}}</tbody></table>{{else}}<p class="empty">None.</p>{{end}}{{end}}
+{{define "kv"}}{{if .}}<div class="table-responsive"><table class="table table-sm kv"><tbody>{{range $k, $v := .}}<tr><th>{{$k}}</th><td class="text">{{$v}}</td></tr>{{end}}</tbody></table></div>{{else}}<p class="empty">None.</p>{{end}}{{end}}

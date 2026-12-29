@@ -58,14 +58,15 @@ BOOTSTRAP_URL     ?= $(NPM_REGISTRY_URL)/bootstrap/-/bootstrap-$(BOOTSTRAP_VERSI
 BOOTSTRAP_TGZ     := bin/bootstrap-$(BOOTSTRAP_VERSION).tgz
 WIKI_VENDOR       := internal/wiki/static/vendor
 
-# Refreshes the wiki's vendored Bootstrap CSS from the pinned npm tarball.
+# Refreshes the wiki's vendored Bootstrap CSS and JS bundle from the pinned npm tarball.
 vendor-bootstrap:
 	@mkdir -p bin/bootstrap $(WIKI_VENDOR)
 	curl -fsSL -o $(BOOTSTRAP_TGZ) $(BOOTSTRAP_URL)
 	echo "$(BOOTSTRAP_SHA256)  $(BOOTSTRAP_TGZ)" | sha256sum -c -
-	tar -xzf $(BOOTSTRAP_TGZ) -C bin/bootstrap package/dist/css/bootstrap.min.css package/LICENSE
-	rm -f $(WIKI_VENDOR)/bootstrap-*.min.css
+	tar -xzf $(BOOTSTRAP_TGZ) -C bin/bootstrap package/dist/css/bootstrap.min.css package/dist/js/bootstrap.bundle.min.js package/LICENSE
+	rm -f $(WIKI_VENDOR)/bootstrap-*.min.css $(WIKI_VENDOR)/bootstrap-*.bundle.min.js
 	install -m 0644 bin/bootstrap/package/dist/css/bootstrap.min.css $(WIKI_VENDOR)/bootstrap-$(BOOTSTRAP_VERSION).min.css
+	install -m 0644 bin/bootstrap/package/dist/js/bootstrap.bundle.min.js $(WIKI_VENDOR)/bootstrap-$(BOOTSTRAP_VERSION).bundle.min.js
 	install -m 0644 bin/bootstrap/package/LICENSE $(WIKI_VENDOR)/bootstrap-LICENSE
 
 tidy:

@@ -6,34 +6,66 @@
 <meta name="referrer" content="same-origin">
 {{block "head" .}}{{end}}
 <title>{{.Title}} · autosre</title>
+<link rel="stylesheet" href="{{asset "vendor/bootstrap-5.3.9.min.css"}}">
 <link rel="stylesheet" href="{{asset "style.css"}}">
+<script src="{{asset "vendor/bootstrap-5.3.9.bundle.min.js"}}" defer></script>
 </head>
 <body>
-<header>
-<a class="brand" href="/incidents">autosre</a>
-<nav>
-<a href="/incidents"{{if eq .Nav "incidents"}} aria-current="page"{{end}}>Incidents</a>
-<a href="/issues"{{if eq .Nav "issues"}} aria-current="page"{{end}}>Issues</a>
-</nav>
+<a class="skip-link visually-hidden-focusable" href="#main">Skip to content</a>
+<header class="topbar navbar sticky-top bg-body-tertiary border-bottom d-md-none">
+<div class="container-fluid">
+<a class="navbar-brand fw-semibold" href="/incidents">autosre</a>
+<a class="navbar-toggler" href="#sidebar" role="button" data-bs-toggle="offcanvas" data-bs-target="#sidebar" aria-controls="sidebar" aria-label="Open navigation"><span class="navbar-toggler-icon"></span></a>
+</div>
 </header>
-<main>
+<div class="app d-md-flex">
+<div class="sidebar bg-body-tertiary border-end">
+<div class="offcanvas-md offcanvas-start bg-body-tertiary" tabindex="-1" id="sidebar" aria-labelledby="sidebar-title">
+<div class="offcanvas-header border-bottom">
+<p class="offcanvas-title h5 mb-0" id="sidebar-title">autosre</p>
+<a class="btn-close" href="#" role="button" data-bs-dismiss="offcanvas" data-bs-target="#sidebar" aria-label="Close navigation"></a>
+</div>
+<div class="offcanvas-body d-flex flex-column gap-3 p-3">
+<a class="brand d-none d-md-block fs-5 fw-semibold text-body-emphasis text-decoration-none" href="/incidents">autosre</a>
+<nav aria-label="Main">
+<ul class="nav nav-pills flex-column gap-1">
+<li class="nav-item"><a class="nav-link{{if eq .Nav "incidents"}} active{{end}}" href="/incidents"{{if eq .Nav "incidents"}} aria-current="page"{{end}}>Incidents</a></li>
+<li class="nav-item"><a class="nav-link{{if eq .Nav "issues"}} active{{end}}" href="/issues"{{if eq .Nav "issues"}} aria-current="page"{{end}}>Issues</a></li>
+</ul>
+</nav>
+<form class="sidebar-search" method="get" action="/incidents" role="search">
+<label class="form-label small text-body-secondary" for="sidebar-q">Search incidents</label>
+<div class="input-group input-group-sm">
+<input class="form-control" type="search" id="sidebar-q" name="q" maxlength="200" placeholder="ref or text">
+<button class="btn btn-outline-secondary" type="submit">Search</button>
+</div>
+</form>
+<hr class="my-0">
+<a class="link-secondary small" href="{{signOut}}">Sign out</a>
+</div>
+</div>
+</div>
+<main id="main" class="content flex-grow-1" tabindex="-1">
 {{block "main" .}}{{end}}
 </main>
+</div>
 </body>
 </html>
 {{define "issuetable"}}
-<table>
+<div class="table-responsive">
+<table class="table table-sm table-hover">
 <thead><tr><th>Issue</th><th>State</th><th>Title</th><th>Target</th><th>Incident</th><th>Closed</th><th>Updated</th></tr></thead>
 <tbody>
 {{range .}}<tr>
-<td>{{.Ref}}</td>
+<td class="text-nowrap">{{.Ref}}</td>
 <td><span class="badge issue-{{.State}}">{{.State}}</span>{{with .LastErrorStage}} <span class="muted">({{.}})</span>{{end}}</td>
 <td>{{.Title}}</td>
 <td>{{if and (eq .Provider "github") .Number}}<a href="https://github.com/{{.Repo}}/issues/{{.Number}}" rel="noreferrer noopener">{{.Target}}#{{.Number}}</a>{{else}}{{.Target}}{{end}}</td>
-<td>{{with .IncidentRef}}<a href="/incidents/{{.}}">{{.}}</a>{{end}}</td>
+<td class="text-nowrap">{{with .IncidentRef}}<a href="/incidents/{{.}}">{{.}}</a>{{end}}</td>
 <td>{{with .ClosedAt}}{{tsp .}}{{end}}{{with .CloseReason}} ({{.}}){{end}}</td>
-<td>{{ts .UpdatedAt}}</td>
+<td class="text-nowrap">{{ts .UpdatedAt}}</td>
 </tr>{{end}}
 </tbody>
 </table>
+</div>
 {{end}}
