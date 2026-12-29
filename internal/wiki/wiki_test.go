@@ -168,18 +168,28 @@ func assetScript(t *testing.T, name, attrs string) string {
 
 var inlineHandler = regexp.MustCompile(`(?i)\son[a-z]+="`)
 
-// checkOnlyOwnScripts asserts a page carries exactly two scripts, both the wiki's own files at their current
+// checkOnlyOwnScripts asserts a page carries exactly three scripts, all the wiki's own files at their current
 // version: theme.js loaded synchronously in <head> before any stylesheet, so the colour mode is set before
-// the first paint, and the deferred Bootstrap bundle.
+// the first paint, then the deferred Bootstrap bundle and the deferred wiki.js, in that order.
 func checkOnlyOwnScripts(t *testing.T, body string) {
 	t.Helper()
 	theme := assetScript(t, "theme.js", "")
 	bundle := assetScript(t, "vendor/bootstrap-5.3.9.bundle.min.js", " defer")
-	if strings.Count(body, theme) != 1 || strings.Count(body, bundle) != 1 {
-		t.Fatalf("page lacks %s or %s", theme, bundle)
+	wiki := assetScript(t, "wiki.js", " defer")
+	for _, tag := range []string{theme, bundle, wiki} {
+		if strings.Count(body, tag) != 1 {
+			t.Fatalf("page lacks %s once", tag)
+		}
 	}
-	if rest := strings.Replace(strings.Replace(body, theme, "", 1), bundle, "", 1); strings.Contains(rest, "<script") {
-		t.Errorf("page carries a script other than theme.js and the bundle")
+	if strings.Index(body, bundle) > strings.Index(body, wiki) {
+		t.Error("wiki.js must load after the Bootstrap bundle")
+	}
+	rest := body
+	for _, tag := range []string{theme, bundle, wiki} {
+		rest = strings.Replace(rest, tag, "", 1)
+	}
+	if strings.Contains(rest, "<script") {
+		t.Errorf("page carries a script other than theme.js, the bundle and wiki.js")
 	}
 	head, _, _ := strings.Cut(body, "</head>")
 	if i := strings.Index(head, theme); i < 0 || i > strings.Index(head, "<link rel=\"stylesheet\"") {
@@ -229,6 +239,9 @@ func TestVendoredBootstrapIsPinned(t *testing.T) {
 	if l, err := staticFS.ReadFile("static/vendor/bootstrap-LICENSE"); err != nil || !bytes.Contains(l, []byte("The MIT License")) {
 		t.Fatalf("bootstrap license missing: %v", err)
 	}
+	if l, err := staticFS.ReadFile("static/vendor/popper-LICENSE"); err != nil || !bytes.Contains(l, []byte("The MIT License")) || !bytes.Contains(l, []byte("Copyright (c) 2019 Federico Zivolo")) {
+		t.Fatalf("popper license missing: %v", err)
+	}
 }
 
 func TestStaticAssetsAreVersionedAndCached(t *testing.T) {
@@ -240,6 +253,7 @@ func TestStaticAssetsAreVersionedAndCached(t *testing.T) {
 		"theme.js":                             "text/javascript; charset=utf-8",
 		"vendor/bootstrap-5.3.9.min.css":       "text/css; charset=utf-8",
 		"vendor/bootstrap-5.3.9.bundle.min.js": "text/javascript; charset=utf-8",
+		"wiki.js":                              "text/javascript; charset=utf-8",
 	} {
 		want := mustRead(t, "static/"+name)
 		sum := sha256.Sum256(want)
@@ -279,7 +293,7 @@ func TestAssetURLRefusesUnknownAssets(t *testing.T) {
 	if _, err := h.assetURL("vendor/bootstrap-LICENSE"); err == nil {
 		t.Fatal("named an asset outside the allowlist")
 	}
-	for _, name := range []string{"style.css", "theme.js", "vendor/bootstrap-5.3.9.min.css", "vendor/bootstrap-5.3.9.bundle.min.js"} {
+	for _, name := range []string{"style.css", "theme.js", "vendor/bootstrap-5.3.9.min.css", "vendor/bootstrap-5.3.9.bundle.min.js", "wiki.js"} {
 		sum := sha256.Sum256(mustRead(t, "static/"+name))
 		got, err := h.assetURL(name)
 		if want := "/static/" + name + "?v=" + hex.EncodeToString(sum[:6]); err != nil || got != want {
@@ -599,7 +613,7 @@ func TestStaticRootAndUnknownPaths(t *testing.T) {
 	if w := f.get(t, "/", userTok); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/incidents" {
 		t.Fatalf("root: %d %q", w.Code, w.Header().Get("Location"))
 	}
-	for _, p := range []string{"/static/", "/static/x.css", "/static/style.css/", "/static/vendor/", "/static/vendor/bootstrap-LICENSE", "/static/vendor/bootstrap.min.css", "/static/vendor/bootstrap.bundle.min.js"} {
+	for _, p := range []string{"/static/", "/static/x.css", "/static/style.css/", "/static/vendor/", "/static/vendor/bootstrap-LICENSE", "/static/vendor/popper-LICENSE", "/static/wiki.js/", "/static/vendor/bootstrap.min.css", "/static/vendor/bootstrap.bundle.min.js"} {
 		if w := f.get(t, p, ""); w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), `href="style.css"`) {
 			t.Fatalf("%s: %d\n%s", p, w.Code, w.Body)
 		}
@@ -675,9 +689,9 @@ func TestLayoutSidebarAndMobileNav(t *testing.T) {
 				`<main id="main" class="content flex-grow-1" tabindex="-1">`,
 				`<nav aria-label="Main">`,
 				`<div class="offcanvas-md offcanvas-start bg-body-tertiary" tabindex="-1" id="sidebar" aria-labelledby="sidebar-title">`,
-				`<a class="navbar-toggler" href="#sidebar" role="button" data-bs-toggle="offcanvas" data-bs-target="#sidebar" aria-controls="sidebar" aria-label="Open navigation">`,
-				`<a class="btn-close" href="#" role="button" data-bs-dismiss="offcanvas" data-bs-target="#sidebar" aria-label="Close navigation"></a>`,
-				`<form class="sidebar-search" method="get" action="/incidents" role="search">`,
+				`<a class="navbar-toggler" href="#sidebar" data-bs-toggle="offcanvas" data-bs-target="#sidebar" aria-controls="sidebar" aria-label="Open navigation">`,
+				`<a class="btn-close" href="#" data-bs-dismiss="offcanvas" data-bs-target="#sidebar" aria-label="Close navigation"></a>`,
+				`<form class="sidebar-search" method="get" action="/incidents" role="search" aria-label="Search incidents">`,
 				`href="/oauth2/sign_out?rd=/">Sign out</a>`,
 				`<div class="theme-toggle" hidden>`,
 				`<div class="btn-group btn-group-sm w-100" role="group" aria-labelledby="theme-label">`,
@@ -706,6 +720,15 @@ func TestLayoutSidebarAndMobileNav(t *testing.T) {
 			if tables := strings.Count(body, "<table"); tables == 0 && tc.active != "" || tables != strings.Count(body, `<div class="table-responsive">`) {
 				t.Errorf("%d tables, not each wrapped in .table-responsive", tables)
 			}
+			if strings.Contains(body, `role="button"`) {
+				t.Error("a link claims role=button, which Space would not activate")
+			}
+			if n, labelled := strings.Count(body, `role="search"`), strings.Count(body, `role="search" aria-label="`); n != labelled {
+				t.Errorf("%d search landmarks, %d labelled", n, labelled)
+			}
+			if tc.name == "incidents" && !strings.Contains(body, `role="search" aria-label="Filter incidents">`) {
+				t.Error("incident filters lack their landmark label")
+			}
 			checkOnlyOwnScripts(t, body)
 		})
 	}
@@ -729,6 +752,21 @@ func TestThemeScriptFollowsOSAndStoredChoice(t *testing.T) {
 	for _, s := range []string{"innerHTML", "eval(", "document.write", "new Function", "setTimeout("} {
 		if strings.Contains(js, s) {
 			t.Errorf("theme.js uses %q", s)
+		}
+	}
+}
+
+// With JavaScript, Bootstrap owns the offcanvas: wiki.js marks html.js and drops a #sidebar hash, and the
+// no-JavaScript :target fallback applies only without html.js, so a stale #sidebar cannot pin the menu open.
+func TestSidebarTargetFallbackOnlyWithoutJS(t *testing.T) {
+	css := string(mustRead(t, "static/style.css"))
+	if n := strings.Count(css, ":target {"); n != 1 || !strings.Contains(css, "html:not(.js) .offcanvas-md:target {") {
+		t.Fatalf("style.css :target rule not scoped to html:not(.js) (%d :target rules)", n)
+	}
+	js := string(mustRead(t, "static/wiki.js"))
+	for _, s := range []string{`document.documentElement.classList.add("js")`, `location.hash === "#sidebar"`, `history.replaceState(`} {
+		if !strings.Contains(js, s) {
+			t.Errorf("wiki.js lacks %s", s)
 		}
 	}
 }

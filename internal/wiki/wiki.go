@@ -39,6 +39,7 @@ var staticAssets = map[string]string{
 	"theme.js":                             "text/javascript; charset=utf-8",
 	"vendor/bootstrap-5.3.9.min.css":       "text/css; charset=utf-8",
 	"vendor/bootstrap-5.3.9.bundle.min.js": "text/javascript; charset=utf-8",
+	"wiki.js":                              "text/javascript; charset=utf-8",
 }
 
 // immutableCache is sent for an asset requested with its current version, which changes with its content.

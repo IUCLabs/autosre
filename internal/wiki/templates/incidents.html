@@ -1,6 +1,6 @@
 {{define "main"}}
 <h1>Incidents</h1>
-<form class="filters row g-2 align-items-end" method="get" action="/incidents" role="search">
+<form class="filters row g-2 align-items-end" method="get" action="/incidents" role="search" aria-label="Filter incidents">
 <div class="col-12 col-sm-6 col-xl-4"><label class="form-label" for="f-q">Search</label><input class="form-control form-control-sm" type="search" id="f-q" name="q" value="{{.Query.Get "q"}}" maxlength="200" placeholder="ref, reason, label or annotation value"></div>
 <div class="col-12 col-sm-6 col-xl-3"><label class="form-label" for="f-label">Label</label><input class="form-control form-control-sm" type="text" id="f-label" name="label" value="{{.Query.Get "label"}}" maxlength="1100" placeholder="name=value"></div>
 <div class="col-6 col-sm-3 col-xl-2"><label class="form-label" for="f-alert">Alert</label>
