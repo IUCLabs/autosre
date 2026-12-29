@@ -113,6 +113,7 @@ A YAML file (`--config` or `AUTOSRE_CONFIG`); every key can be overridden by an 
 | `agent_api_url` | `AUTOSRE_AGENT_API_URL` | unset; the autosre API base URL the agent calls |
 | `agent_token_secret` | `AUTOSRE_AGENT_TOKEN_SECRET` | unset; Secret in the pod's namespace whose `token` key is `agent_actor`'s API token |
 | `agent_cpu_request`, `agent_memory_request`, `agent_cpu_limit`, `agent_memory_limit` | `AUTOSRE_AGENT_CPU_REQUEST`, ... | `250m`, `512Mi`, `1`, `1Gi`; the agent container's resources |
+| `agent_persona_url` | `AUTOSRE_AGENT_PERSONA_URL` | unset (no persona); an http(s) URL whose text is appended to the agent's system prompt, see [investigation Jobs](#investigation-jobs) |
 | `ccproxy_image` | `AUTOSRE_CCPROXY_IMAGE` | unset; the init container image that runs `ccproxy key install /ccproxy` |
 | `ccproxy_url`, `ccproxy_role` | `AUTOSRE_CCPROXY_URL`, `AUTOSRE_CCPROXY_ROLE` | unset; the agent's `CCPROXY_URL` and `CCPROXY_ROLE` |
 | `ccproxy_vault_addr` | `AUTOSRE_CCPROXY_VAULT_ADDR` | unset; the agent's `VAULT_ADDR` (https) |
@@ -160,6 +161,8 @@ The incidents that third step may pick form the agent queue. By default it is ne
 Only automatic runs get Jobs: a run `agent_actor` posts through the API with its own token is never adopted, and it counts as the incident's run. While the last Job create failed, no new incident is queued; queued runs are retried, and once none is left the leader dry-runs a create each pass until one succeeds. `autosre_agent_jobs_created_total` counts only Jobs the controller created, not ones it found already there.
 
 The Job has `backoffLimit: 0`, `activeDeadlineSeconds` from `agent_timeout`, `ttlSecondsAfterFinished: 3600`, labels `autosre/run-id` and `autosre/incident`, a non-root read-only pod with all capabilities dropped and `RuntimeDefault` seccomp, no automounted API-server token, and emptyDirs at `/tmp` (`HOME`) and `/ccproxy`. The agent container also mounts a projected service-account token with audience `vault` (1h, refreshed by the kubelet) at `/var/run/secrets/vault/token`, which ccproxy logs in to Vault with. Its init container copies ccproxy into `/ccproxy`; the agent runs `autosre agent investigate` with `AUTOSRE_RUN_ID`, `AUTOSRE_INCIDENT_REF`, `AUTOSRE_API_URL`, `AUTOSRE_TOKEN` (from the Secret), `AUTOSRE_LLM_COMMAND=["/ccproxy/ccproxy","key","exec","--","claude","-p","--output-format","json"]` and the `llm_*` settings.
+
+With `agent_persona_url` set, the Job also gets `AUTOSRE_AGENT_PERSONA_URL`, and the agent fetches it with a plain GET (30s timeout) once the run is running, before asking the model. The body must be a 200 of non-empty UTF-8 text without NUL bytes and at most 64 KiB; it is written under `/tmp` and passed to Claude Code as `--append-system-prompt-file`, so it adds to the system prompt but does not replace the read-only rules, the incident prompt or the answer schema. A failed fetch fails the run. autosre sends no credentials: the deployer must make the URL reachable from the Job pod (for example through an internal proxy or artifact cache).
 
 autosre's service account needs `batch/jobs` list, create (also used for the dry-run) and delete in its namespace.
 

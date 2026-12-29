@@ -568,11 +568,12 @@ func agentCmd(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 	log.Info("starting autosre agent", "version", version, "task", "investigate")
 	return agent.Investigate(ctx, agent.Options{
-		API:    client,
-		Runner: newLLM(cfg),
-		RunID:  strings.TrimSpace(*runID),
-		Ref:    strings.TrimSpace(*ref),
-		Log:    log,
+		API:        client,
+		Runner:     newLLM(cfg),
+		RunID:      strings.TrimSpace(*runID),
+		Ref:        strings.TrimSpace(*ref),
+		Log:        log,
+		PersonaURL: cfg.AgentPersonaURL,
 	})
 }
 

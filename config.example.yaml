@@ -113,6 +113,9 @@ agent_cpu_request: 250m
 agent_memory_request: 512Mi
 agent_cpu_limit: "1"
 agent_memory_limit: 1Gi
+# Optional persona: the agent GETs this URL (no credentials; make it reachable from the Job pod) and appends the
+# text, at most 64 KiB, to Claude Code's system prompt. A failed fetch fails the run.
+#agent_persona_url: https://personas.example.com/sre.md
 # The Job's init container installs ccproxy; `ccproxy key exec` logs in to Vault with the pod's service account.
 #ccproxy_image: ghcr.io/iuclabs/ccproxy:v0.1.0
 #ccproxy_url: https://ccproxy.example.org

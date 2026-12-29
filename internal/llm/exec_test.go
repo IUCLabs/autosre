@@ -130,6 +130,29 @@ func TestRunValidStructuredOutput(t *testing.T) {
 	}
 }
 
+func TestRunAppendsPersonaFile(t *testing.T) {
+	cmd, dir := fakeClaude(t, "cat '"+mustAbs(t, fixture)+"'")
+	r := req("p")
+	r.PersonaFile = "/tmp/autosre-persona-1.md"
+	if _, _, err := runner(cmd).Run(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Split(strings.TrimSuffix(readFile(t, filepath.Join(dir, "args")), "\n"), "\n")
+	want := []string{"-p", "--output-format", "json",
+		"--tools", "", "--strict-mcp-config", "--setting-sources", "", "--permission-mode", "dontAsk", "--no-session-persistence",
+		"--append-system-prompt-file", "/tmp/autosre-persona-1.md", "--model", "sonnet"}
+	if len(args) < len(want) || strings.Join(args[:len(want)], "|") != strings.Join(want, "|") {
+		t.Fatalf("args = %q", args)
+	}
+
+	if _, _, err := runner(cmd).Run(context.Background(), req("p")); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(readFile(t, filepath.Join(dir, "args")), "--append-system-prompt-file") {
+		t.Fatal("persona flag passed without a persona file")
+	}
+}
+
 func TestRunUsesEmptyTempWorkDir(t *testing.T) {
 	cmd, dir := fakeClaude(t, "cat '"+mustAbs(t, fixture)+"'")
 	r := runner(cmd)
@@ -489,15 +512,16 @@ func TestRunRejectsBadRequests(t *testing.T) {
 		req  Request
 		want error
 	}{
-		"empty prompt":   {runner(cmd), req("  "), ErrInvalidRequest},
-		"huge prompt":    {runner(cmd), req(strings.Repeat("a", MaxPromptBytes+1)), ErrInvalidRequest},
-		"bad schema":     {runner(cmd), Request{Prompt: "p", Schema: json.RawMessage(`{"type":"object","oneOf":[]}`)}, ErrInvalidSchema},
-		"no schema":      {runner(cmd), Request{Prompt: "p"}, ErrInvalidSchema},
-		"no command":     {&Exec{Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: 1}, req("p"), ErrInvalidRequest},
-		"zero budget":    {&Exec{Command: runner(cmd).Command, Timeout: time.Second, MaxTurns: 1}, req("p"), ErrInvalidRequest},
-		"nan budget":     {&Exec{Command: runner(cmd).Command, Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: math.NaN()}, req("p"), ErrInvalidRequest},
-		"inf budget":     {&Exec{Command: runner(cmd).Command, Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: math.Inf(1)}, req("p"), ErrInvalidRequest},
-		"missing binary": {&Exec{Command: []string{filepath.Join(t.TempDir(), "claude"), "-p", "--output-format", "json"}, Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: 1}, req("p"), ErrCommand},
+		"empty prompt":     {runner(cmd), req("  "), ErrInvalidRequest},
+		"huge prompt":      {runner(cmd), req(strings.Repeat("a", MaxPromptBytes+1)), ErrInvalidRequest},
+		"bad schema":       {runner(cmd), Request{Prompt: "p", Schema: json.RawMessage(`{"type":"object","oneOf":[]}`)}, ErrInvalidSchema},
+		"no schema":        {runner(cmd), Request{Prompt: "p"}, ErrInvalidSchema},
+		"relative persona": {runner(cmd), Request{Prompt: "p", Schema: json.RawMessage(testSchema), PersonaFile: "persona.md"}, ErrInvalidRequest},
+		"no command":       {&Exec{Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: 1}, req("p"), ErrInvalidRequest},
+		"zero budget":      {&Exec{Command: runner(cmd).Command, Timeout: time.Second, MaxTurns: 1}, req("p"), ErrInvalidRequest},
+		"nan budget":       {&Exec{Command: runner(cmd).Command, Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: math.NaN()}, req("p"), ErrInvalidRequest},
+		"inf budget":       {&Exec{Command: runner(cmd).Command, Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: math.Inf(1)}, req("p"), ErrInvalidRequest},
+		"missing binary":   {&Exec{Command: []string{filepath.Join(t.TempDir(), "claude"), "-p", "--output-format", "json"}, Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: 1}, req("p"), ErrCommand},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
