@@ -791,9 +791,15 @@ func TestSidebarTargetFallbackOnlyWithoutJS(t *testing.T) {
 		t.Fatalf("style.css :target rule not scoped to html:not(.js) (%d :target rules)", n)
 	}
 	js := string(mustRead(t, "static/wiki.js"))
-	for _, s := range []string{`document.documentElement.classList.add("js")`, `location.hash === "#sidebar"`, `history.replaceState(`} {
+	for _, s := range []string{`if (window.bootstrap) {`, `document.documentElement.classList.add("js")`, `location.hash === "#sidebar"`, `history.replaceState(`} {
 		if !strings.Contains(js, s) {
 			t.Errorf("wiki.js lacks %s", s)
+		}
+	}
+	guard := strings.Index(js, `if (window.bootstrap) {`)
+	for _, s := range []string{`classList.add("js")`, `location.hash === "#sidebar"`} {
+		if i := strings.Index(js, s); guard < 0 || i < guard {
+			t.Errorf("wiki.js runs %s outside the window.bootstrap guard", s)
 		}
 	}
 }
