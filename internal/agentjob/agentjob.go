@@ -1,5 +1,6 @@
 // Package agentjob turns investigation runs into Kubernetes Jobs: on the leader it queues a run for each new, firing
-// incident that never had one, starts a Job for it, and fails runs whose Job is gone, failed or past its deadline.
+// incident that never had one, starts a Job for it (retrying a failed create until CreateWindow), and fails runs whose
+// Job is gone, failed or past its deadline.
 package agentjob
 
 import (
@@ -33,6 +34,8 @@ const (
 
 const (
 	callTimeout = 30 * time.Second
+	// handoverGrace bounds a write that outlives the leader context, well inside leader.LeaseDuration - RenewDeadline.
+	handoverGrace = 2 * time.Second
 	// deadlineGrace lets Kubernetes enforce activeDeadlineSeconds first; the controller only catches what it missed.
 	deadlineGrace = 2 * time.Minute
 	maxErrorText  = 200
@@ -55,14 +58,24 @@ type Options struct {
 	MaxConcurrent  int
 	MaxIncidentAge time.Duration
 	Interval       time.Duration
-	Metrics        *Metrics
-	Log            *slog.Logger
-	Now            func() time.Time
-	NewRunID       func() (string, error)
+	// CreateWindow is how long a queued run may wait for its Job to be created before it is failed; zero derives it from Interval.
+	CreateWindow time.Duration
+	// OrphanGrace is how long a still-active Job of a closed run may run on, so its pod can exit; zero derives it from Interval.
+	OrphanGrace time.Duration
+	Metrics     *Metrics
+	Log         *slog.Logger
+	Now         func() time.Time
+	NewRunID    func() (string, error)
 }
 
-// Controller is one plain loop, run on the leader only.
-type Controller struct{ o Options }
+// Controller is one plain loop, run on the leader only; its state is a hint a new leader rebuilds.
+type Controller struct {
+	o Options
+	// createErrs holds the API reason of each open run's last failed Job create.
+	createErrs map[string]string
+	// orphans holds when a still-active Job was first seen without an open run.
+	orphans map[string]time.Time
+}
 
 // Stats describes one pass.
 type Stats struct {
@@ -92,8 +105,14 @@ func New(o Options) (*Controller, error) {
 	if o.NewRunID == nil {
 		o.NewRunID = NewRunID
 	}
+	if o.CreateWindow <= 0 {
+		o.CreateWindow = max(4*o.Interval, 2*time.Minute)
+	}
+	if o.OrphanGrace <= 0 {
+		o.OrphanGrace = max(2*o.Interval, time.Minute)
+	}
 	o.Log = o.Log.With("component", "agent-jobs")
-	return &Controller{o: o}, nil
+	return &Controller{o: o, createErrs: map[string]string{}, orphans: map[string]time.Time{}}, nil
 }
 
 // NewRunID returns a random run id; with JobPrefix it is a 28-character DNS label.
@@ -128,6 +147,7 @@ type jobClient interface {
 }
 
 // Tick reconciles open runs against their Jobs, then starts runs for new incidents up to the concurrency cap.
+// A failed Job create leaves its run queued for the next tick to retry and starts nothing more this tick.
 func (c *Controller) Tick(ctx context.Context) Stats {
 	var st Stats
 	cctx, cancel := context.WithTimeout(ctx, callTimeout)
@@ -149,9 +169,20 @@ func (c *Controller) Tick(ctx context.Context) Stats {
 		byRun[list.Items[i].Labels[LabelRunID]] = &list.Items[i]
 	}
 	open := map[string]bool{}
+	blocked := false
 	for _, r := range runs {
+		if ctx.Err() != nil {
+			return st
+		}
 		open[r.RunID] = true
 		job := byRun[r.RunID]
+		if job == nil && r.Status == incident.RunQueued && c.o.Now().Before(r.CreatedAt.Add(c.o.CreateWindow)) {
+			st.Open++
+			if !blocked && !c.create(ctx, &st, r.RunID, r.Ref) {
+				blocked = true
+			}
+			continue
+		}
 		reason, text := c.verdict(r, job)
 		if reason == "" {
 			st.Open++
@@ -161,22 +192,56 @@ func (c *Controller) Tick(ctx context.Context) Stats {
 			c.delete(ctx, &st, job)
 		}
 	}
-	// A running Job whose run was failed by a person or finished early has nothing left to write to.
-	for id, job := range byRun {
-		if !open[id] && !finished(job) && job.DeletionTimestamp == nil {
-			c.delete(ctx, &st, job)
+	for id := range c.createErrs {
+		if !open[id] {
+			delete(c.createErrs, id)
 		}
 	}
+	if !c.sweep(ctx, &st, byRun, open) {
+		return st
+	}
 	c.o.Metrics.open.Set(float64(st.Open))
-	if slots := c.o.MaxConcurrent - st.Open; slots > 0 {
+	if slots := c.o.MaxConcurrent - st.Open; slots > 0 && !blocked {
 		c.start(ctx, &st, slots)
 	}
 	return st
 }
 
+// sweep deletes a still-active Job whose run a person failed or the agent closed early, once it has outlived
+// OrphanGrace; a finished Job is left to its TTL so its pod logs stay readable. It reports false once ctx is done.
+func (c *Controller) sweep(ctx context.Context, st *Stats, byRun map[string]*batchv1.Job, open map[string]bool) bool {
+	seen := map[string]bool{}
+	for id, job := range byRun {
+		if ctx.Err() != nil {
+			return false
+		}
+		uid := string(job.UID)
+		if open[id] || finished(job) || job.DeletionTimestamp != nil {
+			continue
+		}
+		seen[uid] = true
+		since, ok := c.orphans[uid]
+		if !ok {
+			c.orphans[uid] = c.o.Now()
+			continue
+		}
+		if c.o.Now().Sub(since) >= c.o.OrphanGrace && c.delete(ctx, st, job) {
+			delete(c.orphans, uid)
+		}
+	}
+	for uid := range c.orphans {
+		if !seen[uid] {
+			delete(c.orphans, uid)
+		}
+	}
+	return true
+}
+
 // verdict says why an open run must fail, or nothing while its Job is still working on it.
 func (c *Controller) verdict(r incident.OpenRun, job *batchv1.Job) (reason, text string) {
 	switch {
+	case job == nil && c.createErrs[r.RunID] != "":
+		return ReasonCreate, "could not create the investigation job: " + c.createErrs[r.RunID]
 	case job == nil:
 		return ReasonGone, "investigation job is gone"
 	case condition(job, batchv1.JobFailed) != nil:
@@ -184,10 +249,18 @@ func (c *Controller) verdict(r incident.OpenRun, job *batchv1.Job) (reason, text
 		return ReasonFailed, truncate(fmt.Sprintf("investigation job failed: %s", cond.Reason))
 	case condition(job, batchv1.JobComplete) != nil:
 		return ReasonCompleted, "investigation job finished without finishing the run"
-	case c.o.Now().After(r.CreatedAt.Add(c.o.Spec.Timeout + deadlineGrace)):
+	case c.o.Now().After(started(r, job).Add(c.o.Spec.Timeout + deadlineGrace)):
 		return ReasonDeadline, fmt.Sprintf("investigation passed its %s deadline", c.o.Spec.Timeout)
 	}
 	return "", ""
+}
+
+// started is when the run's deadline counts from: its Job's creation, which a retried create can put after the run's.
+func started(r incident.OpenRun, job *batchv1.Job) time.Time {
+	if t := job.CreationTimestamp.Time; t.After(r.CreatedAt) {
+		return t
+	}
+	return r.CreatedAt
 }
 
 func condition(job *batchv1.Job, t batchv1.JobConditionType) *batchv1.JobCondition {
@@ -212,7 +285,7 @@ func truncate(s string) string {
 
 // fail closes an open run as autosre; a run the agent finished meanwhile stays as it is. It reports whether the run is closed.
 func (c *Controller) fail(ctx context.Context, st *Stats, r incident.OpenRun, reason, text string) bool {
-	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), callTimeout)
+	cctx, cancel := detached(ctx)
 	defer cancel()
 	_, changed, err := c.o.Store.RecordRun(cctx, incident.RunUpdate{Ref: r.Ref, RunID: r.RunID, Status: incident.RunFailed, Error: text, Actor: auth.System})
 	switch {
@@ -230,7 +303,17 @@ func (c *Controller) fail(ctx context.Context, st *Stats, r incident.OpenRun, re
 	return true
 }
 
-func (c *Controller) delete(ctx context.Context, st *Stats, job *batchv1.Job) {
+// detached lets a write already under way finish after ctx is cancelled, for at most handoverGrace more.
+func detached(ctx context.Context) (context.Context, context.CancelFunc) {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), callTimeout)
+	stop := context.AfterFunc(ctx, func() { time.AfterFunc(handoverGrace, cancel) })
+	return cctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (c *Controller) delete(ctx context.Context, st *Stats, job *batchv1.Job) bool {
 	cctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	err := c.jobs().Delete(cctx, job.Name, metav1.DeleteOptions{
@@ -239,13 +322,14 @@ func (c *Controller) delete(ctx context.Context, st *Stats, job *batchv1.Job) {
 	})
 	if err != nil && !apierrors.IsNotFound(err) {
 		c.error(ctx, st, StageDelete, "delete job failed", err, "job", job.Name)
-		return
+		return false
 	}
 	st.Deleted++
 	c.o.Metrics.deleted.Inc()
+	return true
 }
 
-// start queues a run for each of up to slots uninvestigated incidents and creates its Job.
+// start queues a run for each of up to slots uninvestigated incidents and creates its Job, stopping at the first failed create.
 func (c *Controller) start(ctx context.Context, st *Stats, slots int) {
 	cctx, cancel := context.WithTimeout(ctx, callTimeout)
 	refs, err := c.o.Store.Uninvestigated(cctx, c.o.MaxIncidentAge, slots)
@@ -255,37 +339,53 @@ func (c *Controller) start(ctx context.Context, st *Stats, slots int) {
 		return
 	}
 	for _, ref := range refs {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !c.startOne(ctx, st, ref) {
 			return
 		}
-		c.startOne(ctx, st, ref)
 	}
 }
 
-func (c *Controller) startOne(ctx context.Context, st *Stats, ref string) {
+// startOne queues a run for ref and creates its Job; it reports false only when the create failed.
+func (c *Controller) startOne(ctx context.Context, st *Stats, ref string) bool {
 	runID, err := c.o.NewRunID()
 	if err != nil || !incident.RunIDRE.MatchString(runID) || len(JobName(runID)) > 63 {
 		c.error(ctx, st, StageQueue, "make run id failed", err)
-		return
+		return true
 	}
 	cctx, cancel := context.WithTimeout(ctx, callTimeout)
 	_, _, err = c.o.Store.RecordRun(cctx, incident.RunUpdate{Ref: ref, RunID: runID, Status: incident.RunQueued, Actor: auth.System, For: c.o.Actor})
 	cancel()
-	if err != nil {
+	switch {
+	case errors.Is(err, incident.ErrRunExists):
+		c.o.Log.Debug("incident got a run meanwhile", "incident", ref)
+		return true
+	case err != nil:
 		c.error(ctx, st, StageQueue, "queue run failed", err, "incident", ref)
-		return
+		return true
 	}
-	cctx, cancel = context.WithTimeout(ctx, callTimeout)
-	_, err = c.jobs().Create(cctx, c.o.Spec.Job(runID, ref), metav1.CreateOptions{})
+	return c.create(ctx, st, runID, ref)
+}
+
+// create makes runID's Job; one that already exists is the run's. A failure is kept so the run, once past
+// CreateWindow, is failed with its reason.
+func (c *Controller) create(ctx context.Context, st *Stats, runID, ref string) bool {
+	cctx, cancel := context.WithTimeout(ctx, callTimeout)
+	_, err := c.jobs().Create(cctx, c.o.Spec.Job(runID, ref), metav1.CreateOptions{})
 	cancel()
 	if err != nil && !apierrors.IsAlreadyExists(err) {
+		reason := string(apierrors.ReasonForError(err))
+		if reason == "" {
+			reason = "unknown"
+		}
+		c.createErrs[runID] = reason
 		c.error(ctx, st, StageCreate, "create job failed", err, "run_id", runID)
-		c.fail(ctx, st, incident.OpenRun{Ref: ref, RunID: runID}, ReasonCreate, "could not create the investigation job")
-		return
+		return false
 	}
+	delete(c.createErrs, runID)
 	st.Started++
 	c.o.Metrics.created.Inc()
 	c.o.Log.Info("started investigation job", "run_id", runID, "incident", ref, "job", JobName(runID))
+	return true
 }
 
 func (c *Controller) error(ctx context.Context, st *Stats, stage, msg string, err error, kv ...any) {

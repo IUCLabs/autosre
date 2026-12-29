@@ -2,6 +2,7 @@ package incident
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -30,6 +31,9 @@ func TestIntegrationAgentRuns(t *testing.T) {
 	r, changed, err := s.RecordRun(ctx, RunUpdate{Ref: fresh, RunID: "run-a", Status: RunQueued, Actor: auth.System, For: agent})
 	if err != nil || !changed || r.Actor != agent.Name {
 		t.Fatalf("queue: %+v %v %v", r, changed, err)
+	}
+	if _, _, err := s.RecordRun(ctx, RunUpdate{Ref: fresh, RunID: "run-b", Status: RunQueued, Actor: auth.System, For: agent}); !errors.Is(err, ErrRunExists) {
+		t.Fatalf("second automatic run: %v", err)
 	}
 	if refs, _ := s.Uninvestigated(ctx, 24*time.Hour, 10); !reflect.DeepEqual(refs, []string{older}) {
 		t.Fatalf("an incident with a run is picked again: %v", refs)

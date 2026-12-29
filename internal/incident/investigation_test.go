@@ -59,6 +59,7 @@ func TestOwnsRunAndMayInvestigate(t *testing.T) {
 // invDB answers the investigation writes for incident 7 (testRef) in state investigating.
 type invDB struct {
 	run      []any
+	hasRun   bool
 	count    int
 	counted  int
 	same     []any
@@ -82,6 +83,8 @@ func (d *invDB) handler(sql string, a []any) ([][]any, error) {
 			return nil, nil
 		}
 		return [][]any{d.run}, nil
+	case hasRunSQL:
+		return [][]any{{d.hasRun}}, nil
 	case countRunsSQL, countFindingsSQL:
 		d.counted++
 		return [][]any{{d.count}}, nil

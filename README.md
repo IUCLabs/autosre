@@ -124,13 +124,14 @@ Durations need a unit (`30s`); bare numbers and sub-second values are rejected.
 
 With `agent_image` set, the leader runs each investigation as a Kubernetes Job in its own namespace; runs stay in Postgres. Every `agent_interval` it:
 
-- fails, as `autosre`, each open run of `agent_actor` whose Job is gone, failed, completed without closing the run, or older than `agent_timeout` plus two minutes, and deletes a still-running Job whose run is closed;
+- creates the Job of a queued run that has none (a create that failed or never happened), until the run is `max(4 × agent_interval, 2m)` old;
+- fails, as `autosre`, each open run of `agent_actor` whose Job is gone (or, for a queued run past that window, was never created), failed, completed without closing the run, or older than `agent_timeout` plus two minutes from the Job's creation, and deletes a still-running Job whose run is closed once it has run on for `max(2 × agent_interval, 1m)`; a finished Job is left to its TTL;
 - picks incidents in triage state `new` whose alert is firing, created within `agent_max_incident_age` and with no run at all, newest first, up to `agent_max_concurrent` minus the open runs. So an incident gets at most one automatic run, and a failed one is not retried;
-- queues a run as `autosre` on behalf of `agent_actor` (only the system may do this, only for an llm actor and only as `queued`; the run belongs to the llm, which moves it), then creates Job `autosre-<run id>`.
+- queues a run as `autosre` on behalf of `agent_actor` (only the system may do this, only for an llm actor and only as `queued`; the run belongs to the llm, which moves it), then creates Job `autosre-<run id>`. A failed create leaves the run queued and starts nothing more until the next pass; queueing refuses an incident that got a run meanwhile.
 
 The Job has `backoffLimit: 0`, `activeDeadlineSeconds` from `agent_timeout`, `ttlSecondsAfterFinished: 3600`, labels `autosre/run-id` and `autosre/incident`, a non-root read-only pod with all capabilities dropped and `RuntimeDefault` seccomp, and emptyDirs at `/tmp` (`HOME`) and `/ccproxy`. Its init container copies ccproxy into `/ccproxy`; the agent runs `autosre agent investigate` with `AUTOSRE_RUN_ID`, `AUTOSRE_INCIDENT_REF`, `AUTOSRE_API_URL`, `AUTOSRE_TOKEN` (from the Secret), `AUTOSRE_LLM_COMMAND=["/ccproxy/ccproxy","key","exec","--","claude","-p","--output-format","json"]` and the `llm_*` settings.
 
-autosre's service account needs `batch/jobs` create, get, list, watch and delete, and `pods` get and list, in its namespace.
+autosre's service account needs `batch/jobs` list, create and delete in its namespace.
 
 ### Upgrading from the alert issue writer
 

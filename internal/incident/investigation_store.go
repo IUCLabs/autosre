@@ -17,6 +17,8 @@ const runCols = `id, run_id, status, error, actor, actor_class, via, subject, cr
 
 const runByIDSQL = `SELECT ` + runCols + ` FROM investigation_runs WHERE incident_id = $1 AND run_id = $2 FOR UPDATE`
 
+const hasRunSQL = `SELECT EXISTS (SELECT 1 FROM investigation_runs WHERE incident_id = $1)`
+
 const countRunsSQL = `SELECT count(*) FROM investigation_runs WHERE incident_id = $1 AND actor_class = 'llm'`
 
 const insertRunSQL = `INSERT INTO investigation_runs (incident_id, run_id, actor, actor_class, via, subject, status, error)
@@ -109,7 +111,7 @@ func note(ctx context.Context, tx pgx.Tx, inc lockedIncident, a auth.Actor, kind
 
 // RecordRun starts a run or moves its status on, recording an event for each change; a repeated status changes nothing.
 // Only the owner moves a run, except that autosre or any person may fail an open one.
-// With For set, autosre queues a new run owned by that llm actor; nothing else may name For.
+// With For set, autosre queues a new run owned by that llm actor, only on an incident with no run; nothing else may name For.
 func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, error) {
 	owner := u.Actor
 	if u.For != (auth.Actor{}) {
@@ -139,6 +141,15 @@ func (s *TriageStore) RecordRun(ctx context.Context, u RunUpdate) (Run, bool, er
 			}
 			if changed, err = CheckRunStatus("", u.Status); err != nil {
 				return err
+			}
+			if u.For != (auth.Actor{}) {
+				var exists bool
+				if err := tx.QueryRow(ctx, hasRunSQL, inc.id).Scan(&exists); err != nil {
+					return err
+				}
+				if exists {
+					return ErrRunExists
+				}
 			}
 			if err := underCap(ctx, tx, countRunsSQL, inc.id, owner, MaxRuns); err != nil {
 				return err

@@ -34,7 +34,19 @@ func TestRecordRunQueuesForLLM(t *testing.T) {
 		t.Fatalf("cap: %v", err)
 	}
 
-	s, d = newInvDB(&invDB{run: runRow(RunQueued, investigator)})
+	s, d = newInvDB(&invDB{hasRun: true})
+	if _, _, err := s.RecordRun(context.Background(), RunUpdate{Ref: testRef, RunID: "run-3", Status: RunQueued, Actor: auth.System, For: investigator}); !errors.Is(err, ErrRunExists) {
+		t.Fatalf("second automatic run: %v", err)
+	}
+	if len(d.notes) != 0 || d.inserted[insertRunSQL] != nil {
+		t.Fatalf("second automatic run wrote %v %v", d.notes, d.inserted)
+	}
+	s, d = newInvDB(&invDB{hasRun: true})
+	if _, _, err := s.RecordRun(context.Background(), RunUpdate{Ref: testRef, RunID: "run-3", Status: RunQueued, Actor: carl}); err != nil || d.inserted[insertRunSQL] == nil {
+		t.Fatalf("a person's run must not need an empty incident: %v", err)
+	}
+
+	s, d = newInvDB(&invDB{run: runRow(RunQueued, investigator), hasRun: true})
 	if _, changed, err := s.RecordRun(context.Background(), RunUpdate{Ref: testRef, RunID: "inv-1", Status: RunQueued, Actor: auth.System, For: investigator}); err != nil || changed || len(d.notes) != 0 {
 		t.Fatalf("repeat: %v %v %v", changed, err, d.notes)
 	}

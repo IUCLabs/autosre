@@ -872,8 +872,14 @@ func TestAgentSettings(t *testing.T) {
 
 	p = writeFile(t, "agent_image: example.org/autosre:v1\n"+
 		"agent_api_url: http://a\nagent_token_secret: s\nccproxy_image: i\nccproxy_url: https://c\nccproxy_role: r\nccproxy_vault_addr: https://v\nagent_actor: api\n")
-	if _, err := Load(p, env(nil)); err != nil {
+	if _, err := Load(p, env(map[string]string{"AUTOSRE_API_TOKEN": "0123456789abcdef0123"})); err != nil {
 		t.Fatalf("the legacy api actor is an llm: %v", err)
+	}
+	if _, err := Load(p, env(nil)); err == nil || !strings.Contains(err.Error(), "AUTOSRE_API_TOKEN") {
+		t.Fatalf("the legacy api actor without AUTOSRE_API_TOKEN: %v", err)
+	}
+	if _, err := Load(writeFile(t, "agent_actor: api\n"), env(nil)); err != nil {
+		t.Fatalf("no token is needed while the agent is off: %v", err)
 	}
 }
 

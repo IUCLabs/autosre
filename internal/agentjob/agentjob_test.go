@@ -168,7 +168,7 @@ func TestTickAtCapStartsNothing(t *testing.T) {
 func TestTickFailsRunsWhoseJobIsDone(t *testing.T) {
 	old := now.Add(-time.Hour)
 	s := &fakeStore{open: []incident.OpenRun{
-		{Ref: "inc-00000000000000aa", RunID: "run-gone", Status: incident.RunQueued, CreatedAt: now},
+		{Ref: "inc-00000000000000aa", RunID: "run-gone", Status: incident.RunRunning, CreatedAt: now},
 		{Ref: "inc-00000000000000aa", RunID: "run-failed", Status: incident.RunRunning, CreatedAt: now},
 		{Ref: "inc-00000000000000aa", RunID: "run-done", Status: incident.RunRunning, CreatedAt: now},
 		{Ref: "inc-00000000000000aa", RunID: "run-late", Status: incident.RunRunning, CreatedAt: old},
@@ -216,16 +216,47 @@ func TestTickRaceWithFinishingAgentIsBenign(t *testing.T) {
 	}
 }
 
-func TestTickDeletesRunningJobsOfClosedRuns(t *testing.T) {
-	c, client, m := newController(t, &fakeStore{}, job("run-closed"), job("run-finished", batchv1.JobComplete))
+func TestTickDeletesRunningJobsOfClosedRunsAfterGrace(t *testing.T) {
+	failedJob := job("run-failed", batchv1.JobFailed)
+	failedJob.UID = "uid-failed"
+	c, client, m := newController(t, &fakeStore{}, job("run-closed"), job("run-finished", batchv1.JobComplete), failedJob)
+	all := []string{"autosre-run-closed", "autosre-run-failed", "autosre-run-finished"}
+	if st := c.Tick(context.Background()); st.Deleted != 0 || st.Failed != 0 {
+		t.Fatalf("a job whose run just closed may still be exiting: %+v", st)
+	}
+	c.o.Now = func() time.Time { return now.Add(c.o.OrphanGrace - time.Second) }
+	if st := c.Tick(context.Background()); st.Deleted != 0 {
+		t.Fatalf("deleted inside the grace: %+v", st)
+	}
+	if names := jobNames(t, client); !slices.Equal(names, all) {
+		t.Fatalf("jobs = %v", names)
+	}
+	c.o.Now = func() time.Time { return now.Add(c.o.OrphanGrace) }
 	if st := c.Tick(context.Background()); st.Deleted != 1 || st.Failed != 0 {
 		t.Fatalf("stats %+v", st)
 	}
-	if names := jobNames(t, client); !slices.Equal(names, []string{"autosre-run-finished"}) {
-		t.Fatalf("jobs = %v", names)
+	if names := jobNames(t, client); !slices.Equal(names, []string{"autosre-run-failed", "autosre-run-finished"}) {
+		t.Fatalf("finished jobs are left to their TTL; jobs = %v", names)
 	}
-	if testutil.ToFloat64(m.deleted) != 1 {
-		t.Fatal("delete not counted")
+	if testutil.ToFloat64(m.deleted) != 1 || len(c.orphans) != 0 {
+		t.Fatalf("delete not counted or orphan kept: %v", c.orphans)
+	}
+}
+
+func TestTickForgetsOrphanThatFinishes(t *testing.T) {
+	j := job("run-closed")
+	c, client, _ := newController(t, &fakeStore{}, j)
+	c.Tick(context.Background())
+	if len(c.orphans) != 1 {
+		t.Fatalf("orphans = %v", c.orphans)
+	}
+	j.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	if _, err := client.BatchV1().Jobs(ns).UpdateStatus(context.Background(), j, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.o.Now = func() time.Time { return now.Add(time.Hour) }
+	if st := c.Tick(context.Background()); st.Deleted != 0 || len(c.orphans) != 0 {
+		t.Fatalf("finished orphan deleted or kept: %+v %v", st, c.orphans)
 	}
 }
 
@@ -254,21 +285,131 @@ func TestTickDoesNotRecreateExistingJob(t *testing.T) {
 	}
 }
 
-func TestTickFailsRunWhenJobCreateFails(t *testing.T) {
-	s := &fakeStore{refs: []string{"inc-0000000000000001"}}
-	c, client, m := newController(t, s)
+func forbidCreates(client *fake.Clientset, creates *int) {
 	client.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		*creates++
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "batch", Resource: "jobs"}, "x", errors.New("rbac"))
 	})
+}
+
+func TestTickLeavesRunQueuedWhenJobCreateFails(t *testing.T) {
+	s := &fakeStore{refs: []string{"inc-0000000000000001", "inc-0000000000000002"}}
+	c, client, m := newController(t, s)
+	var creates int
+	forbidCreates(client, &creates)
 	st := c.Tick(context.Background())
-	if st.Started != 0 || st.Failed != 1 || st.Errors != 1 {
+	if st.Started != 0 || st.Failed != 0 || st.Errors != 1 || creates != 1 {
+		t.Fatalf("stats %+v creates %d", st, creates)
+	}
+	if len(s.updates) != 1 || s.updates[0].Status != incident.RunQueued {
+		t.Fatalf("a failed create must leave the run queued and start nothing more: %+v", s.updates)
+	}
+	if testutil.ToFloat64(m.errors.WithLabelValues(StageCreate)) != 1 || c.createErrs["run-0000000000000001"] != "Forbidden" {
+		t.Fatalf("create error not kept: %v", c.createErrs)
+	}
+
+	s.open = []incident.OpenRun{{Ref: "inc-0000000000000001", RunID: "run-0000000000000001", Status: incident.RunQueued, CreatedAt: now}}
+	s.updates, s.limit = nil, 0
+	if st := c.Tick(context.Background()); st.Open != 1 || st.Errors != 1 || creates != 2 || len(s.updates) != 0 || s.limit != 0 {
+		t.Fatalf("a still-failing retry must start nothing: %+v creates %d updates %+v limit %d", st, creates, s.updates, s.limit)
+	}
+
+	c.o.Now = func() time.Time { return now.Add(c.o.CreateWindow) }
+	s.refs = nil
+	st = c.Tick(context.Background())
+	if st.Failed != 1 || creates != 2 || len(s.updates) != 1 || s.updates[0].Status != incident.RunFailed ||
+		s.updates[0].Error != "could not create the investigation job: Forbidden" {
+		t.Fatalf("a queued run past the window fails with the create reason: %+v %+v", st, s.updates)
+	}
+	if testutil.ToFloat64(m.failed.WithLabelValues(ReasonCreate)) != 1 {
+		t.Fatal("create failure not counted")
+	}
+	s.open = nil
+	c.Tick(context.Background())
+	if len(c.createErrs) != 0 {
+		t.Fatalf("create errors of closed runs kept: %v", c.createErrs)
+	}
+}
+
+func TestTickCreatesJobForQueuedRunWithoutOne(t *testing.T) {
+	s := &fakeStore{open: []incident.OpenRun{
+		{Ref: "inc-00000000000000aa", RunID: "run-a", Status: incident.RunQueued, CreatedAt: now.Add(-time.Minute)},
+		{Ref: "inc-00000000000000aa", RunID: "run-old", Status: incident.RunQueued, CreatedAt: now.Add(-time.Hour)},
+	}}
+	c, client, m := newController(t, s)
+	st := c.Tick(context.Background())
+	if st.Open != 1 || st.Started != 1 || st.Failed != 1 || st.Errors != 0 {
 		t.Fatalf("stats %+v", st)
 	}
-	if len(s.updates) != 2 || s.updates[1].Status != incident.RunFailed || s.updates[1].Error != "could not create the investigation job" {
+	if names := jobNames(t, client); !slices.Equal(names, []string{"autosre-run-a"}) {
+		t.Fatalf("jobs = %v", names)
+	}
+	if len(s.updates) != 1 || s.updates[0].RunID != "run-old" || s.updates[0].Error != "investigation job is gone" {
 		t.Fatalf("updates %+v", s.updates)
 	}
-	if testutil.ToFloat64(m.errors.WithLabelValues(StageCreate)) != 1 || testutil.ToFloat64(m.failed.WithLabelValues(ReasonCreate)) != 1 {
+	if testutil.ToFloat64(m.created) != 1 || testutil.ToFloat64(m.failed.WithLabelValues(ReasonGone)) != 1 {
 		t.Fatal("metrics not updated")
+	}
+}
+
+func TestTickSkipsIncidentThatGotARun(t *testing.T) {
+	s := &fakeStore{refs: []string{"inc-0000000000000001", "inc-0000000000000002"}, recordErr: func(u incident.RunUpdate) error {
+		if u.Ref == "inc-0000000000000001" {
+			return incident.ErrRunExists
+		}
+		return nil
+	}}
+	c, client, _ := newController(t, s)
+	if st := c.Tick(context.Background()); st.Started != 1 || st.Errors != 0 {
+		t.Fatalf("stats %+v", st)
+	}
+	if names := jobNames(t, client); !slices.Equal(names, []string{"autosre-run-0000000000000002"}) {
+		t.Fatalf("jobs = %v", names)
+	}
+}
+
+func TestTickStopsReconcilingOnceCancelled(t *testing.T) {
+	var open []incident.OpenRun
+	for _, id := range []string{"run-a", "run-b", "run-c"} {
+		open = append(open, incident.OpenRun{Ref: "inc-00000000000000aa", RunID: id, Status: incident.RunRunning, CreatedAt: now})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &fakeStore{open: open, refs: []string{"inc-0000000000000001"}, recordErr: func(incident.RunUpdate) error {
+		cancel()
+		return nil
+	}}
+	c, _, _ := newController(t, s)
+	c.Tick(ctx)
+	if len(s.updates) != 1 {
+		t.Fatalf("kept writing after the leader context was cancelled: %+v", s.updates)
+	}
+}
+
+func TestDetachedOutlivesCancelOnlyBriefly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cctx, done := detached(ctx)
+	defer done()
+	cancel()
+	if cctx.Err() != nil {
+		t.Fatal("a write under way is cut off at once")
+	}
+	select {
+	case <-cctx.Done():
+	case <-time.After(handoverGrace + 2*time.Second):
+		t.Fatal("a write outlived the handover grace")
+	}
+	if handoverGrace >= 5*time.Second {
+		t.Fatal("handover grace must stay inside the lease handover window")
+	}
+}
+
+func TestDeadlineCountsFromJobCreation(t *testing.T) {
+	s := &fakeStore{open: []incident.OpenRun{{Ref: "inc-00000000000000aa", RunID: "run-a", Status: incident.RunRunning, CreatedAt: now.Add(-20 * time.Minute)}}}
+	j := job("run-a")
+	j.CreationTimestamp = metav1.NewTime(now.Add(-time.Minute))
+	c, _, _ := newController(t, s, j)
+	if st := c.Tick(context.Background()); st.Open != 1 || st.Failed != 0 {
+		t.Fatalf("a late-created job got the run's deadline: %+v", st)
 	}
 }
 

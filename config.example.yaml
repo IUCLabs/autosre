@@ -83,7 +83,8 @@ leader_election_lease: autosre
 leader_election_namespace: ""
 # Investigation Jobs, run by the leader; off until agent_image is set. Each new, firing incident created within
 # agent_max_incident_age that never had a run gets one queued run for agent_actor (an llm api actor) and one Job.
-#agent_image: ghcr.io/iuclabs/autosre:vX.Y.Z
+# agent_image is the `agent` Dockerfile target (autosre plus Claude Code), not the distroless service image.
+#agent_image: <registry>/autosre-agent:vX.Y.Z
 agent_interval: 30s
 agent_max_concurrent: 3
 agent_timeout: 15m

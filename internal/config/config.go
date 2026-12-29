@@ -738,6 +738,9 @@ func (c Config) validateAgent() error {
 	if !c.agentActorIsLLM() {
 		return fmt.Errorf("agent_actor %s must be an llm api actor when agent_image is set", c.AgentActor)
 	}
+	if c.AgentActor == LegacyAPIActor && c.APIToken == "" {
+		return fmt.Errorf("agent_actor %s needs %sAPI_TOKEN when agent_image is set", LegacyAPIActor, EnvPrefix)
+	}
 	if !dnsSubdomainRE.MatchString(c.AgentServiceAccount) {
 		return fmt.Errorf("agent_service_account must be a DNS subdomain name, got %q", c.AgentServiceAccount)
 	}
