@@ -39,15 +39,22 @@ if (typeof module !== "undefined") module.exports = { dropBefore: dropBefore };
     else rows[rows.length - 1].classList.add("queue-drop-after");
   }
 
-  rows.forEach(function (li) {
-    li.setAttribute("draggable", "true");
-    li.querySelectorAll("a").forEach(function (a) { a.setAttribute("draggable", "false"); });
+  window.addEventListener("pageshow", function () { sent = false; });
 
-    li.addEventListener("dragstart", function (e) {
+  rows.forEach(function (li) {
+    var grip = document.createElement("span");
+    grip.className = "queue-grip";
+    grip.setAttribute("aria-hidden", "true");
+    grip.setAttribute("draggable", "true");
+    grip.textContent = "\u2807";
+    li.insertBefore(grip, li.firstChild);
+
+    grip.addEventListener("dragstart", function (e) {
       if (sent) { e.preventDefault(); return; }
       from = rows.indexOf(li);
       e.dataTransfer.effectAllowed = "move";
       e.dataTransfer.setData("text/plain", refs[from]);
+      if (e.dataTransfer.setDragImage) e.dataTransfer.setDragImage(li, 0, 0);
       li.classList.add("queue-dragging");
     });
 
@@ -76,7 +83,7 @@ if (typeof module !== "undefined") module.exports = { dropBefore: dropBefore };
       form.submit();
     });
 
-    li.addEventListener("dragend", function () {
+    grip.addEventListener("dragend", function () {
       li.classList.remove("queue-dragging");
       clear();
       from = -1;
@@ -88,5 +95,8 @@ if (typeof module !== "undefined") module.exports = { dropBefore: dropBefore };
   });
 
   var hint = document.getElementById("queue-drag-hint");
-  if (hint) hint.hidden = false;
+  if (hint) {
+    list.setAttribute("aria-describedby", "queue-drag-hint");
+    hint.hidden = false;
+  }
 })();

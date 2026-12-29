@@ -14,7 +14,7 @@
 <h2 id="waiting">Waiting</h2>
 {{if .Rows}}
 {{if .Draggable}}<p class="muted" id="queue-drag-hint" hidden>You can drag a waiting incident to a new place in the queue; the Top, Up and Down buttons make the same moves from the keyboard or a touch screen.</p>
-{{end}}<ol class="queue list-group list-group-numbered" aria-labelledby="waiting"{{if .Draggable}} aria-describedby="queue-drag-hint" data-reorder{{if .Queue.WaitingTruncated}} data-truncated{{end}}{{end}}>
+{{end}}<ol class="queue list-group list-group-numbered" aria-labelledby="waiting"{{if .Draggable}} data-reorder{{if .Queue.WaitingTruncated}} data-truncated{{end}}{{end}}>
 {{range .Rows}}<li class="list-group-item queue-item" data-ref="{{.Ref}}">
 <div class="queue-info">
 <a class="text-nowrap" href="/incidents/{{.Ref}}">{{.Ref}}</a>

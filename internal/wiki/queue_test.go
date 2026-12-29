@@ -70,7 +70,7 @@ func TestQueuePageRendersSections(t *testing.T) {
 	for _, s := range []string{
 		`<a class="nav-link active" href="/queue" aria-current="page">Agent queue</a>`,
 		`<h2 id="waiting">Waiting</h2>`,
-		`<ol class="queue list-group list-group-numbered" aria-labelledby="waiting" aria-describedby="queue-drag-hint" data-reorder>`,
+		`<ol class="queue list-group list-group-numbered" aria-labelledby="waiting" data-reorder>`,
 		`<a class="text-nowrap" href="/incidents/` + refA + `">` + refA + `</a>`,
 		`<bdi class="alertname">KubePodCrashLooping</bdi>`,
 		`<span class="badge sev-critical"><bdi>critical</bdi></span>`,
@@ -198,6 +198,9 @@ func TestQueueDragAndDrop(t *testing.T) {
 	if strings.Contains(body, "data-truncated") {
 		t.Error("untruncated list marked truncated")
 	}
+	if strings.Contains(body, "aria-describedby") {
+		t.Error("list describedby the hidden drag hint before queue.js runs")
+	}
 	if _, err := staticFS.ReadFile("static/_queue.test.js"); err == nil {
 		t.Error("the node test for queue.js is embedded")
 	}
@@ -205,7 +208,7 @@ func TestQueueDragAndDrop(t *testing.T) {
 	q := queueResp(true)
 	q.WaitingTruncated = true
 	f = newFixture(t, time.Second, jsonReply(http.StatusOK, q))
-	if body := f.get(t, "/queue", userTok).Body.String(); !strings.Contains(body, `aria-describedby="queue-drag-hint" data-reorder data-truncated>`) {
+	if body := f.get(t, "/queue", userTok).Body.String(); !strings.Contains(body, `aria-labelledby="waiting" data-reorder data-truncated>`) {
 		t.Error("truncated list not marked for queue.js")
 	}
 
