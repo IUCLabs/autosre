@@ -168,7 +168,7 @@ func NewHandler(o Options) (*Handler, error) {
 		return nil, err
 	}
 	h := &Handler{o: o, pages: map[string]*template.Template{}, assets: assets}
-	for _, p := range []string{"incidents", "incident", "issues", "error"} {
+	for _, p := range []string{"incidents", "incident", "issues", "queue", "error"} {
 		t, err := template.New("layout.html").Funcs(funcs).Funcs(template.FuncMap{"asset": h.assetURL}).ParseFS(templateFS, "templates/layout.html", "templates/"+p+".html")
 		if err != nil {
 			return nil, err
@@ -189,6 +189,8 @@ func (h *Handler) Register(handle func(pattern string, handler http.Handler)) {
 	handle("POST /incidents/{ref}/triage", secure(http.HandlerFunc(h.triageAction)))
 	handle("POST /incidents/{ref}/issues", secure(http.HandlerFunc(h.issueAction)))
 	handle("GET /issues", secure(http.HandlerFunc(h.issues)))
+	handle("GET "+queuePath, secure(http.HandlerFunc(h.queue)))
+	handle("POST "+queueMovePath, secure(http.HandlerFunc(h.queueMove)))
 	handle("/", secure(http.HandlerFunc(h.notFound)))
 }
 
@@ -215,6 +217,10 @@ var funcs = template.FuncMap{
 		return t.UTC().Format("2006-01-02 15:04:05 UTC")
 	},
 	"signOut":    func() string { return signOutPath },
+	"backName":   backName,
+	"ago":        ago,
+	"sevClass":   sevClass,
+	"runClass":   runClass,
 	"has":        func(s []string, v string) bool { return slices.Contains(s, v) },
 	"severities": func() []string { return severities },
 	"title": func(labels map[string]string) string {
@@ -440,7 +446,10 @@ func (h *Handler) apiFailed(w http.ResponseWriter, r *http.Request, page string,
 		h.fail(w, http.StatusGatewayTimeout, "autosre is slow", "autosre did not answer in time. Try again in a moment.", "", 0)
 	case errors.As(err, &ae):
 		back := ""
-		if r.Method == http.MethodPost {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == queueMovePath:
+			back = queuePath
+		case r.Method == http.MethodPost:
 			back = "/incidents/" + r.PathValue("ref")
 		}
 		h.apiError(w, page, ae, back)
@@ -472,7 +481,7 @@ func (h *Handler) apiError(w http.ResponseWriter, page string, ae *APIError, bac
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		msg := "autosre is busy right now; this page retries by itself."
 		if back != "" {
-			msg = "autosre is busy right now, so the wiki could not show the incident. Go back to it in a moment."
+			msg = "autosre is busy right now, so the wiki could not show the " + backName(back) + ". Go back to it in a moment."
 		}
 		h.page(w, http.StatusServiceUnavailable, "autosre is busy", msg, "", retryIn(retry), back)
 	case ae.Status == http.StatusServiceUnavailable && ae.Message == auth.ErrUnavailable.Error():
@@ -508,6 +517,14 @@ func (h *Handler) apiError(w http.ResponseWriter, page string, ae *APIError, bac
 		h.o.Log.Warn("autosre api error", "page", page, "status", ae.Status)
 		h.fail(w, http.StatusBadGateway, "autosre error", "autosre could not answer this request.", "", 0)
 	}
+}
+
+// backName names the page a back link leads to.
+func backName(back string) string {
+	if back == queuePath {
+		return "queue"
+	}
+	return "incident"
 }
 
 func (h *Handler) fail(w http.ResponseWriter, status int, heading, msg, detail string, retry int) {
