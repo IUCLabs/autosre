@@ -54,7 +54,7 @@ var (
 	ErrRunNotFound = errors.New("run_id names no run of this incident")
 	// ErrRunOwner means a run is written to by an actor other than the one that started it.
 	ErrRunOwner = errors.New("run belongs to another actor")
-	// ErrRunExists means autosre queued a run for an llm on an incident that already has a run.
+	// ErrRunExists means autosre queued a run for an llm on an incident that already has a run, or used up MaxAutoAttempts.
 	ErrRunExists = errors.New("incident already has a run")
 	// ErrRunFinished means a run already succeeded or failed.
 	ErrRunFinished = errors.New("run has finished")

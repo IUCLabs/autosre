@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +40,13 @@ type fakeStore struct {
 	updates   []incident.RunUpdate
 	recordErr func(incident.RunUpdate) error
 	openErr   error
+	marked    []string
+	markErr   error
+}
+
+func (s *fakeStore) MarkJobStarted(_ context.Context, ref, runID string) error {
+	s.marked = append(s.marked, ref+"/"+runID)
+	return s.markErr
 }
 
 func (s *fakeStore) OpenRunsOf(_ context.Context, a auth.Actor) ([]incident.OpenRun, error) {
@@ -275,13 +283,34 @@ func TestTickDoesNotRecreateExistingJob(t *testing.T) {
 		t.Fatalf("creates %d updates %+v", creates, s.updates)
 	}
 
+	if !slices.Equal(s.marked, slices.Repeat([]string{"inc-00000000000000aa/run-a"}, 3)) {
+		t.Fatalf("an adopted job must mark its run started each tick until the store says it is: %v", s.marked)
+	}
+
 	s = &fakeStore{refs: []string{"inc-0000000000000001"}}
-	c, client, _ = newController(t, s)
+	c, client, m := newController(t, s)
 	client.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewAlreadyExists(schema.GroupResource{Group: "batch", Resource: "jobs"}, "x")
 	})
-	if st := c.Tick(context.Background()); st.Started != 1 || st.Failed != 0 || len(s.updates) != 1 {
-		t.Fatalf("an existing job is the run's job: %+v %+v", st, s.updates)
+	if st := c.Tick(context.Background()); st.Started != 0 || st.Failed != 0 || len(s.updates) != 1 {
+		t.Fatalf("an existing job is the run's job but was not started here: %+v %+v", st, s.updates)
+	}
+	if testutil.ToFloat64(m.created) != 0 || !slices.Equal(s.marked, []string{"inc-0000000000000001/run-0000000000000001"}) || c.createFailing {
+		t.Fatalf("created %v marked %v failing %v", testutil.ToFloat64(m.created), s.marked, c.createFailing)
+	}
+}
+
+func TestTickMarksAStartedRunOnlyOnce(t *testing.T) {
+	s := &fakeStore{open: []incident.OpenRun{{Ref: "inc-00000000000000aa", RunID: "run-a", Status: incident.RunRunning, CreatedAt: now, JobStarted: true}}}
+	c, _, _ := newController(t, s, job("run-a"))
+	c.Tick(context.Background())
+	if len(s.marked) != 0 {
+		t.Fatalf("marked again: %v", s.marked)
+	}
+	s = &fakeStore{refs: []string{"inc-0000000000000001"}, markErr: errors.New("db down")}
+	c, _, m := newController(t, s)
+	if st := c.Tick(context.Background()); st.Started != 1 || st.Errors != 1 || testutil.ToFloat64(m.errors.WithLabelValues(StageMark)) != 1 {
+		t.Fatalf("a failed mark must not undo the start: %+v", st)
 	}
 }
 
@@ -304,7 +333,7 @@ func TestTickLeavesRunQueuedWhenJobCreateFails(t *testing.T) {
 	if len(s.updates) != 1 || s.updates[0].Status != incident.RunQueued {
 		t.Fatalf("a failed create must leave the run queued and start nothing more: %+v", s.updates)
 	}
-	if testutil.ToFloat64(m.errors.WithLabelValues(StageCreate)) != 1 || c.createErrs["run-0000000000000001"] != "Forbidden" {
+	if testutil.ToFloat64(m.errors.WithLabelValues(StageCreate)) != 1 || c.createErrs[runKey{"inc-0000000000000001", "run-0000000000000001"}] != "Forbidden" {
 		t.Fatalf("create error not kept: %v", c.createErrs)
 	}
 
@@ -317,7 +346,7 @@ func TestTickLeavesRunQueuedWhenJobCreateFails(t *testing.T) {
 	c.o.Now = func() time.Time { return now.Add(c.o.CreateWindow) }
 	s.refs = nil
 	st = c.Tick(context.Background())
-	if st.Failed != 1 || creates != 2 || len(s.updates) != 1 || s.updates[0].Status != incident.RunFailed ||
+	if st.Failed != 1 || creates != 3 || len(s.updates) != 1 || s.updates[0].Status != incident.RunFailed ||
 		s.updates[0].Error != "could not create the investigation job: Forbidden" {
 		t.Fatalf("a queued run past the window fails with the create reason: %+v %+v", st, s.updates)
 	}
@@ -492,5 +521,224 @@ func TestRunStopsWithContext(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return after cancel")
+	}
+}
+
+type modelRun struct {
+	ref, id, status string
+	created         time.Time
+	started         bool
+}
+
+// modelStore keeps runs as the Postgres store does for the controller, so whole outages can be played through.
+type modelStore struct {
+	incidents []string
+	runs      []*modelRun
+	now       func() time.Time
+}
+
+func (s *modelStore) runsOf(ref string) []*modelRun {
+	var out []*modelRun
+	for _, r := range s.runs {
+		if r.ref == ref {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (s *modelStore) mayQueue(ref string) bool {
+	rs := s.runsOf(ref)
+	for _, r := range rs {
+		if r.status != incident.RunFailed || r.started {
+			return false
+		}
+	}
+	return len(rs) < incident.MaxAutoAttempts
+}
+
+func (s *modelStore) OpenRunsOf(context.Context, auth.Actor) ([]incident.OpenRun, error) {
+	var out []incident.OpenRun
+	for _, r := range s.runs {
+		if !incident.RunFinished(r.status) {
+			out = append(out, incident.OpenRun{Ref: r.ref, RunID: r.id, Status: r.status, CreatedAt: r.created, JobStarted: r.started})
+		}
+	}
+	return out, nil
+}
+
+func (s *modelStore) Uninvestigated(_ context.Context, _ time.Duration, limit int) ([]string, error) {
+	var out []string
+	for i := len(s.incidents) - 1; i >= 0 && len(out) < limit; i-- {
+		if s.mayQueue(s.incidents[i]) {
+			out = append(out, s.incidents[i])
+		}
+	}
+	return out, nil
+}
+
+func (s *modelStore) RecordRun(_ context.Context, u incident.RunUpdate) (incident.Run, bool, error) {
+	if u.Status == incident.RunQueued {
+		if !s.mayQueue(u.Ref) {
+			return incident.Run{}, false, incident.ErrRunExists
+		}
+		s.runs = append(s.runs, &modelRun{ref: u.Ref, id: u.RunID, status: u.Status, created: s.now()})
+		return incident.Run{}, true, nil
+	}
+	for _, r := range s.runs {
+		if r.ref == u.Ref && r.id == u.RunID {
+			if incident.RunFinished(r.status) {
+				return incident.Run{}, false, incident.ErrRunFinished
+			}
+			r.status = u.Status
+			return incident.Run{}, true, nil
+		}
+	}
+	return incident.Run{}, false, incident.ErrRunNotFound
+}
+
+func (s *modelStore) MarkJobStarted(_ context.Context, ref, runID string) error {
+	for _, r := range s.runs {
+		if r.ref == ref && r.id == runID {
+			r.started = true
+		}
+	}
+	return nil
+}
+
+func newModelController(t *testing.T, s *modelStore) (*Controller, *fake.Clientset, *time.Time) {
+	t.Helper()
+	c, client, _ := newController(t, &fakeStore{})
+	clock := now
+	c.o.Store, c.o.Now = s, func() time.Time { return clock }
+	s.now = c.o.Now
+	return c, client, &clock
+}
+
+// failCreates fails real creates while *down and dry-run creates while *probeDown, counting each kind.
+func failCreates(client *fake.Clientset, down, probeDown *bool, creates, probes *int) {
+	client.PrependReactor("create", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		ca := a.(k8stesting.CreateActionImpl)
+		forbidden := apierrors.NewForbidden(schema.GroupResource{Group: "batch", Resource: "jobs"}, "x", errors.New("rbac"))
+		if slices.Contains(ca.CreateOptions.DryRun, metav1.DryRunAll) {
+			*probes++
+			if *probeDown {
+				return true, nil, forbidden
+			}
+			return true, ca.GetObject(), nil
+		}
+		*creates++
+		if *down {
+			return true, nil, forbidden
+		}
+		return false, nil, nil
+	})
+}
+
+func TestCreateOutageRetriesIncidentAndQueuesNoNewOne(t *testing.T) {
+	s := &modelStore{incidents: []string{"inc-000000000000000a"}}
+	c, client, clock := newModelController(t, s)
+	down, probeDown := true, true
+	var creates, probes int
+	failCreates(client, &down, &probeDown, &creates, &probes)
+
+	c.Tick(context.Background())
+	if len(s.runs) != 1 || creates != 1 || !c.createFailing {
+		t.Fatalf("runs %d creates %d", len(s.runs), creates)
+	}
+	s.incidents = append(s.incidents, "inc-000000000000000b")
+	for range 10 {
+		*clock = clock.Add(c.o.CreateWindow / 4)
+		c.Tick(context.Background())
+	}
+	if s.runs[0].status != incident.RunFailed || s.runs[0].started {
+		t.Fatalf("a run past the window must fail as never started: %+v", s.runs[0])
+	}
+	if len(s.runs) != 1 || probes == 0 {
+		t.Fatalf("an incident was queued while creates fail: runs %d probes %d", len(s.runs), probes)
+	}
+	if names := jobNames(t, client); len(names) != 0 {
+		t.Fatalf("a probe left a job: %v", names)
+	}
+
+	down, probeDown = false, false
+	*clock = clock.Add(c.o.Interval)
+	st := c.Tick(context.Background())
+	if st.Started != 2 || c.createFailing || len(s.runsOf("inc-000000000000000a")) != 2 || len(s.runsOf("inc-000000000000000b")) != 1 {
+		t.Fatalf("after the outage the failed incident is picked again with the new one: %+v %+v", st, s.runs)
+	}
+	for _, r := range s.runs[1:] {
+		if !r.started {
+			t.Fatalf("a created job must mark its run started: %+v", r)
+		}
+	}
+
+	s.runs[1].status = incident.RunFailed
+	*clock = clock.Add(c.o.Interval)
+	c.Tick(context.Background())
+	if len(s.runsOf("inc-000000000000000a")) != 2 {
+		t.Fatalf("a run that started and failed is retried: %+v", s.runsOf("inc-000000000000000a"))
+	}
+}
+
+func TestNeverStartedRunsAreRetriedAtMostThreeTimes(t *testing.T) {
+	s := &modelStore{incidents: []string{"inc-000000000000000a"}}
+	c, client, clock := newModelController(t, s)
+	down, probeDown := true, false
+	var creates, probes int
+	failCreates(client, &down, &probeDown, &creates, &probes)
+	for range 40 {
+		*clock = clock.Add(c.o.CreateWindow / 4)
+		c.Tick(context.Background())
+	}
+	if len(s.runs) != incident.MaxAutoAttempts {
+		t.Fatalf("runs = %d, want %d", len(s.runs), incident.MaxAutoAttempts)
+	}
+	for _, r := range s.runs {
+		if r.status != incident.RunFailed || r.started {
+			t.Fatalf("run %+v", r)
+		}
+	}
+	if refs, _ := s.Uninvestigated(context.Background(), 0, 10); len(refs) != 0 {
+		t.Fatalf("an incident past its attempts is still picked: %v", refs)
+	}
+}
+
+func TestTickKeysJobsByIncidentAndRun(t *testing.T) {
+	other := job("run-a")
+	other.Labels[LabelIncident] = "inc-00000000000000bb"
+	s := &fakeStore{open: []incident.OpenRun{{Ref: "inc-00000000000000aa", RunID: "run-a", Status: incident.RunRunning, CreatedAt: now, JobStarted: true}}}
+	c, _, _ := newController(t, s, other)
+	st := c.Tick(context.Background())
+	if st.Failed != 1 || len(s.updates) != 1 || s.updates[0].Error != "investigation job is gone" {
+		t.Fatalf("another incident's job with the same run id was taken as this run's: %+v %+v", st, s.updates)
+	}
+	if len(c.orphans) != 1 {
+		t.Fatalf("the other incident's job must be an orphan: %v", c.orphans)
+	}
+}
+
+func TestTickFailsRunWhoseJobNameIsTooLong(t *testing.T) {
+	long := "run-" + strings.Repeat("a", 56)
+	s := &fakeStore{
+		open: []incident.OpenRun{
+			{Ref: "inc-00000000000000aa", RunID: long, Status: incident.RunQueued, CreatedAt: now},
+			{Ref: "inc-00000000000000aa", RunID: "run-b", Status: incident.RunQueued, CreatedAt: now},
+		},
+		refs: []string{"inc-0000000000000001"},
+	}
+	c, client, m := newController(t, s)
+	st := c.Tick(context.Background())
+	if st.Failed != 1 || st.Started != 2 || st.Errors != 0 || c.createFailing {
+		t.Fatalf("stats %+v", st)
+	}
+	if s.updates[0].RunID != long || s.updates[0].Status != incident.RunFailed || s.updates[0].Error != "run id is too long for a job name" {
+		t.Fatalf("updates %+v", s.updates)
+	}
+	if names := jobNames(t, client); !slices.Equal(names, []string{"autosre-run-0000000000000001", "autosre-run-b"}) {
+		t.Fatalf("jobs = %v", names)
+	}
+	if testutil.ToFloat64(m.failed.WithLabelValues(ReasonCreate)) != 1 {
+		t.Fatal("failure not counted")
 	}
 }

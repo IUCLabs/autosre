@@ -10,6 +10,7 @@ const (
 	StageDelete = "delete"
 	StageQueue  = "queue"
 	StageCreate = "create"
+	StageMark   = "mark"
 )
 
 // Metrics are the agent job controller's Prometheus collectors.
@@ -30,7 +31,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}),
 		created: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "autosre_agent_jobs_created_total",
-			Help: "Investigation Jobs created.",
+			Help: "Investigation Jobs the controller created; adopting one that already existed is not counted.",
 		}),
 		deleted: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "autosre_agent_jobs_deleted_total",
@@ -42,14 +43,14 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}, []string{"reason"}),
 		errors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "autosre_agent_errors_total",
-			Help: "Agent job controller failures, by stage (runs, list, fail, delete, queue, create).",
+			Help: "Agent job controller failures, by stage (runs, list, fail, delete, queue, create, mark).",
 		}, []string{"stage"}),
 	}
 	reg.MustRegister(m.open, m.created, m.deleted, m.failed, m.errors)
 	for _, r := range []string{ReasonGone, ReasonFailed, ReasonCompleted, ReasonDeadline, ReasonCreate} {
 		m.failed.WithLabelValues(r)
 	}
-	for _, s := range []string{StageRuns, StageList, StageFail, StageDelete, StageQueue, StageCreate} {
+	for _, s := range []string{StageRuns, StageList, StageFail, StageDelete, StageQueue, StageCreate, StageMark} {
 		m.errors.WithLabelValues(s)
 	}
 	return m

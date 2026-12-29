@@ -124,14 +124,16 @@ Durations need a unit (`30s`); bare numbers and sub-second values are rejected.
 
 With `agent_image` set, the leader runs each investigation as a Kubernetes Job in its own namespace; runs stay in Postgres. Every `agent_interval` it:
 
-- creates the Job of a queued run that has none (a create that failed or never happened), until the run is `max(4 × agent_interval, 2m)` old;
-- fails, as `autosre`, each open run of `agent_actor` whose Job is gone (or, for a queued run past that window, was never created), failed, completed without closing the run, or older than `agent_timeout` plus two minutes from the Job's creation, and deletes a still-running Job whose run is closed once it has run on for `max(2 × agent_interval, 1m)`; a finished Job is left to its TTL;
-- picks incidents in triage state `new` whose alert is firing, created within `agent_max_incident_age` and with no run at all, newest first, up to `agent_max_concurrent` minus the open runs. So an incident gets at most one automatic run, and a failed one is not retried;
-- queues a run as `autosre` on behalf of `agent_actor` (only the system may do this, only for an llm actor and only as `queued`; the run belongs to the llm, which moves it), then creates Job `autosre-<run id>`. A failed create leaves the run queued and starts nothing more until the next pass; queueing refuses an incident that got a run meanwhile.
+- creates the Job of a queued automatic run that has none (a create that failed or never happened), until the run is `max(4 × agent_interval, 2m)` old. A queued run whose Job name would pass 63 characters is failed at once;
+- fails, as `autosre`, each open automatic run whose Job is gone (or, for a queued run past that window, was never created), failed, completed without closing the run, or older than `agent_timeout` plus two minutes from the Job's creation, and deletes a still-running Job whose run is closed once it has run on for `max(2 × agent_interval, 1m)`; a finished Job is left to its TTL. Jobs are matched to runs by both labels, `autosre/incident` and `autosre/run-id`;
+- picks incidents in triage state `new` whose alert is firing, created within `agent_max_incident_age` and with no run other than automatic ones whose Job was never created, newest first, up to `agent_max_concurrent` minus the open runs. So an incident whose Job could never be created is retried, up to 3 runs in all; a run that started (its Job was created or found, or the agent moved it) and failed is not retried;
+- queues an automatic run as `autosre` on behalf of `agent_actor` (only the system may do this, only for an llm actor and only as `queued`; the run belongs to the llm, which moves it), then creates Job `autosre-<run id>` and records the run as started. A failed create leaves the run queued and starts nothing more until the next pass; queueing refuses an incident that got a run meanwhile.
+
+Only automatic runs get Jobs: a run `agent_actor` posts through the API with its own token is never adopted, and it counts as the incident's run. While the last Job create failed, no new incident is queued; queued runs are retried, and once none is left the leader dry-runs a create each pass until one succeeds. `autosre_agent_jobs_created_total` counts only Jobs the controller created, not ones it found already there.
 
 The Job has `backoffLimit: 0`, `activeDeadlineSeconds` from `agent_timeout`, `ttlSecondsAfterFinished: 3600`, labels `autosre/run-id` and `autosre/incident`, a non-root read-only pod with all capabilities dropped and `RuntimeDefault` seccomp, and emptyDirs at `/tmp` (`HOME`) and `/ccproxy`. Its init container copies ccproxy into `/ccproxy`; the agent runs `autosre agent investigate` with `AUTOSRE_RUN_ID`, `AUTOSRE_INCIDENT_REF`, `AUTOSRE_API_URL`, `AUTOSRE_TOKEN` (from the Secret), `AUTOSRE_LLM_COMMAND=["/ccproxy/ccproxy","key","exec","--","claude","-p","--output-format","json"]` and the `llm_*` settings.
 
-autosre's service account needs `batch/jobs` list, create and delete in its namespace.
+autosre's service account needs `batch/jobs` list, create (also used for the dry-run) and delete in its namespace.
 
 ### Upgrading from the alert issue writer
 
