@@ -37,7 +37,7 @@ func TestJobSpec(t *testing.T) {
 		t.Fatalf("job spec %+v", j.Spec)
 	}
 	p := j.Spec.Template.Spec
-	if p.ServiceAccountName != "autosre-agent" || !*p.AutomountServiceAccountToken || p.RestartPolicy != corev1.RestartPolicyNever || *p.EnableServiceLinks {
+	if p.ServiceAccountName != "autosre-agent" || *p.AutomountServiceAccountToken || p.RestartPolicy != corev1.RestartPolicyNever || *p.EnableServiceLinks {
 		t.Fatalf("pod spec %+v", p)
 	}
 	if !*p.SecurityContext.RunAsNonRoot || *p.SecurityContext.RunAsUser == 0 || p.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
@@ -53,12 +53,19 @@ func TestJobSpec(t *testing.T) {
 			t.Errorf("%s has no resources", c.Name)
 		}
 	}
-	vols := map[string]bool{}
+	vols := map[string]corev1.Volume{}
 	for _, v := range p.Volumes {
-		vols[v.Name] = v.EmptyDir != nil
+		vols[v.Name] = v
 	}
-	if !vols["tmp"] || !vols["ccproxy"] || len(vols) != 2 {
+	if vols["tmp"].EmptyDir == nil || vols["ccproxy"].EmptyDir == nil || len(vols) != 3 {
 		t.Fatalf("volumes %+v", p.Volumes)
+	}
+	vt := vols["vault-token"].Projected
+	if vt == nil || len(vt.Sources) != 1 || vt.Sources[0].ServiceAccountToken == nil {
+		t.Fatalf("vault-token volume %+v", vols["vault-token"])
+	}
+	if sat := vt.Sources[0].ServiceAccountToken; sat.Audience != "vault" || sat.Path != "token" || sat.ExpirationSeconds == nil || *sat.ExpirationSeconds < 600 {
+		t.Fatalf("vault token projection %+v", sat)
 	}
 
 	init := p.InitContainers[0]
@@ -74,7 +81,8 @@ func TestJobSpec(t *testing.T) {
 	for _, m := range main.VolumeMounts {
 		mounts[m.MountPath] = m
 	}
-	if mounts["/tmp"].Name != "tmp" || mounts["/ccproxy"].Name != "ccproxy" || !mounts["/ccproxy"].ReadOnly {
+	if mounts["/tmp"].Name != "tmp" || mounts["/ccproxy"].Name != "ccproxy" || !mounts["/ccproxy"].ReadOnly ||
+		mounts["/var/run/secrets/vault"].Name != "vault-token" || !mounts["/var/run/secrets/vault"].ReadOnly || len(mounts) != 3 {
 		t.Fatalf("main mounts %+v", main.VolumeMounts)
 	}
 	if !main.Resources.Requests.Cpu().Equal(resource.MustParse("250m")) || !main.Resources.Limits.Memory().Equal(resource.MustParse("1Gi")) {

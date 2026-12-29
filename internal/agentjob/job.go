@@ -34,6 +34,11 @@ const JobPrefix = "autosre-"
 const (
 	ccproxyDir = "/ccproxy"
 	tmpDir     = "/tmp"
+	// vaultTokenDir is where ccproxy's key client looks for a Vault-audience token before the default SA token.
+	vaultTokenDir      = "/var/run/secrets/vault"
+	vaultTokenAudience = "vault"
+	// vaultTokenTTL is short since kubelet refreshes projected tokens before they expire, however long the Job runs.
+	vaultTokenTTL = int64(3600)
 	// nonRootID is distroless's nonroot user, so runAsNonRoot holds whatever USER the images name.
 	nonRootID = 65532
 	// TTLAfterFinished keeps a finished Job's pod logs readable for an hour.
@@ -130,7 +135,7 @@ func (s Spec) Job(runID, ref string) *batchv1.Job {
 				Spec: corev1.PodSpec{
 					RestartPolicy:                corev1.RestartPolicyNever,
 					ServiceAccountName:           s.ServiceAccount,
-					AutomountServiceAccountToken: ptr.To(true),
+					AutomountServiceAccountToken: ptr.To(false),
 					EnableServiceLinks:           ptr.To(false),
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot:   ptr.To(true),
@@ -158,11 +163,16 @@ func (s Spec) Job(runID, ref string) *batchv1.Job {
 						VolumeMounts: []corev1.VolumeMount{
 							{Name: "tmp", MountPath: tmpDir},
 							{Name: "ccproxy", MountPath: ccproxyDir, ReadOnly: true},
+							{Name: "vault-token", MountPath: vaultTokenDir, ReadOnly: true},
 						},
 					}},
 					Volumes: []corev1.Volume{
 						{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse("1Gi"))}}},
 						{Name: "ccproxy", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse("128Mi"))}}},
+						{Name: "vault-token", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+							Sources: []corev1.VolumeProjection{{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+								Audience: vaultTokenAudience, ExpirationSeconds: ptr.To(vaultTokenTTL), Path: "token"}}},
+						}}},
 					},
 				},
 			},
