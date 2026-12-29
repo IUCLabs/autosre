@@ -113,4 +113,58 @@ func TestIntegrationInvestigation(t *testing.T) {
 			t.Fatalf("duplicate link cites a %s event", cited)
 		}
 	})
+
+	t.Run("a run's transcripts are stored scrubbed, once per seq, and flagged on the run", func(t *testing.T) {
+		db := srv.db(t, pollerMigrations...)
+		s := NewTriageStore(db)
+		const ref = "inc-0000000000000b03"
+		seed(t, db, "fp-c", StateOpen, start, nil, ref)
+		if _, _, err := s.RecordRun(ctx, RunUpdate{Ref: ref, RunID: "inv-1", Status: RunRunning, Actor: llm}); err != nil {
+			t.Fatal(err)
+		}
+		c := TranscriptContent{Prompt: "investigate", Output: "token ghp_0123456789abcdefghijABCDEF\u202e", Structured: `{"a":1}`, Model: "m",
+			CostUSD: 0.125, Turns: 3, DurationMS: 10, InputTokens: 9, SessionID: "s1", Truncated: true}
+		got, created, err := s.AddTranscript(ctx, NewTranscript{Ref: ref, RunID: "inv-1", Seq: 1, Content: c, Actor: llm})
+		if err != nil || !created || got.Redactions != 1 || got.CreatedAt.IsZero() {
+			t.Fatalf("add: %+v %v %v", got, created, err)
+		}
+		again, created, err := s.AddTranscript(ctx, NewTranscript{Ref: ref, RunID: "inv-1", Seq: 1, Content: c, Actor: llm})
+		if err != nil || created || again.TranscriptContent != got.TranscriptContent || !again.CreatedAt.Equal(got.CreatedAt) {
+			t.Fatalf("identical repeat: %+v %v %v", again, created, err)
+		}
+		other := c
+		other.Output = "else"
+		if _, _, err := s.AddTranscript(ctx, NewTranscript{Ref: ref, RunID: "inv-1", Seq: 1, Content: other, Actor: llm}); !errors.Is(err, ErrTranscriptExists) {
+			t.Fatalf("different repeat: %v", err)
+		}
+		if _, _, err := s.AddTranscript(ctx, NewTranscript{Ref: ref, RunID: "inv-1", Seq: 2, Content: other, Actor: llm}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.RecordRun(ctx, RunUpdate{Ref: ref, RunID: "inv-1", Status: RunSucceeded, Actor: llm}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.AddTranscript(ctx, NewTranscript{Ref: ref, RunID: "inv-1", Seq: 3, Content: c, Actor: llm}); !errors.Is(err, ErrRunFinished) {
+			t.Fatalf("finished run: %v", err)
+		}
+		ts, err := s.Transcripts(ctx, ref, "inv-1")
+		if err != nil || len(ts) != 2 || ts[0].Seq != 1 || ts[1].Output != "else" || !reflect.DeepEqual(ts[0], got) {
+			t.Fatalf("transcripts = %+v %v", ts, err)
+		}
+		if ts[0].Output != "token [redacted:github_token]\\u{202E}" || !ts[0].Truncated || ts[0].CostUSD != 0.125 || ts[0].Bytes != len("investigate")+len(ts[0].Output)+len(`{"a":1}`) {
+			t.Fatalf("stored = %+v", ts[0])
+		}
+		if _, err := s.Transcripts(ctx, ref, "inv-9"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("unknown run: %v", err)
+		}
+		if _, _, err := s.RecordRun(ctx, RunUpdate{Ref: ref, RunID: "inv-2", Status: RunRunning, Actor: llm}); err != nil {
+			t.Fatal(err)
+		}
+		d, err := s.Get(ctx, ref, nil)
+		if err != nil || len(d.Runs) != 2 || !d.Runs[0].HasTranscript || d.Runs[1].HasTranscript {
+			t.Fatalf("runs = %+v %v", d.Runs, err)
+		}
+		if n := scalar[int64](t, db, `SELECT count(*) FROM incident_events e JOIN incidents i ON i.id = e.incident_id WHERE i.ref = $1 AND e.kind = 'run'`, ref); n != 3 {
+			t.Fatalf("run events = %d; transcripts must add none", n)
+		}
+	})
 }

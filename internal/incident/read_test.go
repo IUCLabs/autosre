@@ -240,7 +240,7 @@ func TestListSearchArgs(t *testing.T) {
 func TestGetReadsInvestigation(t *testing.T) {
 	later := t0.Add(time.Hour)
 	db, _ := readDBWith(t, viewRow(StateOpen, TriageInvestigating, nil), nil, nil, map[string][][]any{
-		runsSQL: {{int64(1), "inv-1", RunFailed, "budget", "investigator", "llm", nil, nil, t0, later}},
+		runsSQL: {{int64(1), "inv-1", RunFailed, "budget", "investigator", "llm", nil, nil, t0, later, true}},
 		findingsSQL: {
 			{"inv-1", "cause", "disk full", []Evidence{{Type: "logs", Ref: "q"}}, "investigator", "llm", nil, t0},
 			{nil, "observation", "only canary", nil, "carl", "human", "wiki", later},
@@ -251,7 +251,7 @@ func TestGetReadsInvestigation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantRuns := []Run{{RunID: "inv-1", Status: RunFailed, Error: "budget", Actor: "investigator", ActorClass: "llm", CreatedAt: t0, UpdatedAt: later}}
+	wantRuns := []Run{{RunID: "inv-1", Status: RunFailed, Error: "budget", Actor: "investigator", ActorClass: "llm", CreatedAt: t0, UpdatedAt: later, HasTranscript: true}}
 	wantFindings := []Finding{
 		{RunID: "inv-1", Kind: "cause", Text: "disk full", Evidence: []Evidence{{Type: "logs", Ref: "q"}}, Actor: "investigator", ActorClass: "llm", CreatedAt: t0},
 		{Kind: "observation", Text: "only canary", Evidence: []Evidence{}, Actor: "carl", ActorClass: "human", Via: "wiki", CreatedAt: later},

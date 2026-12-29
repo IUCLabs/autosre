@@ -143,7 +143,7 @@ func runRow(status string, a auth.Actor) []any {
 	if a.Via != "" {
 		via, subject = a.Via, a.Subject
 	}
-	return []any{int64(3), "inv-1", status, nil, a.Name, string(a.Class), via, subject, t0, t0}
+	return []any{int64(3), "inv-1", status, nil, a.Name, string(a.Class), via, subject, t0, t0, false}
 }
 
 func TestRecordRunStartsAndMoves(t *testing.T) {

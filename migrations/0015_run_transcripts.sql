@@ -1,0 +1,28 @@
+-- The text of each LLM session a run held, scrubbed of credentials before storing; written once per (run, seq), never updated.
+CREATE TABLE IF NOT EXISTS run_transcripts (
+    run_pk                BIGINT NOT NULL REFERENCES investigation_runs (id),
+    seq                   INT NOT NULL CHECK (seq > 0),
+    incident_id           BIGINT NOT NULL REFERENCES incidents (id),
+    prompt                TEXT NOT NULL,
+    output                TEXT NOT NULL,
+    structured            TEXT NOT NULL,
+    error                 TEXT NOT NULL,
+    subtype               TEXT NOT NULL,
+    is_error              BOOLEAN NOT NULL,
+    stop_reason           TEXT NOT NULL,
+    model                 TEXT NOT NULL,
+    cost_usd              DOUBLE PRECISION NOT NULL CHECK (cost_usd >= 0),
+    turns                 INT NOT NULL CHECK (turns >= 0),
+    duration_ms           BIGINT NOT NULL CHECK (duration_ms >= 0),
+    duration_api_ms       BIGINT NOT NULL CHECK (duration_api_ms >= 0),
+    input_tokens          BIGINT NOT NULL CHECK (input_tokens >= 0),
+    output_tokens         BIGINT NOT NULL CHECK (output_tokens >= 0),
+    cache_read_tokens     BIGINT NOT NULL CHECK (cache_read_tokens >= 0),
+    cache_creation_tokens BIGINT NOT NULL CHECK (cache_creation_tokens >= 0),
+    session_id            TEXT NOT NULL,
+    truncated             BOOLEAN NOT NULL,
+    redactions            INT NOT NULL CHECK (redactions >= 0),
+    bytes                 INT NOT NULL CHECK (bytes >= 0),
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (run_pk, seq)
+);

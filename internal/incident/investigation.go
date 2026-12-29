@@ -89,6 +89,8 @@ type Run struct {
 	Subject   string    `json:"-"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+	// HasTranscript says whether the run stored a session transcript; the text is only served by the transcript endpoint.
+	HasTranscript bool `json:"has_transcript"`
 }
 
 // Finding is one thing an investigator found; RunID is empty for a person's finding outside a run, and an llm's always has one.
