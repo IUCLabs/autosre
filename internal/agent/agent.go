@@ -146,7 +146,7 @@ func investigate(ctx context.Context, o Options, log *slog.Logger) error {
 		}
 	}
 	if _, err := o.API.RecordRun(ctx, o.Ref, incidentapi.RunRequest{RunID: o.RunID, Status: incident.RunRunning}); err != nil {
-		if apiclient.IsStatus(err, http.StatusConflict) {
+		if isAPIError(err, http.StatusConflict, "run_id") {
 			return fmt.Errorf("%w: %v", ErrRunFinished, err)
 		}
 		return fmt.Errorf("start run: %w", err)
@@ -166,6 +166,10 @@ func investigate(ctx context.Context, o Options, log *slog.Logger) error {
 	if err := json.Unmarshal(raw, &a); err != nil {
 		return fmt.Errorf("model answer: %w", err)
 	}
+	rec, err := recommendationRequest(o.RunID, o.Ref, a.Recommendation)
+	if err != nil {
+		return err
+	}
 
 	written := 0
 	for i, f := range a.Findings {
@@ -179,42 +183,85 @@ func investigate(ctx context.Context, o Options, log *slog.Logger) error {
 			continue
 		}
 		if _, _, err := o.API.AddFinding(ctx, o.Ref, req); err != nil {
+			if isAPIError(err, http.StatusConflict, "") {
+				log.Warn("incident holds the most llm findings it may; writing no more", "dropped", len(a.Findings)-i)
+				break
+			}
 			return fmt.Errorf("write finding %d: %w", i, err)
 		}
 		written++
 	}
-	if err := recommend(ctx, o, d.Incident.Ref, a.Recommendation); err != nil {
+	if err := recommend(ctx, o, d.Incident.Ref, rec, log); err != nil {
 		return err
 	}
 	if _, err := o.API.RecordRun(ctx, o.Ref, incidentapi.RunRequest{RunID: o.RunID, Status: incident.RunSucceeded}); err != nil {
 		return fmt.Errorf("finish run: %w", err)
 	}
-	log.Info("investigation succeeded", "findings", written, "recommendation", a.Recommendation.State, "confidence", a.Recommendation.Confidence)
+	log.Info("investigation succeeded", "findings", written, "recommendation", rec.State, "confidence", rec.Confidence)
 	return nil
 }
 
-// recommend writes the run's one recommendation; a conflict is accepted when a retried earlier attempt already stored it.
-func recommend(ctx context.Context, o Options, ref string, r answerRecommendation) error {
-	req := incidentapi.RecommendationRequest{RunID: o.RunID, State: strings.TrimSpace(r.State), Confidence: strings.TrimSpace(r.Confidence),
+// recommendationRequest checks the model's recommendation before anything is written; a duplicate_of the API would refuse turns the
+// recommendation into needs_info, keeping the rationale.
+func recommendationRequest(runID, ref string, r answerRecommendation) (incidentapi.RecommendationRequest, error) {
+	req := incidentapi.RecommendationRequest{RunID: runID, State: strings.TrimSpace(r.State), Confidence: strings.TrimSpace(r.Confidence),
 		Rationale: clean(r.Rationale, incidentapi.MaxRationale, true)}
-	if req.State == incident.TriageDuplicate {
-		req.DuplicateOf = strings.TrimSpace(r.DuplicateOf)
+	switch {
+	case req.Rationale == "":
+		return req, errors.New("model gave a recommendation without a rationale")
+	case !slices.Contains(incident.RecommendableStates, req.State):
+		return req, fmt.Errorf("model recommended unknown state %q", clean(req.State, 40, false))
+	case !slices.Contains(incident.Confidences, req.Confidence):
+		return req, fmt.Errorf("model gave unknown confidence %q", clean(req.Confidence, 40, false))
 	}
-	if req.Rationale == "" {
-		return errors.New("model gave a recommendation without a rationale")
+	if req.State != incident.TriageDuplicate {
+		return req, nil
 	}
+	req.DuplicateOf = strings.TrimSpace(r.DuplicateOf)
+	switch {
+	case req.DuplicateOf == "":
+		return downgrade(req, "it named no duplicate_of"), nil
+	case req.DuplicateOf == ref:
+		return downgrade(req, "it named this incident as duplicate_of"), nil
+	case !incident.RefRE.MatchString(req.DuplicateOf):
+		return downgrade(req, "its duplicate_of was not an incident ref"), nil
+	}
+	return req, nil
+}
+
+// downgrade turns a duplicate recommendation with an unusable target into needs_info, saying why in the rationale.
+func downgrade(req incidentapi.RecommendationRequest, why string) incidentapi.RecommendationRequest {
+	req.State, req.DuplicateOf = incident.TriageNeedsInfo, ""
+	req.Rationale = clean("[autosre: the model recommended duplicate, but "+why+"; recorded as needs_info] "+req.Rationale, incidentapi.MaxRationale, true)
+	return req
+}
+
+// recommend writes the run's one recommendation. A duplicate whose target the API cannot find is retried once as needs_info; a
+// conflict is accepted when a retried earlier attempt already stored it.
+func recommend(ctx context.Context, o Options, ref string, req incidentapi.RecommendationRequest, log *slog.Logger) error {
 	_, err := o.API.AddRecommendation(ctx, o.Ref, req)
-	if err == nil || !apiclient.IsStatus(err, http.StatusConflict) {
-		if err != nil {
-			return fmt.Errorf("write recommendation: %w", err)
-		}
+	if err != nil && req.State == incident.TriageDuplicate && isAPIError(err, http.StatusBadRequest, "duplicate_of") {
+		log.Warn("api refused the duplicate_of target; recommending needs_info", "err", err)
+		req = downgrade(req, "the api refused its duplicate_of")
+		_, err = o.API.AddRecommendation(ctx, o.Ref, req)
+	}
+	if err == nil {
 		return nil
+	}
+	if !apiclient.IsStatus(err, http.StatusConflict) {
+		return fmt.Errorf("write recommendation: %w", err)
 	}
 	d, gerr := o.API.Incident(ctx, ref)
 	if gerr == nil && slices.ContainsFunc(d.Recommendations, func(c incident.Recommendation) bool { return c.RunID == o.RunID }) {
 		return nil
 	}
 	return fmt.Errorf("write recommendation: %w", err)
+}
+
+// isAPIError reports whether err is an APIError with the given status that blamed field ("" for none).
+func isAPIError(err error, status int, field string) bool {
+	var ae *apiclient.APIError
+	return errors.As(err, &ae) && ae.Status == status && ae.Field == field
 }
 
 // findingRequest cleans a model finding to what the API accepts, dropping evidence it would refuse; ok is false when nothing is left.

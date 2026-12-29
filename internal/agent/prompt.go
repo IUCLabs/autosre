@@ -3,7 +3,8 @@ package agent
 import (
 	"bytes"
 	"encoding/json"
-	"strings"
+	"errors"
+	"regexp"
 	"text/template"
 	"time"
 
@@ -11,13 +12,19 @@ import (
 	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
 )
 
-// Prompt bounds: the newest items are kept, so a long-lived incident still fits well under llm.MaxPromptBytes.
+// Prompt bounds: the newest items are kept, every free-text value is clipped, and older items are dropped until the data fits in
+// maxPromptData bytes, well under llm.MaxPromptBytes.
 const (
 	promptEvents   = 100
 	promptFindings = 50
 	promptRecs     = 10
+	promptEvidence = 5
 	maxPromptValue = 2000
+	maxPromptData  = 1 << 20
 )
+
+// markerRE matches the data block's BEGIN/END markers in any case and spacing, so the data cannot open or close a block.
+var markerRE = regexp.MustCompile(`(?i)\b(begin|end)[\s\p{Zs}\p{Cf}_-]*incident[\s\p{Zs}\p{Cf}_-]*data`)
 
 // investigatePrompt is the only instruction the model gets; everything between the markers is untrusted data.
 const investigatePrompt = `You are autosre's incident investigator. You are reviewing one alerting incident and must report what you can
@@ -105,7 +112,9 @@ type promptRecommendation struct {
 }
 
 // buildPrompt renders the investigation prompt for one incident.
-func buildPrompt(d incidentapi.DetailResponse) (string, error) {
+func buildPrompt(d incidentapi.DetailResponse) (string, error) { return renderPrompt(d, maxPromptData) }
+
+func renderPrompt(d incidentapi.DetailResponse, budget int) (string, error) {
 	v := d.Incident
 	pd := promptData{
 		Ref:             v.Ref,
@@ -135,7 +144,7 @@ func buildPrompt(d incidentapi.DetailResponse) (string, error) {
 	pd.OmittedFindings = omitted
 	pd.Findings = make([]promptFinding, 0, len(findings))
 	for _, f := range findings {
-		pd.Findings = append(pd.Findings, promptFinding{Kind: f.Kind, Text: clipText(f.Text), Evidence: f.Evidence, ActorClass: f.ActorClass})
+		pd.Findings = append(pd.Findings, promptFinding{Kind: f.Kind, Text: clipText(f.Text), Evidence: clipEvidence(f.Evidence), ActorClass: f.ActorClass})
 	}
 	recs, omitted := newest(d.Recommendations, promptRecs)
 	pd.OmittedRecs = omitted
@@ -144,7 +153,7 @@ func buildPrompt(d incidentapi.DetailResponse) (string, error) {
 		pd.Recommendations = append(pd.Recommendations, promptRecommendation{State: r.State, DuplicateOf: r.DuplicateOf, Rationale: clipText(r.Rationale),
 			Confidence: r.Confidence, ActorClass: r.ActorClass})
 	}
-	data, err := json.MarshalIndent(pd, "", "  ")
+	data, err := fitData(&pd, budget)
 	if err != nil {
 		return "", err
 	}
@@ -155,10 +164,53 @@ func buildPrompt(d incidentapi.DetailResponse) (string, error) {
 		"MaxFindingText": incidentapi.MaxFindingText,
 		"MaxEvidence":    incidentapi.MaxEvidence,
 		"MaxRationale":   incidentapi.MaxRationale,
-		// The end marker is defused inside the data so the data cannot close its own block.
-		"Data": strings.ReplaceAll(string(data), "END INCIDENT DATA", "END_INCIDENT_DATA"),
+		"Data":           markerRE.ReplaceAllString(string(data), "${1}_INCIDENT_DATA"),
 	})
 	return b.String(), err
+}
+
+// fitData encodes the data, dropping the oldest events, findings and recommendations, longest list first, until it fits in budget bytes.
+func fitData(pd *promptData, budget int) ([]byte, error) {
+	for {
+		data, err := encodeData(pd)
+		if err != nil || len(data) <= budget {
+			return data, err
+		}
+		switch {
+		case len(pd.Events) > 0 && len(pd.Events) >= len(pd.Findings) && len(pd.Events) >= len(pd.Recommendations):
+			n := max(1, len(pd.Events)/10)
+			pd.Events, pd.OmittedEvents = pd.Events[n:], pd.OmittedEvents+n
+		case len(pd.Findings) > 0 && len(pd.Findings) >= len(pd.Recommendations):
+			n := max(1, len(pd.Findings)/10)
+			pd.Findings, pd.OmittedFindings = pd.Findings[n:], pd.OmittedFindings+n
+		case len(pd.Recommendations) > 0:
+			n := max(1, len(pd.Recommendations)/10)
+			pd.Recommendations, pd.OmittedRecs = pd.Recommendations[n:], pd.OmittedRecs+n
+		default:
+			return nil, errors.New("incident data does not fit the prompt budget")
+		}
+	}
+}
+
+// encodeData renders the data as indented JSON without HTML escaping, so queries keep their < > and &.
+func encodeData(pd *promptData) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(pd); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(b.Bytes(), "\n"), nil
+}
+
+func clipEvidence(es []incident.Evidence) []incident.Evidence {
+	es = es[:min(len(es), promptEvidence)]
+	out := make([]incident.Evidence, 0, len(es))
+	for _, e := range es {
+		out = append(out, incident.Evidence{Type: e.Type, Ref: clipText(e.Ref)})
+	}
+	return out
 }
 
 func newest[T any](s []T, n int) ([]T, int) {
