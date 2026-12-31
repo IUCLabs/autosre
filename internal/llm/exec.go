@@ -57,9 +57,10 @@ const sandboxEnv = "IS_SANDBOX=1"
 // Exec runs Command, which must pass ValidateCommand, with the prompt on stdin, in a fresh empty working directory,
 // and appends HardeningFlags (or --tools and ToolFlags when Tools is set), --append-system-prompt-file when the request has a persona, --model, --max-turns, --max-budget-usd and --json-schema.
 type Exec struct {
-	Command        []string
-	Model          string
-	Timeout        time.Duration
+	Command []string
+	Model   string
+	Timeout time.Duration
+	// MaxTurns and MaxBudgetUSD cap the run when positive; 0 leaves it bounded by Timeout alone.
 	MaxTurns       int
 	MaxBudgetUSD   float64
 	MaxOutputBytes int64
@@ -98,8 +99,8 @@ func (e *Exec) Run(ctx context.Context, req Request) (json.RawMessage, Session, 
 	if err := ValidateModel(e.Model); err != nil {
 		return nil, Session{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
-	if e.Timeout <= 0 || e.MaxTurns < 1 || !(e.MaxBudgetUSD > 0) || math.IsInf(e.MaxBudgetUSD, 1) {
-		return nil, Session{}, fmt.Errorf("%w: timeout, max turns and max budget must be positive", ErrInvalidRequest)
+	if e.Timeout <= 0 || e.MaxTurns < 0 || !(e.MaxBudgetUSD >= 0) || math.IsInf(e.MaxBudgetUSD, 1) {
+		return nil, Session{}, fmt.Errorf("%w: timeout must be positive, max turns and max budget 0 (no cap) or positive", ErrInvalidRequest)
 	}
 	if strings.TrimSpace(req.Prompt) == "" || len(req.Prompt) > MaxPromptBytes {
 		return nil, Session{}, fmt.Errorf("%w: prompt must be 1 to %d bytes", ErrInvalidRequest, MaxPromptBytes)
@@ -205,11 +206,13 @@ func (e *Exec) args(schema, personaFile string) []string {
 	if e.Model != "" {
 		args = append(args, "--model", e.Model)
 	}
-	return append(args,
-		"--max-turns", strconv.Itoa(e.MaxTurns),
-		"--max-budget-usd", strconv.FormatFloat(e.MaxBudgetUSD, 'f', -1, 64),
-		"--json-schema", schema,
-	)
+	if e.MaxTurns > 0 {
+		args = append(args, "--max-turns", strconv.Itoa(e.MaxTurns))
+	}
+	if e.MaxBudgetUSD > 0 {
+		args = append(args, "--max-budget-usd", strconv.FormatFloat(e.MaxBudgetUSD, 'f', -1, 64))
+	}
+	return append(args, "--json-schema", schema)
 }
 
 // exec returns stdout and the command's exit error separately, so a JSON error result on a non-zero exit still reads.
@@ -298,10 +301,10 @@ func (e *Exec) checkEnvelope(env envelope) error {
 		return fmt.Errorf("%w: is_error set", ErrModel)
 	}
 	// The command's own cap can overshoot, so the reported total is checked again here.
-	if env.TotalCostUSD < 0 || env.TotalCostUSD > e.MaxBudgetUSD {
+	if env.TotalCostUSD < 0 || (e.MaxBudgetUSD > 0 && env.TotalCostUSD > e.MaxBudgetUSD) {
 		return fmt.Errorf("%w: reported $%.4f, limit $%.4f", ErrOverBudget, env.TotalCostUSD, e.MaxBudgetUSD)
 	}
-	if env.NumTurns > e.MaxTurns {
+	if e.MaxTurns > 0 && env.NumTurns > e.MaxTurns {
 		return fmt.Errorf("%w: reported %d turns, limit %d", ErrMaxTurns, env.NumTurns, e.MaxTurns)
 	}
 	return nil
