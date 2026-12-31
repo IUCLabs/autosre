@@ -179,10 +179,10 @@ func TestLoadErrors(t *testing.T) {
 		"llm tools long":                 {file: "llm_tools: " + strings.Repeat("a", 513) + "\n", want: "llm_tools"},
 		"llm timeout low":                {file: "llm_timeout: 5s\n", want: "llm_timeout"},
 		"llm timeout high":               {env: map[string]string{"AUTOSRE_LLM_TIMEOUT": "2h"}, want: "llm_timeout"},
-		"llm zero turns":                 {file: "llm_max_turns: 0\n", want: "llm_max_turns"},
+		"llm negative turns":             {file: "llm_max_turns: -1\n", want: "llm_max_turns"},
 		"llm many turns":                 {env: map[string]string{"AUTOSRE_LLM_MAX_TURNS": "101"}, want: "llm_max_turns"},
 		"llm bad turns env":              {env: map[string]string{"AUTOSRE_LLM_MAX_TURNS": "ten"}, want: "AUTOSRE_LLM_MAX_TURNS"},
-		"llm zero budget":                {file: "llm_max_budget_usd: 0\n", want: "llm_max_budget_usd"},
+		"llm negative budget":            {file: "llm_max_budget_usd: -0.5\n", want: "llm_max_budget_usd"},
 		"llm huge budget":                {file: "llm_max_budget_usd: 101\n", want: "llm_max_budget_usd"},
 		"llm nan budget":                 {env: map[string]string{"AUTOSRE_LLM_MAX_BUDGET_USD": "NaN"}, want: "llm_max_budget_usd"},
 		"llm bad budget env":             {env: map[string]string{"AUTOSRE_LLM_MAX_BUDGET_USD": "$1"}, want: "AUTOSRE_LLM_MAX_BUDGET_USD"},
@@ -750,7 +750,7 @@ func TestLLMSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(cfg.LLMCommand, " ") != "claude -p --output-format json" || cfg.LLMModel != "" || cfg.LLMTimeout != 5*time.Minute || cfg.LLMMaxTurns != 10 || cfg.LLMMaxBudgetUSD != 1 {
+	if strings.Join(cfg.LLMCommand, " ") != "claude -p --output-format json" || cfg.LLMModel != "" || cfg.LLMTimeout != 5*time.Minute || cfg.LLMMaxTurns != 0 || cfg.LLMMaxBudgetUSD != 0 {
 		t.Fatalf("defaults: %+v", cfg)
 	}
 
@@ -795,6 +795,19 @@ func TestLLMSettings(t *testing.T) {
 	}
 	if cfg.LLMMaxBudgetUSD != 0.5 {
 		t.Fatalf("padded AUTOSRE_LLM_MAX_BUDGET_USD: %v", cfg.LLMMaxBudgetUSD)
+	}
+
+	cfg, err = Load(p, env(map[string]string{"AUTOSRE_LLM_MAX_TURNS": "0", "AUTOSRE_LLM_MAX_BUDGET_USD": "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLMMaxTurns != 0 || cfg.LLMMaxBudgetUSD != 0 {
+		t.Fatalf("explicit 0 env must lift the file's caps: turns %d budget %v", cfg.LLMMaxTurns, cfg.LLMMaxBudgetUSD)
+	}
+
+	cfg, err = Load(writeFile(t, "llm_max_turns: 100\nllm_max_budget_usd: 100\n"), env(nil))
+	if err != nil || cfg.LLMMaxTurns != 100 || cfg.LLMMaxBudgetUSD != 100 {
+		t.Fatalf("upper bounds: turns %d budget %v: %v", cfg.LLMMaxTurns, cfg.LLMMaxBudgetUSD, err)
 	}
 }
 
@@ -869,7 +882,7 @@ func TestAgentSettings(t *testing.T) {
 	}
 	spec, err := cfg.AgentSpec("autosre")
 	if err != nil || spec.Namespace != "autosre" || spec.Image != "example.org/autosre:v1" || spec.CCProxyRole != "autosre" || spec.LLMTools != "default" ||
-		spec.VaultAddr != "https://vault.example.org" || spec.LLMTimeout != 5*time.Minute || spec.Resources.Limits.Cpu().String() != "2" {
+		spec.VaultAddr != "https://vault.example.org" || spec.LLMTimeout != 5*time.Minute || spec.LLMMaxTurns != 0 || spec.LLMMaxBudgetUSD != 0 || spec.Resources.Limits.Cpu().String() != "2" {
 		t.Fatalf("spec: %+v %v", spec, err)
 	}
 

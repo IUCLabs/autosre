@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -518,7 +519,9 @@ func TestRunRejectsBadRequests(t *testing.T) {
 		"no schema":        {runner(cmd), Request{Prompt: "p"}, ErrInvalidSchema},
 		"relative persona": {runner(cmd), Request{Prompt: "p", Schema: json.RawMessage(testSchema), PersonaFile: "persona.md"}, ErrInvalidRequest},
 		"no command":       {&Exec{Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: 1}, req("p"), ErrInvalidRequest},
-		"zero budget":      {&Exec{Command: runner(cmd).Command, Timeout: time.Second, MaxTurns: 1}, req("p"), ErrInvalidRequest},
+		"negative budget":  {&Exec{Command: runner(cmd).Command, Timeout: time.Second, MaxBudgetUSD: -1}, req("p"), ErrInvalidRequest},
+		"negative turns":   {&Exec{Command: runner(cmd).Command, Timeout: time.Second, MaxTurns: -1}, req("p"), ErrInvalidRequest},
+		"zero timeout":     {&Exec{Command: runner(cmd).Command}, req("p"), ErrInvalidRequest},
 		"nan budget":       {&Exec{Command: runner(cmd).Command, Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: math.NaN()}, req("p"), ErrInvalidRequest},
 		"inf budget":       {&Exec{Command: runner(cmd).Command, Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: math.Inf(1)}, req("p"), ErrInvalidRequest},
 		"missing binary":   {&Exec{Command: []string{filepath.Join(t.TempDir(), "claude"), "-p", "--output-format", "json"}, Timeout: time.Second, MaxTurns: 1, MaxBudgetUSD: 1}, req("p"), ErrCommand},
@@ -688,5 +691,63 @@ func TestRunRefusesBadModelWithoutExecuting(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "stdin")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("command ran: %v", err)
+	}
+}
+
+func runArgs(t *testing.T, r *Exec, dir string) []string {
+	t.Helper()
+	if _, _, err := r.Run(context.Background(), req("p")); err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Split(strings.TrimSuffix(readFile(t, filepath.Join(dir, "args")), "\n"), "\n")
+	return args[:len(args)-1]
+}
+
+func TestRunCapsOnlyWhenPositive(t *testing.T) {
+	base := []string{"-p", "--output-format", "json",
+		"--tools", "", "--strict-mcp-config", "--setting-sources", "", "--permission-mode", "dontAsk", "--no-session-persistence",
+		"--model", "sonnet"}
+	cases := map[string]struct {
+		turns  int
+		budget float64
+		want   []string
+	}{
+		"no caps":     {0, 0, []string{"--json-schema"}},
+		"turns only":  {7, 0, []string{"--max-turns", "7", "--json-schema"}},
+		"budget only": {0, 2.5, []string{"--max-budget-usd", "2.5", "--json-schema"}},
+		"both":        {7, 2.5, []string{"--max-turns", "7", "--max-budget-usd", "2.5", "--json-schema"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cmd, dir := fakeClaude(t, "cat '"+mustAbs(t, fixture)+"'")
+			r := runner(cmd)
+			r.MaxTurns, r.MaxBudgetUSD = tc.turns, tc.budget
+			want := append(slices.Clone(base), tc.want...)
+			if got := runArgs(t, r, dir); strings.Join(got, "|") != strings.Join(want, "|") {
+				t.Fatalf("args = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestRunWithoutCapsAcceptsLongCostlyRun(t *testing.T) {
+	cmd, _ := fakeClaude(t, emit(t, envelopeWith(t, map[string]any{"num_turns": 250, "total_cost_usd": 42.5})))
+	r := runner(cmd)
+	r.MaxTurns, r.MaxBudgetUSD = 0, 0
+	got, usage, err := r.Run(context.Background(), req("p"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || usage.Turns != 250 || usage.CostUSD != 42.5 {
+		t.Fatalf("answer = %s, usage = %+v", got, usage)
+	}
+}
+
+func TestRunWithoutCapsStillRejectsNegativeCost(t *testing.T) {
+	cmd, _ := fakeClaude(t, emit(t, envelopeWith(t, map[string]any{"total_cost_usd": -1})))
+	r := runner(cmd)
+	r.MaxTurns, r.MaxBudgetUSD = 0, 0
+	if _, _, err := r.Run(context.Background(), req("p")); !errors.Is(err, ErrOverBudget) {
+		t.Fatalf("err = %v, want %v", err, ErrOverBudget)
 	}
 }

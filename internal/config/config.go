@@ -239,8 +239,6 @@ func Default() Config {
 		WikiAPITimeout:      10 * time.Second,
 		LLMCommand:          slices.Clone(llm.DefaultCommand),
 		LLMTimeout:          5 * time.Minute,
-		LLMMaxTurns:         10,
-		LLMMaxBudgetUSD:     1,
 		LLMTools:            "default",
 		LeaderElection:      leader.ModeAuto,
 		LeaderElectionLease: "autosre",
@@ -724,11 +722,11 @@ func (c Config) validateLLM() error {
 	if c.LLMTimeout < minLLMTimeout || c.LLMTimeout > maxLLMTimeout {
 		return fmt.Errorf("llm_timeout must be between %s and %s, got %s", minLLMTimeout, maxLLMTimeout, c.LLMTimeout)
 	}
-	if c.LLMMaxTurns < 1 || c.LLMMaxTurns > maxLLMTurns {
-		return fmt.Errorf("llm_max_turns must be 1 to %d, got %d", maxLLMTurns, c.LLMMaxTurns)
+	if c.LLMMaxTurns < 0 || c.LLMMaxTurns > maxLLMTurns {
+		return fmt.Errorf("llm_max_turns must be 0 (no cap) to %d, got %d", maxLLMTurns, c.LLMMaxTurns)
 	}
-	if !(c.LLMMaxBudgetUSD > 0 && c.LLMMaxBudgetUSD <= maxLLMBudgetUSD) {
-		return fmt.Errorf("llm_max_budget_usd must be above 0 and at most %d, got %v", maxLLMBudgetUSD, c.LLMMaxBudgetUSD)
+	if !(c.LLMMaxBudgetUSD >= 0 && c.LLMMaxBudgetUSD <= maxLLMBudgetUSD) {
+		return fmt.Errorf("llm_max_budget_usd must be 0 (no cap) to %d, got %v", maxLLMBudgetUSD, c.LLMMaxBudgetUSD)
 	}
 	return nil
 }
