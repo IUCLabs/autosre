@@ -70,6 +70,7 @@ type Spec struct {
 	LLMTimeout      time.Duration
 	LLMMaxTurns     int
 	LLMMaxBudgetUSD float64
+	LLMTools        string
 	PersonaURL      string
 }
 
@@ -110,6 +111,7 @@ func (s Spec) Job(runID, ref string) *batchv1.Job {
 		{Name: "AUTOSRE_LLM_TIMEOUT", Value: s.LLMTimeout.String()},
 		{Name: "AUTOSRE_LLM_MAX_TURNS", Value: strconv.Itoa(s.LLMMaxTurns)},
 		{Name: "AUTOSRE_LLM_MAX_BUDGET_USD", Value: strconv.FormatFloat(s.LLMMaxBudgetUSD, 'f', -1, 64)},
+		{Name: "AUTOSRE_LLM_TOOLS", Value: s.LLMTools},
 	}
 	if s.LLMModel != "" {
 		env = append(env, corev1.EnvVar{Name: "AUTOSRE_LLM_MODEL", Value: s.LLMModel})

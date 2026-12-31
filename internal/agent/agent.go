@@ -56,6 +56,8 @@ type Options struct {
 	Log    *slog.Logger
 	// PersonaURL, when set, is fetched at start and appended to the model's system prompt; a failed fetch fails the run.
 	PersonaURL string
+	// Tools says the runner gives the model tools, so the prompt tells it to investigate with them.
+	Tools      bool
 	HTTPClient *http.Client
 	// TempDir is where the persona file is written; empty means os.TempDir().
 	TempDir string
@@ -185,7 +187,7 @@ func investigate(ctx context.Context, o Options, log *slog.Logger) error {
 		defer func() { _ = os.Remove(path) }()
 		req.PersonaFile = path
 	}
-	if req.Prompt, err = buildPrompt(d); err != nil {
+	if req.Prompt, err = buildPrompt(d, o.Tools); err != nil {
 		return fmt.Errorf("build prompt: %w", err)
 	}
 	raw, sess, err := o.Runner.Run(ctx, req)

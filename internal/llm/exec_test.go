@@ -533,9 +533,61 @@ func TestRunRejectsBadRequests(t *testing.T) {
 }
 
 func TestChildEnvDropsAutosreVars(t *testing.T) {
-	got := childEnv([]string{"PATH=/bin", "AUTOSRE_API_TOKEN=x", "AUTOSRE_DATABASE_URL=y", "HOME=/h", "CCPROXY_URL=z"})
-	if strings.Join(got, ",") != "PATH=/bin,HOME=/h,CCPROXY_URL=z" {
+	got := childEnv([]string{"PATH=/bin", "AUTOSRE_API_TOKEN=x", "AUTOSRE_DATABASE_URL=y", "HOME=/h", "CCPROXY_URL=z", "IS_SANDBOX=0"}, false)
+	if strings.Join(got, ",") != "PATH=/bin,HOME=/h,CCPROXY_URL=z,IS_SANDBOX=0" {
 		t.Fatalf("env = %q", got)
+	}
+	got = childEnv([]string{"PATH=/bin", "IS_SANDBOX=0", "AUTOSRE_API_TOKEN=x"}, true)
+	if strings.Join(got, ",") != "PATH=/bin,IS_SANDBOX=1" {
+		t.Fatalf("tools env = %q", got)
+	}
+}
+
+func TestRunWithToolsUsesBypassPermissions(t *testing.T) {
+	cmd, dir := fakeClaude(t, "cat '"+mustAbs(t, fixture)+"'")
+	r := runner(cmd)
+	r.Tools = "default"
+	r.Env = []string{"PATH=/usr/bin:/bin", "AUTOSRE_TOKEN=secret"}
+	if _, _, err := r.Run(context.Background(), req("p")); err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Split(strings.TrimSuffix(readFile(t, filepath.Join(dir, "args")), "\n"), "\n")
+	want := []string{"-p", "--output-format", "json",
+		"--tools", "default", "--strict-mcp-config", "--setting-sources", "", "--permission-mode", "bypassPermissions", "--no-session-persistence",
+		"--model", "sonnet", "--max-turns", "5", "--max-budget-usd", "0.5", "--json-schema"}
+	if len(args) != len(want)+1 || strings.Join(args[:len(want)], "|") != strings.Join(want, "|") {
+		t.Fatalf("args = %q", args)
+	}
+	env := readFile(t, filepath.Join(dir, "env"))
+	if !strings.Contains(env, "IS_SANDBOX=1\n") || strings.Contains(env, "AUTOSRE_") {
+		t.Fatalf("env = %q", env)
+	}
+}
+
+func TestRunWithoutToolsKeepsSandboxUnset(t *testing.T) {
+	cmd, dir := fakeClaude(t, "cat '"+mustAbs(t, fixture)+"'")
+	r := runner(cmd)
+	r.Env = []string{"PATH=/usr/bin:/bin"}
+	if _, _, err := r.Run(context.Background(), req("p")); err != nil {
+		t.Fatal(err)
+	}
+	if env := readFile(t, filepath.Join(dir, "env")); strings.Contains(env, "IS_SANDBOX") {
+		t.Fatalf("env = %q", env)
+	}
+	if args := readFile(t, filepath.Join(dir, "args")); strings.Contains(args, "bypassPermissions") || !strings.Contains(args, "dontAsk") {
+		t.Fatalf("args = %q", args)
+	}
+}
+
+func TestRunRejectsBadTools(t *testing.T) {
+	cmd, dir := fakeClaude(t, "cat '"+mustAbs(t, fixture)+"'")
+	r := runner(cmd)
+	r.Tools = "Bash\n--dangerously-skip-permissions"
+	if _, _, err := r.Run(context.Background(), req("p")); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("err = %v, want ErrInvalidRequest", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "args")); !os.IsNotExist(err) {
+		t.Fatal("command ran with invalid tools")
 	}
 }
 

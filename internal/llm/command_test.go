@@ -113,3 +113,16 @@ func TestValidateModel(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateTools(t *testing.T) {
+	for _, ok := range []string{"", "default", "Bash,Read,Grep", "Bash Read", "WebFetch"} {
+		if err := ValidateTools(ok); err != nil {
+			t.Errorf("ValidateTools(%q) = %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"-x", "--dangerously-skip-permissions", "Bash\nRead", "Bash(rm *)", " default", "a\x00", strings.Repeat("a", 513)} {
+		if err := ValidateTools(bad); err == nil {
+			t.Errorf("ValidateTools(%q) accepted", bad)
+		}
+	}
+}
