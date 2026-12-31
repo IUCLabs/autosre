@@ -23,7 +23,8 @@ const (
 	DefaultMaxOutputBytes = 4 << 20
 	// waitDelay is how long Wait waits for the killed group to release its pipes.
 	waitDelay = 2 * time.Second
-	// childEnvDenyPrefix keeps autosre's own secrets (API tokens, GitHub key, database) out of the model's process.
+	// childEnvDenyPrefix keeps autosre's own secrets (API tokens, GitHub key, database) out of the model's environment; the agent
+	// also calls HideSecrets, so a model shell running as the same user cannot read them from the parent's /proc/<pid>/environ.
 	childEnvDenyPrefix = "AUTOSRE_"
 )
 
@@ -50,7 +51,7 @@ var ToolFlags = []string{
 	"--no-session-persistence",
 }
 
-// sandboxEnv lets Claude Code accept bypassPermissions when the child runs as root.
+// sandboxEnv is set for runs with tools, for when the child runs as root, where Claude Code may refuse bypassPermissions.
 const sandboxEnv = "IS_SANDBOX=1"
 
 // Exec runs Command, which must pass ValidateCommand, with the prompt on stdin, in a fresh empty working directory,

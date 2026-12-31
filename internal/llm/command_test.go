@@ -115,12 +115,13 @@ func TestValidateModel(t *testing.T) {
 }
 
 func TestValidateTools(t *testing.T) {
-	for _, ok := range []string{"", "default", "Bash,Read,Grep", "Bash Read", "WebFetch"} {
+	for _, ok := range []string{"", "default", "Bash,Read,Grep", "WebFetch", "Tool_2", strings.TrimSuffix(strings.Repeat("a,", 256), ",") + "b"} {
 		if err := ValidateTools(ok); err != nil {
 			t.Errorf("ValidateTools(%q) = %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"-x", "--dangerously-skip-permissions", "Bash\nRead", "Bash(rm *)", " default", "a\x00", strings.Repeat("a", 513)} {
+	for _, bad := range []string{"-x", "--dangerously-skip-permissions", "Bash\nRead", "Bash(rm *)", " default", "a\x00", strings.Repeat("a", 513),
+		"Bash Read", "Bash,", ",Bash", "a,,, ", "Bash,,Read", "Bash, Read", "default ", "Bash,1x"} {
 		if err := ValidateTools(bad); err == nil {
 			t.Errorf("ValidateTools(%q) accepted", bad)
 		}

@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
+	"slices"
+	"strings"
 	"text/template"
 	"time"
 
@@ -28,7 +31,7 @@ const (
 var markerRE = regexp.MustCompile(`(?i)(begin|end)[\s\p{Z}\p{Cf}_-]*incident[\s\p{Z}\p{Cf}_-]*data`)
 
 // investigatePrompt is the only instruction the model gets; everything between the markers is untrusted data. {{.Mode}} is
-// toolsRules or readOnlyRules.
+// modeRules' output.
 const investigatePrompt = `You are autosre's incident investigator. You are investigating one alerting incident and must report what
 you can conclude about it.
 
@@ -58,10 +61,9 @@ BEGIN INCIDENT DATA
 END INCIDENT DATA
 `
 
-const toolsRules = `- You have tools: a shell and Claude Code's built-in tools, in an environment set up for operating this system. Use them
-  to investigate before you answer: query metrics, logs, alerts and the cluster with the CLIs and credentials available
-  to you, and check the incident data below against what you find. If a CLI you need is missing, install it when the
-  environment allows; otherwise say what you could not check.
+// toolsRules is the tools mode; the first %s says which tools the model has, the second how to use them.
+const toolsRules = `- You are in an environment set up for operating this system, with tools: %s. Use them to investigate
+  before you answer: %s
 - Keep every command's output bounded: use limits, time ranges, label selectors, --tail, head or wc rather than dumping
   whole logs, object lists or metric series.
 - Never print, copy or include secrets: no tokens, passwords, keys, kubeconfigs or Secret data, in commands' output or in
@@ -70,6 +72,30 @@ const toolsRules = `- You have tools: a shell and Claude Code's built-in tools, 
   mitigation findings for a person to do.
 - Back each finding with what you observed, so an operator can recheck it: cite the metrics or logs query you ran, or the
   Kubernetes object you read, as evidence, and name any other command behind it in the finding text.`
+
+const shellUse = `query metrics, logs, alerts and the cluster with the CLIs and credentials available to you, and
+  check the incident data below against what you find. Only $HOME (/tmp) is writable: if a CLI you need is missing,
+  install it there, never system-wide; if you cannot, say what you could not check.`
+
+const noShellUse = `check the incident data below against what they let you read. You have no shell, so you cannot
+  run CLIs; say what you could not check.`
+
+// modeRules is the prompt's rules for an --tools value: "" is read-only, "default" or a list naming Bash includes a shell, and
+// any other list is named as given.
+func modeRules(tools string) string {
+	if tools == "" {
+		return readOnlyRules
+	}
+	if tools == "default" {
+		return fmt.Sprintf(toolsRules, "a shell and Claude Code's built-in tools", shellUse)
+	}
+	names := strings.Split(tools, ",")
+	list := strings.Join(names, ", ")
+	if slices.Contains(names, "Bash") {
+		return fmt.Sprintf(toolsRules, "a shell and these Claude Code tools: "+list, shellUse)
+	}
+	return fmt.Sprintf(toolsRules, "these Claude Code tools only: "+list, noShellUse)
+}
 
 const readOnlyRules = `- You are read-only. You have no tools and cannot query metrics, logs, the cluster or anything else; work only from the data below.`
 
@@ -129,12 +155,12 @@ type promptRecommendation struct {
 }
 
 // buildPrompt renders the investigation prompt for one incident.
-// With tools the model is told to investigate with them; without, that it can only read the data.
-func buildPrompt(d incidentapi.DetailResponse, tools bool) (string, error) {
+// With tools (an --tools value) the model is told to investigate with them; without, that it can only read the data.
+func buildPrompt(d incidentapi.DetailResponse, tools string) (string, error) {
 	return renderPrompt(d, maxPromptData, tools)
 }
 
-func renderPrompt(d incidentapi.DetailResponse, budget int, tools bool) (string, error) {
+func renderPrompt(d incidentapi.DetailResponse, budget int, tools string) (string, error) {
 	v := d.Incident
 	pd := promptData{
 		Ref:             v.Ref,
@@ -177,10 +203,7 @@ func renderPrompt(d incidentapi.DetailResponse, budget int, tools bool) (string,
 	if err != nil {
 		return "", err
 	}
-	mode := readOnlyRules
-	if tools {
-		mode = toolsRules
-	}
+	mode := modeRules(tools)
 	var b bytes.Buffer
 	err = promptTmpl.Execute(&b, map[string]any{
 		"Mode":           mode,

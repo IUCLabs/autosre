@@ -19,14 +19,17 @@ func ValidateModel(m string) error {
 	return nil
 }
 
-// toolsRE is a --tools value: "default" or built-in tool names separated by commas or spaces. It starts with a letter
-// so it can never be read as a flag.
-var toolsRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_, ]{0,511}$`)
+// toolsRE is a --tools value: "default" or built-in tool names separated by single commas. Each name starts with a letter, so
+// the value can never be read as a flag.
+var toolsRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(,[A-Za-z][A-Za-z0-9_]*)*$`)
+
+// maxToolsBytes bounds a --tools value.
+const maxToolsBytes = 512
 
 // ValidateTools accepts an empty value (no tools) or a --tools value of at most 512 bytes.
 func ValidateTools(t string) error {
-	if t != "" && !toolsRE.MatchString(t) {
-		return fmt.Errorf("tools must be empty, \"default\" or tool names separated by commas or spaces, got %q", t)
+	if t != "" && (len(t) > maxToolsBytes || !toolsRE.MatchString(t)) {
+		return fmt.Errorf("tools must be empty, \"default\" or tool names separated by commas (at most %d bytes), got %q", maxToolsBytes, t)
 	}
 	return nil
 }
