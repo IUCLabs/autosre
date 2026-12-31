@@ -390,7 +390,7 @@ func TestNewLLMUsesConfig(t *testing.T) {
 	cfg.LLMModel = "sonnet"
 	cfg.LLMMaxTurns = 3
 	e := newLLM(cfg)
-	if e.Model != "sonnet" || e.MaxTurns != 3 || e.Timeout != cfg.LLMTimeout || e.MaxBudgetUSD != cfg.LLMMaxBudgetUSD || e.Env != nil {
+	if e.Model != "sonnet" || e.MaxTurns != 3 || e.Tools != "default" || e.Timeout != cfg.LLMTimeout || e.MaxBudgetUSD != cfg.LLMMaxBudgetUSD || e.Env != nil {
 		t.Fatalf("%+v", e)
 	}
 }

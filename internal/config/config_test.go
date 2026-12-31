@@ -174,6 +174,9 @@ func TestLoadErrors(t *testing.T) {
 		"llm huge arg":                   {file: "llm_command: [claude, -p, --output-format, json, --append-system-prompt, " + strings.Repeat("a", 4097) + "]\n", want: "llm_command[5]"},
 		"llm env not json":               {env: map[string]string{"AUTOSRE_LLM_COMMAND": "claude -p"}, want: "AUTOSRE_LLM_COMMAND"},
 		"llm bad model":                  {file: "llm_model: \"sonnet; rm\"\n", want: "llm_model"},
+		"llm tools flag":                 {file: "llm_tools: --dangerously-skip-permissions\n", want: "llm_tools"},
+		"llm tools newline":              {env: map[string]string{"AUTOSRE_LLM_TOOLS": "Bash\nRead"}, want: "llm_tools"},
+		"llm tools long":                 {file: "llm_tools: " + strings.Repeat("a", 513) + "\n", want: "llm_tools"},
 		"llm timeout low":                {file: "llm_timeout: 5s\n", want: "llm_timeout"},
 		"llm timeout high":               {env: map[string]string{"AUTOSRE_LLM_TIMEOUT": "2h"}, want: "llm_timeout"},
 		"llm zero turns":                 {file: "llm_max_turns: 0\n", want: "llm_max_turns"},
@@ -795,6 +798,27 @@ func TestLLMSettings(t *testing.T) {
 	}
 }
 
+func TestLLMTools(t *testing.T) {
+	cfg, err := Load("", env(nil))
+	if err != nil || cfg.LLMTools != "default" {
+		t.Fatalf("default: %q %v", cfg.LLMTools, err)
+	}
+	off := writeFile(t, "llm_tools: \"\"\n")
+	if cfg, err = Load(off, env(nil)); err != nil || cfg.LLMTools != "" {
+		t.Fatalf("file off: %q %v", cfg.LLMTools, err)
+	}
+	some := writeFile(t, "llm_tools: Bash,Read\n")
+	if cfg, err = Load(some, env(nil)); err != nil || cfg.LLMTools != "Bash,Read" {
+		t.Fatalf("file list: %q %v", cfg.LLMTools, err)
+	}
+	if cfg, err = Load(some, env(map[string]string{"AUTOSRE_LLM_TOOLS": ""})); err != nil || cfg.LLMTools != "" {
+		t.Fatalf("empty env must turn tools off: %q %v", cfg.LLMTools, err)
+	}
+	if cfg, err = Load(off, env(map[string]string{"AUTOSRE_LLM_TOOLS": " default "})); err != nil || cfg.LLMTools != "default" {
+		t.Fatalf("env on: %q %v", cfg.LLMTools, err)
+	}
+}
+
 // Editing one config's command must not reach the shared default.
 func TestLLMDefaultCommandNotShared(t *testing.T) {
 	a := Default()
@@ -844,7 +868,7 @@ func TestAgentSettings(t *testing.T) {
 		t.Fatalf("file: %+v", cfg)
 	}
 	spec, err := cfg.AgentSpec("autosre")
-	if err != nil || spec.Namespace != "autosre" || spec.Image != "example.org/autosre:v1" || spec.CCProxyRole != "autosre" ||
+	if err != nil || spec.Namespace != "autosre" || spec.Image != "example.org/autosre:v1" || spec.CCProxyRole != "autosre" || spec.LLMTools != "default" ||
 		spec.VaultAddr != "https://vault.example.org" || spec.LLMTimeout != 5*time.Minute || spec.Resources.Limits.Cpu().String() != "2" {
 		t.Fatalf("spec: %+v %v", spec, err)
 	}

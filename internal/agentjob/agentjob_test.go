@@ -84,7 +84,7 @@ func testSpec() Spec {
 		APIURL: "http://autosre:8080", TokenSecret: "autosre-agent-token", Resources: res,
 		CCProxyImage: "ghcr.io/iuclabs/ccproxy:v0.1.0", CCProxyURL: "https://ccproxy.example.org", CCProxyRole: "autosre",
 		VaultAddr: "https://vault.example.org", VaultK8sMount: "kubernetes", VaultK8sRole: "autosre-agent", CCProxyOIDCRole: "ccproxy",
-		LLMModel: "sonnet", LLMTimeout: 5 * time.Minute, LLMMaxTurns: 10, LLMMaxBudgetUSD: 1.5,
+		LLMModel: "sonnet", LLMTimeout: 5 * time.Minute, LLMMaxTurns: 10, LLMMaxBudgetUSD: 1.5, LLMTools: "default",
 	}
 }
 

@@ -574,6 +574,7 @@ func agentCmd(ctx context.Context, args []string, stderr io.Writer) error {
 		Ref:        strings.TrimSpace(*ref),
 		Log:        log,
 		PersonaURL: cfg.AgentPersonaURL,
+		Tools:      cfg.LLMTools != "",
 	})
 }
 
@@ -584,5 +585,6 @@ func newLLM(cfg config.Config) *llm.Exec {
 		Timeout:      cfg.LLMTimeout,
 		MaxTurns:     cfg.LLMMaxTurns,
 		MaxBudgetUSD: cfg.LLMMaxBudgetUSD,
+		Tools:        cfg.LLMTools,
 	}
 }

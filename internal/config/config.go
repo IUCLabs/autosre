@@ -116,6 +116,8 @@ type Config struct {
 	LLMTimeout      time.Duration `yaml:"llm_timeout"`
 	LLMMaxTurns     int           `yaml:"llm_max_turns"`
 	LLMMaxBudgetUSD float64       `yaml:"llm_max_budget_usd"`
+	// LLMTools is the --tools value: "default" gives the model Claude Code's built-in tools, "" runs it with none.
+	LLMTools string `yaml:"llm_tools"`
 	// LeaderElection is auto (a Lease when in-cluster), enabled or disabled.
 	LeaderElection          string `yaml:"leader_election"`
 	LeaderElectionLease     string `yaml:"leader_election_lease"`
@@ -239,6 +241,7 @@ func Default() Config {
 		LLMTimeout:          5 * time.Minute,
 		LLMMaxTurns:         10,
 		LLMMaxBudgetUSD:     1,
+		LLMTools:            "default",
 		LeaderElection:      leader.ModeAuto,
 		LeaderElectionLease: "autosre",
 
@@ -413,6 +416,9 @@ func applyLLMEnv(cfg *Config, lookup func(string) (string, bool)) error {
 			return fmt.Errorf("invalid %sLLM_MAX_BUDGET_USD: %w", EnvPrefix, err)
 		}
 		cfg.LLMMaxBudgetUSD = f
+	}
+	if v, ok := lookup(EnvPrefix + "LLM_TOOLS"); ok {
+		cfg.LLMTools = strings.TrimSpace(v)
 	}
 	if err := envInt(lookup, "LLM_MAX_TURNS", &cfg.LLMMaxTurns); err != nil {
 		return err
@@ -712,6 +718,9 @@ func (c Config) validateLLM() error {
 	if err := llm.ValidateModel(c.LLMModel); err != nil {
 		return fmt.Errorf("llm_model: %w", err)
 	}
+	if err := llm.ValidateTools(c.LLMTools); err != nil {
+		return fmt.Errorf("llm_tools: %w", err)
+	}
 	if c.LLMTimeout < minLLMTimeout || c.LLMTimeout > maxLLMTimeout {
 		return fmt.Errorf("llm_timeout must be between %s and %s, got %s", minLLMTimeout, maxLLMTimeout, c.LLMTimeout)
 	}
@@ -862,6 +871,7 @@ func (c Config) AgentSpec(namespace string) (agentjob.Spec, error) {
 		LLMTimeout:      c.LLMTimeout,
 		LLMMaxTurns:     c.LLMMaxTurns,
 		LLMMaxBudgetUSD: c.LLMMaxBudgetUSD,
+		LLMTools:        c.LLMTools,
 		PersonaURL:      c.AgentPersonaURL,
 	}, nil
 }

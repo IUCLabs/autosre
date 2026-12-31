@@ -97,6 +97,7 @@ func TestJobSpec(t *testing.T) {
 		"AUTOSRE_LLM_TIMEOUT":        "5m0s",
 		"AUTOSRE_LLM_MAX_TURNS":      "10",
 		"AUTOSRE_LLM_MAX_BUDGET_USD": "1.5",
+		"AUTOSRE_LLM_TOOLS":          "default",
 		"VAULT_ADDR":                 "https://vault.example.org",
 		"VAULT_K8S_MOUNT":            "kubernetes",
 		"VAULT_K8S_ROLE":             "autosre-agent",
@@ -155,5 +156,15 @@ func TestResources(t *testing.T) {
 		if _, err := Resources(c[0], c[1], c[2], c[3]); err == nil {
 			t.Errorf("%v accepted", c)
 		}
+	}
+}
+
+func TestJobPassesToolsOff(t *testing.T) {
+	s := testSpec()
+	s.LLMTools = ""
+	j := s.Job("run-0123456789abcdef", "inc-00000000000000aa")
+	env := envMap(t, j.Spec.Template.Spec.Containers[0])
+	if e, ok := env["AUTOSRE_LLM_TOOLS"]; !ok || e.Value != "" {
+		t.Fatalf("tools off must reach the agent as an empty AUTOSRE_LLM_TOOLS, got %+v %t", e, ok)
 	}
 }

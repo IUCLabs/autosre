@@ -32,7 +32,7 @@ const (
 var DefaultCommand = []string{"claude", "-p", "--output-format", "json"}
 
 // HardeningFlags strip the child of built-in tools, MCP servers, user/project/local settings (hooks, CLAUDE.md) and
-// saved sessions, so an injected prompt has nothing to read secrets with.
+// saved sessions, so an injected prompt has nothing to read secrets with. They apply when Exec.Tools is empty.
 var HardeningFlags = []string{
 	"--tools", "",
 	"--strict-mcp-config",
@@ -41,8 +41,20 @@ var HardeningFlags = []string{
 	"--no-session-persistence",
 }
 
+// ToolFlags are the flags for a run with built-in tools: no MCP servers, settings or saved sessions, and bypassPermissions
+// so a headless run never stops for an approval nobody can give. The --tools value follows them.
+var ToolFlags = []string{
+	"--strict-mcp-config",
+	"--setting-sources", "",
+	"--permission-mode", "bypassPermissions",
+	"--no-session-persistence",
+}
+
+// sandboxEnv lets Claude Code accept bypassPermissions when the child runs as root.
+const sandboxEnv = "IS_SANDBOX=1"
+
 // Exec runs Command, which must pass ValidateCommand, with the prompt on stdin, in a fresh empty working directory,
-// and appends HardeningFlags, --append-system-prompt-file when the request has a persona, --model, --max-turns, --max-budget-usd and --json-schema.
+// and appends HardeningFlags (or --tools and ToolFlags when Tools is set), --append-system-prompt-file when the request has a persona, --model, --max-turns, --max-budget-usd and --json-schema.
 type Exec struct {
 	Command        []string
 	Model          string
@@ -50,6 +62,8 @@ type Exec struct {
 	MaxTurns       int
 	MaxBudgetUSD   float64
 	MaxOutputBytes int64
+	// Tools is the --tools value: empty runs with no tools under HardeningFlags; "default" or tool names enable them.
+	Tools string
 	// Env replaces the process environment when non-nil; AUTOSRE_* variables are dropped from either.
 	Env []string
 	// TempDir is where the per-call working directory is made; empty means os.TempDir().
@@ -88,6 +102,9 @@ func (e *Exec) Run(ctx context.Context, req Request) (json.RawMessage, Session, 
 	}
 	if strings.TrimSpace(req.Prompt) == "" || len(req.Prompt) > MaxPromptBytes {
 		return nil, Session{}, fmt.Errorf("%w: prompt must be 1 to %d bytes", ErrInvalidRequest, MaxPromptBytes)
+	}
+	if err := ValidateTools(e.Tools); err != nil {
+		return nil, Session{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 	if req.PersonaFile != "" && (!filepath.IsAbs(req.PersonaFile) || strings.ContainsRune(req.PersonaFile, 0)) {
 		return nil, Session{}, fmt.Errorf("%w: persona file must be an absolute path", ErrInvalidRequest)
@@ -175,7 +192,12 @@ func lenient[T any](raw json.RawMessage, v *T) {
 }
 
 func (e *Exec) args(schema, personaFile string) []string {
-	args := append(slices.Clone(e.Command[1:]), HardeningFlags...)
+	args := slices.Clone(e.Command[1:])
+	if e.Tools == "" {
+		args = append(args, HardeningFlags...)
+	} else {
+		args = append(append(args, "--tools", e.Tools), ToolFlags...)
+	}
 	if personaFile != "" {
 		args = append(args, "--append-system-prompt-file", personaFile)
 	}
@@ -212,7 +234,7 @@ func (e *Exec) exec(ctx context.Context, args []string, prompt string) ([]byte, 
 	if env == nil {
 		env = os.Environ()
 	}
-	cmd.Env = childEnv(env)
+	cmd.Env = childEnv(env, e.Tools != "")
 	setProcessGroup(cmd)
 	cmd.Cancel = func() error { return killProcessGroup(cmd) }
 	cmd.WaitDelay = waitDelay
@@ -246,12 +268,17 @@ func exitStatus(err error) string {
 	return "failed"
 }
 
-func childEnv(environ []string) []string {
-	out := make([]string, 0, len(environ))
+// childEnv drops AUTOSRE_* and, when tools are on, sets IS_SANDBOX=1 in place of any inherited value.
+func childEnv(environ []string, tools bool) []string {
+	out := make([]string, 0, len(environ)+1)
 	for _, kv := range environ {
-		if !strings.HasPrefix(kv, childEnvDenyPrefix) {
-			out = append(out, kv)
+		if strings.HasPrefix(kv, childEnvDenyPrefix) || (tools && strings.HasPrefix(kv, "IS_SANDBOX=")) {
+			continue
 		}
+		out = append(out, kv)
+	}
+	if tools {
+		out = append(out, sandboxEnv)
 	}
 	return out
 }
