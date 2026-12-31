@@ -832,6 +832,27 @@ func TestLLMTools(t *testing.T) {
 	}
 }
 
+func TestLLMTools(t *testing.T) {
+	cfg, err := Load("", env(nil))
+	if err != nil || cfg.LLMTools != "default" {
+		t.Fatalf("default: %q %v", cfg.LLMTools, err)
+	}
+	off := writeFile(t, "llm_tools: \"\"\n")
+	if cfg, err = Load(off, env(nil)); err != nil || cfg.LLMTools != "" {
+		t.Fatalf("file off: %q %v", cfg.LLMTools, err)
+	}
+	some := writeFile(t, "llm_tools: Bash,Read\n")
+	if cfg, err = Load(some, env(nil)); err != nil || cfg.LLMTools != "Bash,Read" {
+		t.Fatalf("file list: %q %v", cfg.LLMTools, err)
+	}
+	if cfg, err = Load(some, env(map[string]string{"AUTOSRE_LLM_TOOLS": ""})); err != nil || cfg.LLMTools != "" {
+		t.Fatalf("empty env must turn tools off: %q %v", cfg.LLMTools, err)
+	}
+	if cfg, err = Load(off, env(map[string]string{"AUTOSRE_LLM_TOOLS": " default "})); err != nil || cfg.LLMTools != "default" {
+		t.Fatalf("env on: %q %v", cfg.LLMTools, err)
+	}
+}
+
 // Editing one config's command must not reach the shared default.
 func TestLLMDefaultCommandNotShared(t *testing.T) {
 	a := Default()
