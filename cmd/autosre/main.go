@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -37,6 +38,7 @@ import (
 	issuepoller "github.com/IUCLabs/autosre/internal/issue/poller"
 	"github.com/IUCLabs/autosre/internal/issue/provider"
 	"github.com/IUCLabs/autosre/internal/issue/provider/github"
+	"github.com/IUCLabs/autosre/internal/kubeaccess"
 	"github.com/IUCLabs/autosre/internal/leader"
 	"github.com/IUCLabs/autosre/internal/llm"
 	"github.com/IUCLabs/autosre/internal/oidc"
@@ -571,15 +573,45 @@ func agentCmd(ctx context.Context, args []string, stderr io.Writer) error {
 		return fmt.Errorf("%w (set %sAPI_URL and %sTOKEN)", err, config.EnvPrefix, config.EnvPrefix)
 	}
 	log.Info("starting autosre agent", "version", version, "task", "investigate")
+	kube, kubeErr := agentKube(ctx, cfg, log, agentjob.VaultTokenFile, agentjob.KubeCAFile)
 	return agent.Investigate(ctx, agent.Options{
-		API:        client,
-		Runner:     newLLM(cfg),
-		RunID:      strings.TrimSpace(*runID),
-		Ref:        strings.TrimSpace(*ref),
-		Log:        log,
-		PersonaURL: cfg.AgentPersonaURL,
-		Tools:      cfg.LLMTools,
+		API:         client,
+		Runner:      newLLM(cfg),
+		RunID:       strings.TrimSpace(*runID),
+		Ref:         strings.TrimSpace(*ref),
+		Log:         log,
+		PersonaURL:  cfg.AgentPersonaURL,
+		Tools:       cfg.LLMTools,
+		Kube:        kube,
+		KubeErr:     kubeErr,
+		SiteContext: cfg.AgentContext,
 	})
+}
+
+// agentKube gives the model a kubeconfig, kept fresh until ctx ends, when agent_kube_vault_path is set. A failure is logged and
+// returned for the prompt, never fatal: the investigation goes on without cluster access.
+func agentKube(ctx context.Context, cfg config.Config, log *slog.Logger, tokenFile, caFile string) (bool, string) {
+	if cfg.AgentKubeVaultPath == "" {
+		return false, ""
+	}
+	home := os.Getenv("HOME")
+	if home == "" {
+		home = os.TempDir()
+	}
+	path := filepath.Join(home, ".kube", "config")
+	_, err := kubeaccess.Start(ctx, kubeaccess.Config{
+		VaultAddr: os.Getenv("VAULT_ADDR"), AuthMount: os.Getenv("VAULT_K8S_MOUNT"), AuthRole: os.Getenv("VAULT_K8S_ROLE"), TokenFile: tokenFile,
+		CredsPath: cfg.AgentKubeVaultPath, Namespace: cfg.AgentKubeNamespace, Server: cfg.AgentKubeServer, CAFile: caFile, Kubeconfig: path, Log: log,
+	})
+	if err == nil {
+		err = os.Setenv("KUBECONFIG", path)
+	}
+	if err != nil {
+		log.Warn("cluster access unavailable; investigating without it", "err", err)
+		return true, err.Error()
+	}
+	log.Info("cluster access configured", "kubeconfig", path)
+	return true, ""
 }
 
 func newLLM(cfg config.Config) *llm.Exec {

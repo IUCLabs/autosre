@@ -58,8 +58,13 @@ type Options struct {
 	// PersonaURL, when set, is fetched at start and appended to the model's system prompt; a failed fetch fails the run.
 	PersonaURL string
 	// Tools is the runner's --tools value; when set, the prompt names those tools and tells the model to investigate with them.
-	Tools      string
-	HTTPClient *http.Client
+	Tools string
+	// Kube says cluster access was configured; KubeErr, when set, is why it could not be set up, and the prompt says so.
+	Kube    bool
+	KubeErr string
+	// SiteContext is operator-written context appended to the prompt.
+	SiteContext string
+	HTTPClient  *http.Client
 	// TempDir is where the persona file is written; empty means os.TempDir().
 	TempDir string
 }
@@ -188,7 +193,7 @@ func investigate(ctx context.Context, o Options, log *slog.Logger) error {
 		defer func() { _ = os.Remove(path) }()
 		req.PersonaFile = path
 	}
-	if req.Prompt, err = buildPrompt(d, o.Tools); err != nil {
+	if req.Prompt, err = buildPrompt(d, promptOptions{Tools: o.Tools, Kube: o.Kube, KubeErr: o.KubeErr, SiteContext: o.SiteContext}); err != nil {
 		return fmt.Errorf("build prompt: %w", err)
 	}
 	raw, sess, err := o.Runner.Run(ctx, req)

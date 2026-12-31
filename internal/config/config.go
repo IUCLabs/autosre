@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -143,6 +144,14 @@ type Config struct {
 	AgentMemoryLimit   string `yaml:"agent_memory_limit"`
 	// AgentPersonaURL is fetched by the agent at start and appended to the model's system prompt; empty means no persona.
 	AgentPersonaURL string `yaml:"agent_persona_url"`
+	// AgentKubeVaultPath is the Vault kubernetes secrets engine creds path the agent mints its cluster token from; empty means no
+	// cluster access.
+	AgentKubeVaultPath string `yaml:"agent_kube_vault_path"`
+	// AgentKubeNamespace is the namespace the token is minted in; empty means the Job's namespace.
+	AgentKubeNamespace string `yaml:"agent_kube_namespace"`
+	AgentKubeServer    string `yaml:"agent_kube_server"`
+	// AgentContext is operator-written site context appended to the investigation prompt.
+	AgentContext string `yaml:"agent_context"`
 	// CCProxy* configure the agent pod's ccproxy: the init container's image and what `ccproxy key exec` logs in with.
 	CCProxyImage         string `yaml:"ccproxy_image"`
 	CCProxyURL           string `yaml:"ccproxy_url"`
@@ -253,6 +262,7 @@ func Default() Config {
 		AgentMemoryRequest:   "512Mi",
 		AgentCPULimit:        "1",
 		AgentMemoryLimit:     "1Gi",
+		AgentKubeServer:      "https://kubernetes.default.svc",
 		CCProxyOIDCRole:      "ccproxy",
 		CCProxyVaultK8sMount: "kubernetes",
 		CCProxyVaultK8sRole:  "autosre-agent",
@@ -437,6 +447,9 @@ func applyAgentEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		"AGENT_CPU_LIMIT":         &cfg.AgentCPULimit,
 		"AGENT_MEMORY_LIMIT":      &cfg.AgentMemoryLimit,
 		"AGENT_PERSONA_URL":       &cfg.AgentPersonaURL,
+		"AGENT_KUBE_VAULT_PATH":   &cfg.AgentKubeVaultPath,
+		"AGENT_KUBE_NAMESPACE":    &cfg.AgentKubeNamespace,
+		"AGENT_KUBE_SERVER":       &cfg.AgentKubeServer,
 		"CCPROXY_IMAGE":           &cfg.CCProxyImage,
 		"CCPROXY_URL":             &cfg.CCProxyURL,
 		"CCPROXY_ROLE":            &cfg.CCProxyRole,
@@ -448,6 +461,9 @@ func applyAgentEnv(cfg *Config, lookup func(string) (string, bool)) error {
 		if v, ok := lookup(EnvPrefix + name); ok && strings.TrimSpace(v) != "" {
 			*dst = strings.TrimSpace(v)
 		}
+	}
+	if v, ok := lookup(EnvPrefix + "AGENT_CONTEXT"); ok && strings.TrimSpace(v) != "" {
+		cfg.AgentContext = v
 	}
 	if err := envInt(lookup, "AGENT_MAX_CONCURRENT", &cfg.AgentMaxConcurrent); err != nil {
 		return err
@@ -806,6 +822,9 @@ func (c Config) validateAgent() error {
 	if c.AgentPersonaURL != "" && !validPersonaURL(c.AgentPersonaURL) {
 		return fmt.Errorf("agent_persona_url must be an http(s) URL of at most %d characters without fragment or credentials", maxPersonaURL)
 	}
+	if err := c.validateAgentKube(); err != nil {
+		return err
+	}
 	if !c.AgentEnabled() {
 		return nil
 	}
@@ -845,11 +864,37 @@ func (c Config) validateAgent() error {
 	return nil
 }
 
+// maxAgentContext bounds agent_context, which is passed to every Job as env and added to every prompt.
+const maxAgentContext = 8 << 10
+
+func (c Config) validateAgentKube() error {
+	if len(c.AgentContext) > maxAgentContext || !utf8.ValidString(c.AgentContext) || strings.ContainsRune(c.AgentContext, 0) {
+		return fmt.Errorf("agent_context must be UTF-8 text without NUL bytes of at most %d bytes", maxAgentContext)
+	}
+	if c.AgentKubeVaultPath == "" {
+		return nil
+	}
+	if !vaultPathRE.MatchString(c.AgentKubeVaultPath) || strings.Contains(c.AgentKubeVaultPath, "..") {
+		return fmt.Errorf("agent_kube_vault_path must be a Vault path, got %q", c.AgentKubeVaultPath)
+	}
+	if c.AgentKubeNamespace != "" && !dnsLabelRE.MatchString(c.AgentKubeNamespace) {
+		return fmt.Errorf("agent_kube_namespace must be a namespace name, got %q", c.AgentKubeNamespace)
+	}
+	if !httpBase(c.AgentKubeServer, true) {
+		return errors.New("agent_kube_server must be an https URL without query, fragment or credentials when agent_kube_vault_path is set")
+	}
+	return nil
+}
+
 // AgentSpec is the investigation Job template for namespace.
 func (c Config) AgentSpec(namespace string) (agentjob.Spec, error) {
 	res, err := agentjob.Resources(c.AgentCPURequest, c.AgentMemoryRequest, c.AgentCPULimit, c.AgentMemoryLimit)
 	if err != nil {
 		return agentjob.Spec{}, err
+	}
+	kubeNS := c.AgentKubeNamespace
+	if kubeNS == "" {
+		kubeNS = namespace
 	}
 	return agentjob.Spec{
 		Namespace:       namespace,
@@ -872,6 +917,10 @@ func (c Config) AgentSpec(namespace string) (agentjob.Spec, error) {
 		LLMMaxBudgetUSD: c.LLMMaxBudgetUSD,
 		LLMTools:        c.LLMTools,
 		PersonaURL:      c.AgentPersonaURL,
+		KubeVaultPath:   c.AgentKubeVaultPath,
+		KubeNamespace:   kubeNS,
+		KubeServer:      c.AgentKubeServer,
+		Context:         c.AgentContext,
 	}, nil
 }
 
