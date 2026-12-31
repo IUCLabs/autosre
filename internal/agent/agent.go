@@ -21,6 +21,7 @@ import (
 	"github.com/IUCLabs/autosre/internal/incident"
 	incidentapi "github.com/IUCLabs/autosre/internal/incident/api"
 	"github.com/IUCLabs/autosre/internal/llm"
+	"github.com/IUCLabs/autosre/internal/redact"
 )
 
 // MaxFindings caps what one run writes, well under the per-incident llm cap.
@@ -56,8 +57,8 @@ type Options struct {
 	Log    *slog.Logger
 	// PersonaURL, when set, is fetched at start and appended to the model's system prompt; a failed fetch fails the run.
 	PersonaURL string
-	// Tools says the runner gives the model tools, so the prompt tells it to investigate with them.
-	Tools      bool
+	// Tools is the runner's --tools value; when set, the prompt names those tools and tells the model to investigate with them.
+	Tools      string
 	HTTPClient *http.Client
 	// TempDir is where the persona file is written; empty means os.TempDir().
 	TempDir string
@@ -351,7 +352,8 @@ func isAPIError(err error, status int, field string) bool {
 	return errors.As(err, &ae) && ae.Status == status && ae.Field == field
 }
 
-// findingRequest cleans a model finding to what the API accepts, dropping evidence it would refuse; ok is false when nothing is left.
+// findingRequest cleans a model finding to what the API accepts, dropping evidence it would refuse or that holds a credential; ok is
+// false when nothing is left.
 func findingRequest(runID, ref string, f answerFinding) (incidentapi.FindingRequest, bool) {
 	req := incidentapi.FindingRequest{RunID: runID, Kind: strings.TrimSpace(f.Kind), Text: clean(f.Text, incidentapi.MaxFindingText, true)}
 	if req.Text == "" || !slices.Contains(incident.FindingKinds, req.Kind) {
@@ -381,26 +383,23 @@ func findingRequest(runID, ref string, f answerFinding) (incidentapi.FindingRequ
 	return req, true
 }
 
-// clean drops the control and invisible characters the API refuses, keeps newlines and tabs only when multiline, and clips to max characters.
+// clean drops the control and invisible characters the API refuses, keeping newlines and tabs only when multiline, redacts
+// credentials, and only then clips to max characters, so a credential is never cut into a fragment the redaction would miss.
 func clean(s string, max int, multiline bool) string {
-	var b strings.Builder
-	n := 0
-	for _, r := range s {
-		if n == max {
-			break
-		}
+	s = strings.Map(func(r rune) rune {
 		if (r == '\n' || r == '\t') && multiline {
-			b.WriteRune(r)
-			n++
-			continue
+			return r
 		}
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == utf8.RuneError {
-			continue
+			return -1
 		}
-		b.WriteRune(r)
-		n++
+		return r
+	}, s)
+	s, _ = redact.Secrets(s)
+	if r := []rune(s); len(r) > max {
+		s = string(r[:max])
 	}
-	return strings.TrimSpace(b.String())
+	return strings.TrimSpace(s)
 }
 
 // runError is the error text stored on a failed run.

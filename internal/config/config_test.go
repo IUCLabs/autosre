@@ -807,6 +807,9 @@ func TestLLMTools(t *testing.T) {
 	if cfg, err = Load(off, env(nil)); err != nil || cfg.LLMTools != "" {
 		t.Fatalf("file off: %q %v", cfg.LLMTools, err)
 	}
+	if cfg, err = Load(writeFile(t, "llm_tools: \" Bash,Read \"\n"), env(nil)); err != nil || cfg.LLMTools != "Bash,Read" {
+		t.Fatalf("file value not trimmed: %q %v", cfg.LLMTools, err)
+	}
 	some := writeFile(t, "llm_tools: Bash,Read\n")
 	if cfg, err = Load(some, env(nil)); err != nil || cfg.LLMTools != "Bash,Read" {
 		t.Fatalf("file list: %q %v", cfg.LLMTools, err)

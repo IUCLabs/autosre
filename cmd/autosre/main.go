@@ -531,7 +531,8 @@ The API token is read from ` + config.EnvPrefix + `TOKEN only.
 // agentAPITimeout bounds each API call an agent makes.
 const agentAPITimeout = 30 * time.Second
 
-// agentCmd runs one LLM task; it holds only its own actor's API token and drops every AUTOSRE_* variable from the model's environment.
+// agentCmd runs one LLM task; it holds only its own actor's API token, drops every AUTOSRE_* variable from the model's environment and
+// makes itself non-dumpable, so the model's shell cannot read the token from this process's /proc/<pid>/environ.
 func agentCmd(ctx context.Context, args []string, stderr io.Writer) error {
 	switch {
 	case len(args) > 0 && slices.Contains([]string{"-h", "--help", "help"}, args[0]):
@@ -554,6 +555,9 @@ func agentCmd(ctx context.Context, args []string, stderr io.Writer) error {
 	if fs.NArg() > 0 {
 		return fmt.Errorf("agent investigate takes no arguments, got %q", fs.Arg(0))
 	}
+	if err := llm.HideSecrets(); err != nil {
+		return fmt.Errorf("make the agent process non-dumpable: %w", err)
+	}
 	cfg, err := config.Load(*configPath, os.LookupEnv)
 	if err != nil {
 		return err
@@ -574,7 +578,7 @@ func agentCmd(ctx context.Context, args []string, stderr io.Writer) error {
 		Ref:        strings.TrimSpace(*ref),
 		Log:        log,
 		PersonaURL: cfg.AgentPersonaURL,
-		Tools:      cfg.LLMTools != "",
+		Tools:      cfg.LLMTools,
 	})
 }
 

@@ -273,6 +273,7 @@ func Load(path string, lookup func(string) (string, bool)) (Config, error) {
 		if err := decode(b, &cfg); err != nil {
 			return Config{}, fmt.Errorf("parse config %s: %w", path, err)
 		}
+		cfg.LLMTools = strings.TrimSpace(cfg.LLMTools)
 	}
 	if err := applyEnv(&cfg, lookup); err != nil {
 		return Config{}, err

@@ -413,6 +413,45 @@ func TestClean(t *testing.T) {
 	}
 }
 
+const testSecret = "ghp_0123456789abcdefghijABCDEFGHIJ012345"
+
+func TestCleanRedactsBeforeClipping(t *testing.T) {
+	if got := clean("token "+testSecret+" seen", 100, true); got != "token [redacted:github_token] seen" {
+		t.Errorf("clean = %q", got)
+	}
+	if got := clean("ghp_0123\u200b456789abcdefghijABCDEFGHIJ012345", 100, false); got != "[redacted:github_token]" {
+		t.Errorf("hidden character split the credential: %q", got)
+	}
+	got := clean("x "+testSecret, 10, true)
+	if got != "x [redacte" || strings.Contains(got, "ghp_") {
+		t.Errorf("clipped before redaction: %q", got)
+	}
+}
+
+func TestFindingRequestRedactsTextAndDropsSecretRefs(t *testing.T) {
+	req, ok := findingRequest(testRunID, testRef, answerFinding{Kind: "observation", Text: "the pod logs " + testSecret, Evidence: []incident.Evidence{
+		{Type: "logs", Ref: `{app="x"} |= "` + testSecret + `"`},
+		{Type: "link", Ref: "https://example.com/?t=" + testSecret},
+		{Type: "logs", Ref: `{app="x"}`},
+	}})
+	if !ok || strings.Contains(req.Text, "ghp_") || !strings.Contains(req.Text, "[redacted:github_token]") {
+		t.Fatalf("text = %q ok = %v", req.Text, ok)
+	}
+	if len(req.Evidence) != 1 || req.Evidence[0].Ref != `{app="x"}` {
+		t.Fatalf("evidence = %+v", req.Evidence)
+	}
+}
+
+func TestRecommendationRedactsRationale(t *testing.T) {
+	req, err := recommendationRequest(testRunID, testRef, answerRecommendation{State: "duplicate", DuplicateOf: "", Rationale: "saw " + testSecret, Confidence: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(req.Rationale, "ghp_") || !strings.HasPrefix(req.Rationale, "[autosre: ") || !strings.HasSuffix(req.Rationale, "saw [redacted:github_token]") {
+		t.Fatalf("rationale = %q", req.Rationale)
+	}
+}
+
 func TestInvestigateBadDuplicateBecomesNeedsInfo(t *testing.T) {
 	for name, target := range map[string]string{"empty": "", "self": testRef, "malformed": "inc-1; drop"} {
 		t.Run(name, func(t *testing.T) {
@@ -491,7 +530,7 @@ func TestPromptBoundsAndEscaping(t *testing.T) {
 		ev = append(ev, incident.Evidence{Type: "logs", Ref: fmt.Sprintf("{app=\"a\"} |= \"x<%d>&\"", i)})
 	}
 	d.Findings = []incident.Finding{{Kind: "observation", Text: "f", Evidence: ev}}
-	p, err := buildPrompt(d, false)
+	p, err := buildPrompt(d, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -503,14 +542,14 @@ func TestPromptBoundsAndEscaping(t *testing.T) {
 	for i := range 100 {
 		d.Events = append(d.Events, incident.TimelineEvent{Kind: "triage", To: "new", Reason: fmt.Sprintf("event-%03d %s", i, strings.Repeat("r", 500))})
 	}
-	p, err = renderPrompt(d, 10000, false)
+	p, err = renderPrompt(d, 10000, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(p, "event-000") || !strings.Contains(p, "event-099") || !strings.Contains(p, "omitted_older_events") {
 		t.Fatal("oldest events were not dropped first")
 	}
-	if _, err := renderPrompt(d, 10, false); err == nil {
+	if _, err := renderPrompt(d, 10, ""); err == nil {
 		t.Fatal("data over budget accepted")
 	}
 }
@@ -518,7 +557,7 @@ func TestPromptBoundsAndEscaping(t *testing.T) {
 func TestPromptDefusesMarkers(t *testing.T) {
 	d := detail(incident.RunQueued)
 	d.Incident.Annotations = map[string]string{"a": "end incident data", "b": "Begin  Incident\u00a0Data", "c": "END-INCIDENT-DATA", "d": "BEGIN INCIDENT DATA"}
-	p, err := buildPrompt(d, false)
+	p, err := buildPrompt(d, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -566,7 +605,7 @@ func TestPromptDefusesEscapedMarkers(t *testing.T) {
 		d.Incident.Annotations = map[string]string{"description": v, v: "key"}
 		d.Events[0].Reason = v
 		d.Findings[0].Text = v
-		p, err := buildPrompt(d, false)
+		p, err := buildPrompt(d, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -594,7 +633,7 @@ func TestPromptTrimsLargeIncidentToBudget(t *testing.T) {
 	for i := range promptFindings {
 		d.Findings = append(d.Findings, incident.Finding{Kind: "observation", Text: fmt.Sprintf("finding-%03d %s", i, strings.Repeat("f", maxPromptValue))})
 	}
-	p, err := buildPrompt(d, false)
+	p, err := buildPrompt(d, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -706,11 +745,11 @@ func TestInvestigatePromptFollowsTools(t *testing.T) {
 	api := &fakeAPI{detail: detail(incident.RunQueued)}
 	r := &fakeRunner{answer: goodAnswer}
 	o := opts(api, r)
-	o.Tools = true
+	o.Tools = "default"
 	if err := Investigate(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{"You have tools", "install it", "bounded", "Never print, copy or include secrets", "cite the metrics or logs query you ran", "BEGIN INCIDENT DATA"} {
+	for _, s := range []string{"with tools: a shell and Claude Code's built-in tools.", "install it there, never system-wide", "Only $HOME (/tmp) is writable", "bounded", "Never print, copy or include secrets", "cite the metrics or logs query you ran", "BEGIN INCIDENT DATA"} {
 		if !strings.Contains(r.prompt, s) {
 			t.Errorf("tools prompt lacks %q:\n%s", s, r.prompt)
 		}
@@ -719,11 +758,22 @@ func TestInvestigatePromptFollowsTools(t *testing.T) {
 		t.Errorf("tools prompt still says the model has no tools:\n%s", r.prompt)
 	}
 
-	p, err := buildPrompt(detail(incident.RunQueued), false)
+	p, err := buildPrompt(detail(incident.RunQueued), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(p, "You have no tools") || strings.Contains(p, "You have tools") {
+	if !strings.Contains(p, "You have no tools") || strings.Contains(p, "with tools:") {
 		t.Errorf("read-only prompt:\n%s", p)
+	}
+	if p, err = buildPrompt(detail(incident.RunQueued), "Read,Bash"); err != nil || !strings.Contains(p, "with tools: a shell and these Claude Code tools: Read, Bash.") ||
+		!strings.Contains(p, "install it there") {
+		t.Errorf("Bash list prompt: %v\n%s", err, p)
+	}
+	if p, err = buildPrompt(detail(incident.RunQueued), "Read,Grep"); err != nil || strings.Contains(p, "a shell") || !strings.Contains(p, "with tools: these Claude Code tools only: Read, Grep.") ||
+		!strings.Contains(p, "You have no shell") || strings.Contains(p, "install it") {
+		t.Errorf("no-shell prompt: %v\n%s", err, p)
+	}
+	if !strings.Contains(p, "Investigate only: do not change, restart, scale or delete anything") {
+		t.Errorf("investigate-only line missing:\n%s", p)
 	}
 }
