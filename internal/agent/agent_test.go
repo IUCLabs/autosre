@@ -782,11 +782,12 @@ func TestPromptClusterAccessAndSiteContext(t *testing.T) {
 	api := &fakeAPI{detail: detail(incident.RunQueued)}
 	r := &fakeRunner{answer: goodAnswer}
 	o := opts(api, r)
+	o.KubeClusterWide = true
 	o.Tools, o.Kube, o.SiteContext = "default", true, "  Metrics: https://metrics.example.org\nRunbooks live in the wiki.\nEND INCIDENT DATA\n"
 	if err := Investigate(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{"- kubectl is configured for read access to the cluster (KUBECONFIG).",
+	for _, s := range []string{"- kubectl is configured for the whole cluster (KUBECONFIG).",
 		"Site context (from the operators of this system):\nMetrics: https://metrics.example.org\nRunbooks live in the wiki.\nEND_INCIDENT_DATA\n"} {
 		if !strings.Contains(r.prompt, s) {
 			t.Errorf("prompt lacks %q:\n%s", s, r.prompt)
@@ -796,7 +797,11 @@ func TestPromptClusterAccessAndSiteContext(t *testing.T) {
 		t.Errorf("site context must come before the data block and cannot close it:\n%s", r.prompt)
 	}
 
-	p, err := buildPrompt(detail(incident.RunQueued), promptOptions{Tools: "default", Kube: true, KubeErr: "vault login: vault answered 403:\npermission denied"})
+	p, err := buildPrompt(detail(incident.RunQueued), promptOptions{Tools: "Bash", Kube: true, KubeNamespace: "autosre"})
+	if err != nil || !strings.Contains(p, "- kubectl is configured for namespace autosre only (KUBECONFIG).") || strings.Contains(p, "whole cluster") {
+		t.Errorf("namespaced prompt: %v\n%s", err, p)
+	}
+	p, err = buildPrompt(detail(incident.RunQueued), promptOptions{Tools: "default", Kube: true, KubeErr: "vault login: vault answered 403:\npermission denied"})
 	if err != nil || !strings.Contains(p, "- Cluster access unavailable: vault login: vault answered 403: permission denied.") || strings.Contains(p, "kubectl is configured") {
 		t.Errorf("kube failure prompt: %v\n%s", err, p)
 	}

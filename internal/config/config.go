@@ -150,6 +150,9 @@ type Config struct {
 	// AgentKubeNamespace is the namespace the token is minted in; empty means the Job's namespace.
 	AgentKubeNamespace string `yaml:"agent_kube_namespace"`
 	AgentKubeServer    string `yaml:"agent_kube_server"`
+	// AgentKubeClusterWide asks Vault for a ClusterRoleBinding, so the token works in every namespace; false binds it in
+	// AgentKubeNamespace only.
+	AgentKubeClusterWide bool `yaml:"agent_kube_cluster_wide"`
 	// AgentContext is operator-written site context appended to the investigation prompt.
 	AgentContext string `yaml:"agent_context"`
 	// CCProxy* configure the agent pod's ccproxy: the init container's image and what `ccproxy key exec` logs in with.
@@ -263,6 +266,7 @@ func Default() Config {
 		AgentCPULimit:        "1",
 		AgentMemoryLimit:     "1Gi",
 		AgentKubeServer:      "https://kubernetes.default.svc",
+		AgentKubeClusterWide: true,
 		CCProxyOIDCRole:      "ccproxy",
 		CCProxyVaultK8sMount: "kubernetes",
 		CCProxyVaultK8sRole:  "autosre-agent",
@@ -464,6 +468,13 @@ func applyAgentEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	}
 	if v, ok := lookup(EnvPrefix + "AGENT_CONTEXT"); ok && strings.TrimSpace(v) != "" {
 		cfg.AgentContext = v
+	}
+	if v, ok := lookup(EnvPrefix + "AGENT_KUBE_CLUSTER_WIDE"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid %sAGENT_KUBE_CLUSTER_WIDE (agent_kube_cluster_wide): %w", EnvPrefix, err)
+		}
+		cfg.AgentKubeClusterWide = b
 	}
 	if err := envInt(lookup, "AGENT_MAX_CONCURRENT", &cfg.AgentMaxConcurrent); err != nil {
 		return err
@@ -920,6 +931,7 @@ func (c Config) AgentSpec(namespace string) (agentjob.Spec, error) {
 		KubeVaultPath:   c.AgentKubeVaultPath,
 		KubeNamespace:   kubeNS,
 		KubeServer:      c.AgentKubeServer,
+		KubeClusterWide: c.AgentKubeClusterWide,
 		Context:         c.AgentContext,
 	}, nil
 }

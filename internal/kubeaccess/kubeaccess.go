@@ -27,6 +27,9 @@ const retryDelay = 30 * time.Second
 // maxResponse bounds what is read from Vault.
 const maxResponse = 1 << 20
 
+// minTTL is the shortest token Kubernetes' TokenRequest issues; Vault caps a longer ask to the Vault token's lifetime.
+const minTTL = 10 * time.Minute
+
 // Config says where to log in, what to mint and where to write the kubeconfig.
 type Config struct {
 	// VaultAddr is Vault's base URL.
@@ -40,6 +43,8 @@ type Config struct {
 	CredsPath string
 	// Namespace is the namespace the credential is minted in.
 	Namespace string
+	// ClusterWide asks for a ClusterRoleBinding, so the token works in every namespace, rather than a RoleBinding in Namespace.
+	ClusterWide bool
 	// Server and CAFile are the API server URL and its CA bundle written into the kubeconfig.
 	Server string
 	CAFile string
@@ -158,9 +163,12 @@ func (a *Access) login(ctx context.Context) (string, time.Duration, error) {
 }
 
 func (a *Access) mint(ctx context.Context, vaultToken string, ttl time.Duration) (string, time.Duration, error) {
-	body := map[string]string{"kubernetes_namespace": a.cfg.Namespace}
+	body := map[string]any{"kubernetes_namespace": a.cfg.Namespace}
+	if a.cfg.ClusterWide {
+		body["cluster_role_binding"] = true
+	}
 	if ttl > 0 {
-		body["ttl"] = fmt.Sprintf("%ds", int64(ttl/time.Second))
+		body["ttl"] = fmt.Sprintf("%ds", int64(max(ttl, minTTL)/time.Second))
 	}
 	var resp struct {
 		LeaseDuration int64 `json:"lease_duration"`

@@ -86,6 +86,8 @@ type Spec struct {
 	KubeVaultPath string
 	KubeNamespace string
 	KubeServer    string
+	// KubeClusterWide has the agent ask for a ClusterRoleBinding rather than a RoleBinding in KubeNamespace.
+	KubeClusterWide bool
 	// Context is operator-written site context for the prompt.
 	Context string
 }
@@ -156,6 +158,7 @@ func (s Spec) Job(runID, ref string) *batchv1.Job {
 			corev1.EnvVar{Name: "AUTOSRE_AGENT_KUBE_VAULT_PATH", Value: s.KubeVaultPath},
 			corev1.EnvVar{Name: "AUTOSRE_AGENT_KUBE_NAMESPACE", Value: s.KubeNamespace},
 			corev1.EnvVar{Name: "AUTOSRE_AGENT_KUBE_SERVER", Value: s.KubeServer},
+			corev1.EnvVar{Name: "AUTOSRE_AGENT_KUBE_CLUSTER_WIDE", Value: strconv.FormatBool(s.KubeClusterWide)},
 		)
 		mounts = append(mounts, corev1.VolumeMount{Name: "kube-ca", MountPath: kubeCADir, ReadOnly: true})
 		volumes = append(volumes, corev1.Volume{Name: "kube-ca", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{

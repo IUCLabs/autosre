@@ -183,7 +183,7 @@ func TestJobPassesNoCaps(t *testing.T) {
 func TestJobKubeAccessAndContext(t *testing.T) {
 	p := testSpec().Job("run-1", "inc-00000000000000aa").Spec.Template.Spec
 	env := envMap(t, p.Containers[0])
-	for _, k := range []string{"AUTOSRE_AGENT_KUBE_VAULT_PATH", "AUTOSRE_AGENT_KUBE_NAMESPACE", "AUTOSRE_AGENT_KUBE_SERVER", "AUTOSRE_AGENT_CONTEXT"} {
+	for _, k := range []string{"AUTOSRE_AGENT_KUBE_VAULT_PATH", "AUTOSRE_AGENT_KUBE_NAMESPACE", "AUTOSRE_AGENT_KUBE_SERVER", "AUTOSRE_AGENT_KUBE_CLUSTER_WIDE", "AUTOSRE_AGENT_CONTEXT"} {
 		if _, ok := env[k]; ok {
 			t.Errorf("%s set while kube access and context are off", k)
 		}
@@ -196,13 +196,15 @@ func TestJobKubeAccessAndContext(t *testing.T) {
 
 	s := testSpec()
 	s.KubeVaultPath, s.KubeNamespace, s.KubeServer, s.Context = "kubernetes/creds/readonly", "autosre", "https://kubernetes.default.svc", "Site: lab.\nUse kubectl."
+	s.KubeClusterWide = true
 	p = s.Job("run-1", "inc-00000000000000aa").Spec.Template.Spec
 	env = envMap(t, p.Containers[0])
 	for k, v := range map[string]string{
-		"AUTOSRE_AGENT_KUBE_VAULT_PATH": "kubernetes/creds/readonly",
-		"AUTOSRE_AGENT_KUBE_NAMESPACE":  "autosre",
-		"AUTOSRE_AGENT_KUBE_SERVER":     "https://kubernetes.default.svc",
-		"AUTOSRE_AGENT_CONTEXT":         "Site: lab.\nUse kubectl.",
+		"AUTOSRE_AGENT_KUBE_VAULT_PATH":   "kubernetes/creds/readonly",
+		"AUTOSRE_AGENT_KUBE_NAMESPACE":    "autosre",
+		"AUTOSRE_AGENT_KUBE_SERVER":       "https://kubernetes.default.svc",
+		"AUTOSRE_AGENT_KUBE_CLUSTER_WIDE": "true",
+		"AUTOSRE_AGENT_CONTEXT":           "Site: lab.\nUse kubectl.",
 	} {
 		if env[k].Value != v {
 			t.Errorf("env %s = %q, want %q", k, env[k].Value, v)

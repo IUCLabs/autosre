@@ -575,16 +575,18 @@ func agentCmd(ctx context.Context, args []string, stderr io.Writer) error {
 	log.Info("starting autosre agent", "version", version, "task", "investigate")
 	kube, kubeErr := agentKube(ctx, cfg, log, agentjob.VaultTokenFile, agentjob.KubeCAFile)
 	return agent.Investigate(ctx, agent.Options{
-		API:         client,
-		Runner:      newLLM(cfg),
-		RunID:       strings.TrimSpace(*runID),
-		Ref:         strings.TrimSpace(*ref),
-		Log:         log,
-		PersonaURL:  cfg.AgentPersonaURL,
-		Tools:       cfg.LLMTools,
-		Kube:        kube,
-		KubeErr:     kubeErr,
-		SiteContext: cfg.AgentContext,
+		API:             client,
+		Runner:          newLLM(cfg),
+		RunID:           strings.TrimSpace(*runID),
+		Ref:             strings.TrimSpace(*ref),
+		Log:             log,
+		PersonaURL:      cfg.AgentPersonaURL,
+		Tools:           cfg.LLMTools,
+		Kube:            kube,
+		KubeErr:         kubeErr,
+		SiteContext:     cfg.AgentContext,
+		KubeNamespace:   cfg.AgentKubeNamespace,
+		KubeClusterWide: cfg.AgentKubeClusterWide,
 	})
 }
 
@@ -601,7 +603,8 @@ func agentKube(ctx context.Context, cfg config.Config, log *slog.Logger, tokenFi
 	path := filepath.Join(home, ".kube", "config")
 	_, err := kubeaccess.Start(ctx, kubeaccess.Config{
 		VaultAddr: os.Getenv("VAULT_ADDR"), AuthMount: os.Getenv("VAULT_K8S_MOUNT"), AuthRole: os.Getenv("VAULT_K8S_ROLE"), TokenFile: tokenFile,
-		CredsPath: cfg.AgentKubeVaultPath, Namespace: cfg.AgentKubeNamespace, Server: cfg.AgentKubeServer, CAFile: caFile, Kubeconfig: path, Log: log,
+		CredsPath: cfg.AgentKubeVaultPath, Namespace: cfg.AgentKubeNamespace, ClusterWide: cfg.AgentKubeClusterWide, Server: cfg.AgentKubeServer,
+		CAFile: caFile, Kubeconfig: path, Log: log,
 	})
 	if err == nil {
 		err = os.Setenv("KUBECONFIG", path)

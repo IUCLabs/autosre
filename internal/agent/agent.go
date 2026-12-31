@@ -62,6 +62,9 @@ type Options struct {
 	// Kube says cluster access was configured; KubeErr, when set, is why it could not be set up, and the prompt says so.
 	Kube    bool
 	KubeErr string
+	// KubeClusterWide says the token works in every namespace; otherwise only in KubeNamespace.
+	KubeClusterWide bool
+	KubeNamespace   string
 	// SiteContext is operator-written context appended to the prompt.
 	SiteContext string
 	HTTPClient  *http.Client
@@ -193,7 +196,8 @@ func investigate(ctx context.Context, o Options, log *slog.Logger) error {
 		defer func() { _ = os.Remove(path) }()
 		req.PersonaFile = path
 	}
-	if req.Prompt, err = buildPrompt(d, promptOptions{Tools: o.Tools, Kube: o.Kube, KubeErr: o.KubeErr, SiteContext: o.SiteContext}); err != nil {
+	if req.Prompt, err = buildPrompt(d, promptOptions{Tools: o.Tools, Kube: o.Kube, KubeErr: o.KubeErr,
+		KubeClusterWide: o.KubeClusterWide, KubeNamespace: o.KubeNamespace, SiteContext: o.SiteContext}); err != nil {
 		return fmt.Errorf("build prompt: %w", err)
 	}
 	raw, sess, err := o.Runner.Run(ctx, req)

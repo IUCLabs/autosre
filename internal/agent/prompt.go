@@ -91,6 +91,9 @@ type promptOptions struct {
 	// Kube says whether cluster access was configured; KubeErr is why it could not be set up.
 	Kube    bool
 	KubeErr string
+	// KubeClusterWide says the token works in every namespace; otherwise only in KubeNamespace.
+	KubeClusterWide bool
+	KubeNamespace   string
 	// SiteContext is operator-written text added verbatim, apart from defusing the data markers.
 	SiteContext string
 }
@@ -107,8 +110,10 @@ func (p promptOptions) clusterLine() string {
 		return ""
 	case p.KubeErr != "":
 		return "Cluster access unavailable: " + strings.Join(strings.Fields(p.KubeErr), " ") + ". Say what you could not check because of it."
+	case p.KubeClusterWide:
+		return "kubectl is configured for the whole cluster (KUBECONFIG)."
 	default:
-		return "kubectl is configured for read access to the cluster (KUBECONFIG)."
+		return "kubectl is configured for namespace " + p.KubeNamespace + " only (KUBECONFIG)."
 	}
 }
 
