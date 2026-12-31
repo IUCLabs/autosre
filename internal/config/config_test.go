@@ -1120,3 +1120,64 @@ func TestGroupInvalid(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentKubeAndContext(t *testing.T) {
+	cfg, err := Load("", env(nil))
+	if err != nil || cfg.AgentKubeVaultPath != "" || cfg.AgentKubeNamespace != "" || cfg.AgentKubeServer != "https://kubernetes.default.svc" || cfg.AgentContext != "" ||
+		!cfg.AgentKubeClusterWide {
+		t.Fatalf("defaults: %+v %v", cfg, err)
+	}
+	spec, err := cfg.AgentSpec("autosre")
+	if err != nil || spec.KubeVaultPath != "" || spec.Context != "" {
+		t.Fatalf("off spec: %+v %v", spec, err)
+	}
+
+	cfg, err = Load(writeFile(t, agentYAML+"agent_kube_vault_path: kubernetes/creds/readonly\nagent_context: |\n  Site: lab.\n"), agentEnv(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err = cfg.AgentSpec("autosre")
+	if err != nil || spec.KubeVaultPath != "kubernetes/creds/readonly" || spec.KubeNamespace != "autosre" || spec.KubeServer != "https://kubernetes.default.svc" ||
+		spec.Context != "Site: lab.\n" || !spec.KubeClusterWide {
+		t.Fatalf("file spec: %+v %v", spec, err)
+	}
+
+	cfg, err = Load("", env(map[string]string{
+		"AUTOSRE_AGENT_KUBE_VAULT_PATH":   " kube/creds/ro ",
+		"AUTOSRE_AGENT_KUBE_NAMESPACE":    "other",
+		"AUTOSRE_AGENT_KUBE_SERVER":       "https://k8s.example.org:6443",
+		"AUTOSRE_AGENT_CONTEXT":           "Line one.\nLine two.",
+		"AUTOSRE_AGENT_KUBE_CLUSTER_WIDE": " false ",
+	}))
+	if err != nil || cfg.AgentKubeVaultPath != "kube/creds/ro" || cfg.AgentKubeNamespace != "other" || cfg.AgentKubeServer != "https://k8s.example.org:6443" ||
+		cfg.AgentContext != "Line one.\nLine two." || cfg.AgentKubeClusterWide {
+		t.Fatalf("env: %+v %v", cfg, err)
+	}
+	if spec, err = cfg.AgentSpec("autosre"); err != nil || spec.KubeNamespace != "other" || spec.KubeClusterWide {
+		t.Fatalf("namespace override: %+v %v", spec, err)
+	}
+
+	for name, tc := range map[string]struct{ env map[string]string }{
+		"bad path":         {map[string]string{"AUTOSRE_AGENT_KUBE_VAULT_PATH": "kube creds"}},
+		"dotdot path":      {map[string]string{"AUTOSRE_AGENT_KUBE_VAULT_PATH": "kube/../sys"}},
+		"bad namespace":    {map[string]string{"AUTOSRE_AGENT_KUBE_VAULT_PATH": "k/creds/r", "AUTOSRE_AGENT_KUBE_NAMESPACE": "Not_A_NS"}},
+		"http server":      {map[string]string{"AUTOSRE_AGENT_KUBE_VAULT_PATH": "k/creds/r", "AUTOSRE_AGENT_KUBE_SERVER": "http://k8s.example.org"}},
+		"long context":     {map[string]string{"AUTOSRE_AGENT_CONTEXT": strings.Repeat("a", 8<<10+1)}},
+		"binary context":   {map[string]string{"AUTOSRE_AGENT_CONTEXT": "a\xffb"}},
+		"nul context":      {map[string]string{"AUTOSRE_AGENT_CONTEXT": "a\x00b"}},
+		"bad cluster-wide": {map[string]string{"AUTOSRE_AGENT_KUBE_CLUSTER_WIDE": "sometimes"}},
+	} {
+		if _, err := Load("", env(tc.env)); err == nil || !strings.Contains(err.Error(), "agent_") {
+			t.Errorf("%s accepted: %v", name, err)
+		}
+	}
+	if _, err := Load("", env(map[string]string{"AUTOSRE_AGENT_CONTEXT": strings.Repeat("a", 8<<10)})); err != nil {
+		t.Errorf("8 KiB context refused: %v", err)
+	}
+	if cfg, err := Load(writeFile(t, agentYAML+"agent_kube_cluster_wide: false\n"), agentEnv(nil)); err != nil || cfg.AgentKubeClusterWide {
+		t.Errorf("agent_kube_cluster_wide: false in the file: %v %v", cfg.AgentKubeClusterWide, err)
+	}
+	if _, err := Load("", env(map[string]string{"AUTOSRE_AGENT_KUBE_SERVER": "http://ignored"})); err != nil {
+		t.Errorf("the server is only checked when kube access is on: %v", err)
+	}
+}

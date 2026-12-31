@@ -41,9 +41,18 @@ const (
 	vaultTokenTTL = int64(3600)
 	// nonRootID is distroless's nonroot user, so runAsNonRoot holds whatever USER the images name.
 	nonRootID = 65532
+	// kubeCADir holds the API server's CA from the kube-root-ca.crt ConfigMap every namespace has.
+	kubeCADir       = "/var/run/secrets/kube-ca"
+	kubeCAConfigMap = "kube-root-ca.crt"
 	// TTLAfterFinished keeps a finished Job's pod logs readable for an hour.
 	TTLAfterFinished = int32(3600)
 )
+
+// VaultTokenFile is the projected Vault-audience service account token the agent logs in to Vault with.
+const VaultTokenFile = vaultTokenDir + "/token"
+
+// KubeCAFile is the API server's CA bundle inside the agent container, mounted when kube access is configured.
+const KubeCAFile = kubeCADir + "/ca.crt"
 
 // LLMCommand is AUTOSRE_LLM_COMMAND for the agent, a JSON array as autosre's config reads it: ccproxy supplies the key.
 const LLMCommand = `["/ccproxy/ccproxy","key","exec","--","claude","-p","--output-format","json"]`
@@ -72,6 +81,15 @@ type Spec struct {
 	LLMMaxBudgetUSD float64
 	LLMTools        string
 	PersonaURL      string
+
+	// KubeVaultPath, when set, has the agent mint a cluster token from Vault; the CA is mounted and the rest passed as env.
+	KubeVaultPath string
+	KubeNamespace string
+	KubeServer    string
+	// KubeClusterWide has the agent ask for a ClusterRoleBinding rather than a RoleBinding in KubeNamespace.
+	KubeClusterWide bool
+	// Context is operator-written site context for the prompt.
+	Context string
 }
 
 // JobName is the Job a run id names; run ids are DNS labels short enough to take the prefix.
@@ -118,6 +136,35 @@ func (s Spec) Job(runID, ref string) *batchv1.Job {
 	}
 	if s.PersonaURL != "" {
 		env = append(env, corev1.EnvVar{Name: "AUTOSRE_AGENT_PERSONA_URL", Value: s.PersonaURL})
+	}
+	if s.Context != "" {
+		env = append(env, corev1.EnvVar{Name: "AUTOSRE_AGENT_CONTEXT", Value: s.Context})
+	}
+	mounts := []corev1.VolumeMount{
+		{Name: "tmp", MountPath: tmpDir},
+		{Name: "ccproxy", MountPath: ccproxyDir, ReadOnly: true},
+		{Name: "vault-token", MountPath: vaultTokenDir, ReadOnly: true},
+	}
+	volumes := []corev1.Volume{
+		{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse("1Gi"))}}},
+		{Name: "ccproxy", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse("128Mi"))}}},
+		{Name: "vault-token", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+			Sources: []corev1.VolumeProjection{{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+				Audience: vaultTokenAudience, ExpirationSeconds: ptr.To(vaultTokenTTL), Path: "token"}}},
+		}}},
+	}
+	if s.KubeVaultPath != "" {
+		env = append(env,
+			corev1.EnvVar{Name: "AUTOSRE_AGENT_KUBE_VAULT_PATH", Value: s.KubeVaultPath},
+			corev1.EnvVar{Name: "AUTOSRE_AGENT_KUBE_NAMESPACE", Value: s.KubeNamespace},
+			corev1.EnvVar{Name: "AUTOSRE_AGENT_KUBE_SERVER", Value: s.KubeServer},
+			corev1.EnvVar{Name: "AUTOSRE_AGENT_KUBE_CLUSTER_WIDE", Value: strconv.FormatBool(s.KubeClusterWide)},
+		)
+		mounts = append(mounts, corev1.VolumeMount{Name: "kube-ca", MountPath: kubeCADir, ReadOnly: true})
+		volumes = append(volumes, corev1.Volume{Name: "kube-ca", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: kubeCAConfigMap},
+			Items:                []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+		}}})
 	}
 	env = append(env,
 		corev1.EnvVar{Name: "VAULT_ADDR", Value: s.VaultAddr},
@@ -166,20 +213,9 @@ func (s Spec) Job(runID, ref string) *batchv1.Job {
 						Env:             env,
 						Resources:       s.Resources,
 						SecurityContext: containerSecurity(),
-						VolumeMounts: []corev1.VolumeMount{
-							{Name: "tmp", MountPath: tmpDir},
-							{Name: "ccproxy", MountPath: ccproxyDir, ReadOnly: true},
-							{Name: "vault-token", MountPath: vaultTokenDir, ReadOnly: true},
-						},
+						VolumeMounts:    mounts,
 					}},
-					Volumes: []corev1.Volume{
-						{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse("1Gi"))}}},
-						{Name: "ccproxy", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse("128Mi"))}}},
-						{Name: "vault-token", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
-							Sources: []corev1.VolumeProjection{{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
-								Audience: vaultTokenAudience, ExpirationSeconds: ptr.To(vaultTokenTTL), Path: "token"}}},
-						}}},
-					},
+					Volumes: volumes,
 				},
 			},
 		},

@@ -468,3 +468,48 @@ func TestNewAgentJobs(t *testing.T) {
 		t.Fatalf("enabled in cluster: %v", err)
 	}
 }
+
+func TestAgentKube(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if kube, reason := agentKube(context.Background(), config.Config{}, log, "", ""); kube || reason != "" {
+		t.Fatalf("off: %v %q", kube, reason)
+	}
+	vault := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/auth/kube/login":
+			_, _ = io.WriteString(w, `{"auth":{"client_token":"vt","lease_duration":600}}`)
+		case "/v1/kubernetes/creds/readonly":
+			_, _ = io.WriteString(w, `{"lease_duration":600,"data":{"service_account_token":"kube-token"}}`)
+		default:
+			http.Error(w, `{"errors":["no handler"]}`, http.StatusNotFound)
+		}
+	}))
+	defer vault.Close()
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte("jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", dir)
+	t.Setenv("KUBECONFIG", "")
+	t.Setenv("VAULT_ADDR", vault.URL)
+	t.Setenv("VAULT_K8S_MOUNT", "kube")
+	t.Setenv("VAULT_K8S_ROLE", "agent")
+	cfg := config.Config{AgentKubeVaultPath: "kubernetes/creds/readonly", AgentKubeNamespace: "autosre", AgentKubeServer: "https://kubernetes.default.svc"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	kube, reason := agentKube(ctx, cfg, log, tokenFile, "/ca.crt")
+	path := filepath.Join(dir, ".kube", "config")
+	if !kube || reason != "" || os.Getenv("KUBECONFIG") != path {
+		t.Fatalf("on: %v %q KUBECONFIG=%q", kube, reason, os.Getenv("KUBECONFIG"))
+	}
+	if b, err := os.ReadFile(path); err != nil || !strings.Contains(string(b), "kube-token") || !strings.Contains(string(b), "/ca.crt") {
+		t.Fatalf("kubeconfig %s %v", b, err)
+	}
+
+	t.Setenv("KUBECONFIG", "")
+	cfg.AgentKubeVaultPath = "kubernetes/creds/missing"
+	if kube, reason := agentKube(ctx, cfg, log, tokenFile, "/ca.crt"); !kube || !strings.Contains(reason, "404") || os.Getenv("KUBECONFIG") != "" {
+		t.Fatalf("failure: %v %q KUBECONFIG=%q", kube, reason, os.Getenv("KUBECONFIG"))
+	}
+}

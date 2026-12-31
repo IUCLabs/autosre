@@ -121,6 +121,19 @@ agent_memory_limit: 1Gi
 # Optional persona: the agent GETs this URL (no credentials; make it reachable from the Job pod) and appends the
 # text, at most 64 KiB, to Claude Code's system prompt. A failed fetch fails the run.
 #agent_persona_url: https://personas.example.com/sre.md
+# Optional cluster access: the agent logs in to Vault with its projected token (ccproxy_vault_* below), mints a service
+# account token from this kubernetes secrets engine creds path and writes a kubeconfig for the model's kubectl. The
+# token's rights are whatever the Vault role grants; give the role kubernetes_role_type ClusterRole. With
+# agent_kube_cluster_wide (default true) autosre asks for a ClusterRoleBinding so the token works in every namespace;
+# false binds it in agent_kube_namespace only. Namespace defaults to the Job's namespace.
+#agent_kube_vault_path: kubernetes/creds/readonly
+#agent_kube_namespace: autosre
+agent_kube_cluster_wide: true
+agent_kube_server: https://kubernetes.default.svc
+# Optional site context, at most 8 KiB, added to every investigation prompt: what the estate looks like and where to look.
+#agent_context: |
+#  Metrics: query https://metrics.example.org with promtool or curl.
+#  Logs: https://logs.example.org. Runbooks: https://wiki.example.org/runbooks.
 # The Job's init container installs ccproxy; `ccproxy key exec` logs in to Vault with the pod's service account.
 #ccproxy_image: ghcr.io/iuclabs/ccproxy:v0.1.0
 #ccproxy_url: https://ccproxy.example.org
