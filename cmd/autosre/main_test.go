@@ -393,6 +393,9 @@ func TestNewLLMUsesConfig(t *testing.T) {
 	if e.Model != "sonnet" || e.MaxTurns != 3 || e.Tools != "default" || e.Timeout != cfg.LLMTimeout || e.MaxBudgetUSD != cfg.LLMMaxBudgetUSD || e.Env != nil {
 		t.Fatalf("%+v", e)
 	}
+	if e := newLLM(config.Default()); e.MaxTurns != 0 || e.MaxBudgetUSD != 0 || e.Timeout != config.Default().LLMTimeout {
+		t.Fatalf("default caps: %+v", e)
+	}
 }
 
 // clearAutosreEnv unsets every AUTOSRE_* variable for the test, restoring them afterwards.

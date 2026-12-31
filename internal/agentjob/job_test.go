@@ -168,3 +168,14 @@ func TestJobPassesToolsOff(t *testing.T) {
 		t.Fatalf("tools off must reach the agent as an empty AUTOSRE_LLM_TOOLS, got %+v %t", e, ok)
 	}
 }
+
+func TestJobPassesNoCaps(t *testing.T) {
+	s := testSpec()
+	s.LLMMaxTurns, s.LLMMaxBudgetUSD = 0, 0
+	env := envMap(t, s.Job("run-0123456789abcdef", "inc-00000000000000aa").Spec.Template.Spec.Containers[0])
+	for _, k := range []string{"AUTOSRE_LLM_MAX_TURNS", "AUTOSRE_LLM_MAX_BUDGET_USD"} {
+		if e, ok := env[k]; !ok || e.Value != "0" {
+			t.Errorf("no cap must reach the agent as %s=0, got %+v %t", k, e, ok)
+		}
+	}
+}
